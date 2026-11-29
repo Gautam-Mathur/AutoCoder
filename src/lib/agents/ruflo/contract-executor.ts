@@ -30,6 +30,11 @@ import {
   isControlPlaneArtifact,
   normalizeProjectPath,
 } from './workspace-policy';
+import {
+  ContractFailureMemory,
+  loadPriorStageFailures,
+  attemptDeterministicDocumentRepair,
+} from './contract-self-healer';
 
 export interface ExecuteContractStageParams {
   conversationId: string;
@@ -126,7 +131,14 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
     const MAX_STAGE_ATTEMPTS = 3;
     let validationResult: any = null;
     let contentHash = '';
-    let retryFeedback = '';
+    const failureMemory = new ContractFailureMemory();
+    const priorFailures = await loadPriorStageFailures(pipelineRunId, stageName);
+    if (priorFailures.length > 0) {
+      failureMemory.recordFailure(0, 'PRIOR_EXECUTION', priorFailures);
+    }
+    let retryFeedback = priorFailures.length > 0
+      ? failureMemory.buildRetryFeedback(stageName, priorFailures)
+      : '';
 
     for (let genAttempt = 1; genAttempt <= MAX_STAGE_ATTEMPTS; genAttempt++) {
       if (signal?.aborted) {
@@ -594,28 +606,72 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
         break;
       }
 
+      // Attempt deterministic document auto-repair before burning another LLM retry
+      const repairAttempt = attemptDeterministicDocumentRepair({
+        stageName,
+        candidateContent,
+        errors: validationResult.errors,
+      });
+
+      if (repairAttempt.repaired) {
+        const repairedHash = createContentHash(repairAttempt.content);
+        const revalidation = await validateStageCandidate({
+          conversationId,
+          pipelineRunId,
+          candidate: {
+            stage: stageName,
+            executionId: stageExecution.id,
+            attempt,
+            content: repairAttempt.content,
+            contentHash: repairedHash,
+            generatedAt: new Date(),
+          },
+          upstreamContext: resolvedInputs.inputs,
+          evidence: {
+            currentWorkspaceHash,
+            authorized: authorizedForEvidence,
+            ...(workspaceFilesForEvidence ? { workspaceFiles: workspaceFilesForEvidence } : {}),
+          },
+        });
+
+        if (revalidation.accepted) {
+          candidateContent = repairAttempt.content;
+          contentHash = repairedHash;
+          validationResult = revalidation;
+          onEvent({
+            type: 'AGENT_LOG',
+            agent: stageName,
+            message: `🩹 [Self-Heal] Deterministically repaired ${stageName} contract issue(s): ${repairAttempt.appliedFixes.join('; ')}`,
+            data: { appliedFixes: repairAttempt.appliedFixes },
+          });
+          break;
+        }
+
+        // Even if partial repair didn't fix everything, adopt the cleaner draft if it reduced errors
+        if (revalidation.errors.length <= validationResult.errors.length) {
+          candidateContent = repairAttempt.content;
+          contentHash = repairedHash;
+          validationResult = revalidation;
+        }
+      }
+
       // Tester is deterministic (non-LLM), so do not retry Tester in the LLM generation loop
       if (stageName === 'Tester') {
         break;
       }
 
-      const needsArchRevisionHint =
-        stageName === 'Blueprinter' &&
-        validationResult.errors.some(
-          (e: string) => e.includes('ARCHITECTURE_REVISION_REQUIRED') || e.includes('UNAUTHORIZED_BLUEPRINT_FILE')
-        );
-      retryFeedback =
-        `[CRITICAL CORRECTION REQUIRED FROM PREVIOUS FAILED VALIDATION ATTEMPT]:\nYour previous response failed contract validation with the following errors:\n${validationResult.errors.map((e: string) => `- ${e}`).join('\n')}\nYou MUST fix all of the above errors while strictly preserving all required sections and formatting.` +
-        (needsArchRevisionHint
-          ? `\nIMPORTANT: Do NOT invent or reference files absent from approved architecture.md. Map every ### File: section and Dependencies entry strictly to the approved architecture project files.`
-          : '');
+      failureMemory.recordFailure(genAttempt, 'CANDIDATE', validationResult.errors, candidateContent);
+      retryFeedback = failureMemory.buildRetryFeedback(stageName, validationResult.errors);
 
       if (genAttempt < MAX_STAGE_ATTEMPTS) {
         onEvent({
           type: 'VALIDATION_RETRY',
           agent: stageName,
-          message: `Candidate validation failed on attempt ${genAttempt}/${MAX_STAGE_ATTEMPTS}. Retrying with error feedback...`,
-          data: { errors: validationResult.errors },
+          message: `Candidate validation failed on attempt ${genAttempt}/${MAX_STAGE_ATTEMPTS}. Retrying with accumulated failure memory...`,
+          data: {
+            errors: validationResult.errors,
+            accumulatedErrors: failureMemory.getAllUniqueErrors(),
+          },
         });
       }
     }

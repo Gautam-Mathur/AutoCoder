@@ -1,0 +1,694 @@
+import crypto from 'crypto';
+import { prisma } from '../../db';
+import { StageName } from './contracts/registry';
+import { parseArchitecture } from './architecture-parser';
+import { normalizeProjectPath } from './workspace-policy';
+
+export interface FailureRecord {
+  attempt: number;
+  source: 'PRIOR_EXECUTION' | 'CANDIDATE' | 'THROWN';
+  errors: string[];
+  candidatePreview?: string;
+}
+
+export interface DeterministicRepairResult {
+  repaired: boolean;
+  content: string;
+  appliedFixes: string[];
+}
+
+/**
+ * Tracks all contract failures across retries, resumed runs, and thrown stage errors
+ * so subsequent attempts remember every prior failure and never repeat them.
+ */
+export class ContractFailureMemory {
+  private readonly records: FailureRecord[] = [];
+  private readonly uniqueErrors = new Set<string>();
+
+  recordFailure(
+    attempt: number,
+    source: FailureRecord['source'],
+    errors: string[],
+    candidateContent?: string
+  ): void {
+    const cleaned = errors.map((e) => e.trim()).filter(Boolean);
+    if (cleaned.length === 0) return;
+
+    for (const err of cleaned) {
+      this.uniqueErrors.add(err);
+    }
+
+    const preview =
+      candidateContent && candidateContent.trim().length > 0
+        ? candidateContent.length > 12000
+          ? `${candidateContent.slice(0, 12000)}\n... [truncated ${candidateContent.length - 12000} chars]`
+          : candidateContent
+        : undefined;
+
+    this.records.push({
+      attempt,
+      source,
+      errors: cleaned,
+      candidatePreview: preview,
+    });
+  }
+
+  getAllUniqueErrors(): string[] {
+    return Array.from(this.uniqueErrors);
+  }
+
+  hasFailures(): boolean {
+    return this.uniqueErrors.size > 0;
+  }
+
+  getLatestCandidatePreview(): string | undefined {
+    for (let i = this.records.length - 1; i >= 0; i--) {
+      if (this.records[i].candidatePreview) {
+        return this.records[i].candidatePreview;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Builds structured retry feedback containing:
+   * 1. All accumulated contract errors from prior attempts (anti-repeat memory).
+   * 2. The latest failed candidate draft so the agent can surgically fix the document.
+   * 3. Stage-specific correction directives.
+   */
+  buildRetryFeedback(stageName: string, latestErrors: string[]): string {
+    const allErrors = this.getAllUniqueErrors();
+    const priorOnly = allErrors.filter((e) => !latestErrors.includes(e));
+
+    const parts: string[] = [];
+    parts.push(`[CRITICAL CORRECTION REQUIRED FROM PREVIOUS FAILED VALIDATION ATTEMPT]:`);
+    parts.push(`Your previous response failed contract validation with the following errors:`);
+    parts.push(latestErrors.map((e) => `- ${e}`).join('\n'));
+
+    if (priorOnly.length > 0) {
+      parts.push('');
+      parts.push(`[ACCUMULATED FAILURE MEMORY — DO NOT REPEAT THESE EARLIER CONTRACT VIOLATIONS]:`);
+      parts.push(priorOnly.map((e) => `- ${e}`).join('\n'));
+    }
+
+    parts.push('');
+    parts.push(
+      `You MUST fix all of the above errors while strictly preserving all required sections and formatting. Do NOT re-introduce any previously fixed error.`
+    );
+
+    if (
+      stageName === 'Blueprinter' &&
+      latestErrors.some(
+        (e) => e.includes('ARCHITECTURE_REVISION_REQUIRED') || e.includes('UNAUTHORIZED_BLUEPRINT_FILE')
+      )
+    ) {
+      parts.push(
+        `IMPORTANT: Do NOT invent or reference files absent from approved architecture.md. Map every ### File: section and Dependencies entry strictly to the approved architecture project files.`
+      );
+    }
+
+    if (
+      stageName === 'Architect' &&
+      latestErrors.some((e) => e.includes('is not claimed by any module'))
+    ) {
+      parts.push(
+        `IMPORTANT: Every implementation/framework/stylesheet file in Project Folder Structure (including src/styles/globals.css, src/app/globals.css, layout.tsx, page.tsx, route.ts) MUST appear in exactly ONE module's "Owned Files" list.`
+      );
+    }
+
+    const latestDraft = this.getLatestCandidatePreview();
+    if (latestDraft && stageName !== 'Coder') {
+      parts.push('');
+      parts.push(`[PREVIOUS GENERATED DOCUMENT TO REPAIR]:`);
+      parts.push(latestDraft);
+    }
+
+    return parts.join('\n');
+  }
+}
+
+/**
+ * Loads prior failed StageExecution errors from the database for this pipelineRunId & stageName
+ * so resumed runs remember why the stage previously failed.
+ */
+export async function loadPriorStageFailures(
+  pipelineRunId: string,
+  stageName: StageName
+): Promise<string[]> {
+  try {
+    const failedExecs = await prisma.stageExecution.findMany({
+      where: {
+        pipelineRunId,
+        stageName,
+        state: 'FAILED',
+        validationErrors: { not: null },
+      },
+      orderBy: { attempt: 'asc' },
+      select: { validationErrors: true },
+    });
+
+    const errors: string[] = [];
+    for (const row of failedExecs) {
+      if (!row.validationErrors) continue;
+      for (const part of row.validationErrors.split('; ')) {
+        const trimmed = part.trim();
+        if (trimmed && !errors.includes(trimmed)) {
+          errors.push(trimmed);
+        }
+      }
+    }
+    return errors;
+  } catch {
+    return [];
+  }
+}
+
+const EXPECTED_FIRST_HEADING: Partial<Record<string, RegExp>> = {
+  Queen: /^###\s+Project Name\b/im,
+  Planner: /^###\s+Features\b/im,
+  Architect: /^###\s+Tech Stack\b/im,
+  System: /^###\s+(?:Database Schema|No Backend Required|API Endpoints)\b/im,
+  Designer: /^###\s+(?:Design System|Layout|Page Layouts|Pages|Component Hierarchy)\b/im,
+  Blueprinter: /^###\s+File:/im,
+};
+
+function stripOuterFenceAndPreamble(stageName: string, content: string): { content: string; fixes: string[] } {
+  let out = content.trim();
+  const fixes: string[] = [];
+
+  // 1. Strip outer markdown code fence wrapping the entire document
+  const fenceMatch = out.match(/^```(?:markdown|md|json)?\s*\n([\s\S]*?)\n```\s*$/i);
+  if (fenceMatch) {
+    out = fenceMatch[1].trim();
+    fixes.push('Stripped outer markdown code fence');
+  }
+
+  // 2. Strip conversational preamble before the first expected ### heading
+  const headingRegex = EXPECTED_FIRST_HEADING[stageName];
+  if (headingRegex) {
+    const match = headingRegex.exec(out);
+    if (match && match.index > 0) {
+      const preamble = out.slice(0, match.index).trim();
+      if (preamble.length > 0 && !preamble.startsWith('###')) {
+        out = out.slice(match.index).trim();
+        fixes.push(`Stripped conversational preamble before first ${stageName} heading`);
+      }
+    }
+  }
+
+  return { content: out, fixes };
+}
+
+function chooseOwningModuleForFile(
+  filePath: string,
+  modules: Array<{ name: string; ownedFiles: string[] }>
+): string | null {
+  if (modules.length === 0) return null;
+  const lower = normalizeProjectPath(filePath).toLowerCase();
+
+  const scoreModule = (mod: { name: string; ownedFiles: string[] }): number => {
+    const nameLower = mod.name.toLowerCase();
+    let score = 0;
+
+    if (
+      lower.includes('/api/') ||
+      /(^|\/)route\.(ts|js)$/.test(lower) ||
+      lower.startsWith('server/')
+    ) {
+      if (/api|backend|server|auth|route/.test(nameLower)) score += 10;
+      if (mod.ownedFiles.some((f) => f.toLowerCase().includes('/api/'))) score += 5;
+    } else if (
+      lower.includes('/lib/') ||
+      lower.includes('/db/') ||
+      lower.includes('prisma') ||
+      lower.includes('/utils/')
+    ) {
+      if (/data|db|database|access|util|core|lib|auth/.test(nameLower)) score += 10;
+      if (mod.ownedFiles.some((f) => f.toLowerCase().includes('/lib/'))) score += 5;
+    } else if (
+      lower.endsWith('.css') ||
+      lower.endsWith('.scss') ||
+      lower.endsWith('.html') ||
+      lower.includes('/app/') ||
+      lower.includes('/pages/') ||
+      lower.includes('/components/') ||
+      lower.includes('/styles/')
+    ) {
+      if (/frontend|ui|app|shell|view|web|client|style/.test(nameLower)) score += 10;
+      if (mod.ownedFiles.some((f) => /\.(tsx|jsx|css|html)$/.test(f.toLowerCase()))) score += 5;
+    }
+
+    return score;
+  };
+
+  let best = modules[0];
+  let bestScore = scoreModule(best);
+  for (let i = 1; i < modules.length; i++) {
+    const s = scoreModule(modules[i]);
+    if (s > bestScore) {
+      best = modules[i];
+      bestScore = s;
+    }
+  }
+  return best.name;
+}
+
+function repairArchitectureDocument(content: string, errors: string[]): { content: string; fixes: string[] } {
+  const fixes: string[] = [];
+  let updated = content;
+
+  // Normalize ./ prefixes in Project Files and Owned Files
+  const normalizedArrows = updated.replace(
+    /^(\s*-\s*(?:Owned Files\s*:\s*)?)\.\/([A-Za-z0-9_.\-\/[\]]+)/gm,
+    '$1$2'
+  );
+  if (normalizedArrows !== updated) {
+    updated = normalizedArrows;
+    fixes.push('Normalized leading "./" paths in architecture.md');
+  }
+
+  const parsed = parseArchitecture(updated);
+  if (parsed.sections.modules.length === 0) {
+    return { content: updated, fixes };
+  }
+
+  // Locate ### Modules section
+  const modulesHeaderMatch = /###\s*Modules\b/i.exec(updated);
+  if (!modulesHeaderMatch) {
+    return { content: updated, fixes };
+  }
+
+  const beforeModules = updated.slice(0, modulesHeaderMatch.index);
+  const fromModules = updated.slice(modulesHeaderMatch.index);
+  const nextSectionMatch = /\n###\s+[A-Za-z]/.exec(fromModules.slice(modulesHeaderMatch[0].length));
+  const modulesEndOffset = nextSectionMatch
+    ? modulesHeaderMatch[0].length + nextSectionMatch.index
+    : fromModules.length;
+
+  let modulesBlock = fromModules.slice(0, modulesEndOffset);
+  const afterModules = fromModules.slice(modulesEndOffset);
+
+  // 1. Fix duplicate file ownership: keep file in first (or best) module, remove from others
+  const duplicateFiles = new Set<string>();
+  for (const err of errors) {
+    const dupMatch = err.match(/File "([^"]+)" is claimed by modules/i);
+    if (dupMatch) {
+      duplicateFiles.add(normalizeProjectPath(dupMatch[1]).toLowerCase());
+    }
+  }
+
+  if (duplicateFiles.size > 0) {
+    // Pick the best-matching domain module as the sole owner for each duplicated file
+    const preferredOwner = new Map<string, string>();
+    for (const dupLower of duplicateFiles) {
+      const claimants = parsed.sections.modules.filter((m) =>
+        m.ownedFiles.some((f) => normalizeProjectPath(f).toLowerCase() === dupLower)
+      );
+      const chosen = chooseOwningModuleForFile(dupLower, claimants.length > 0 ? claimants : parsed.sections.modules);
+      if (chosen) {
+        preferredOwner.set(dupLower, chosen.toLowerCase());
+      }
+    }
+
+    const modHeaderRegex = /(?:^|\n)\*\*([^*\n]+)\*\*[^\n]*/g;
+    const matches = Array.from(modulesBlock.matchAll(modHeaderRegex));
+    if (matches.length > 0) {
+      let rebuilt = modulesBlock.slice(0, matches[0].index);
+      for (let i = 0; i < matches.length; i++) {
+        const start = matches[i].index!;
+        const end = i + 1 < matches.length ? matches[i + 1].index! : modulesBlock.length;
+        let chunk = modulesBlock.slice(start, end);
+        const modNameLower = matches[i][1].replace(/[:\-–]+$/, '').trim().toLowerCase();
+
+        chunk = chunk.replace(
+          /^(\s*-\s*\*{0,2}Owned Files\*{0,2}\s*:\s*)(.+)$/im,
+          (_full, prefix: string, filesStr: string) => {
+            const items = filesStr
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean);
+            const filtered: string[] = [];
+            for (const item of items) {
+              const normLower = normalizeProjectPath(item).toLowerCase();
+              if (duplicateFiles.has(normLower)) {
+                const winner = preferredOwner.get(normLower);
+                if (!winner || winner === modNameLower) {
+                  filtered.push(item);
+                } else {
+                  fixes.push(`Removed duplicate ownership of "${item}" from "${matches[i][1].trim()}"`);
+                }
+              } else {
+                filtered.push(item);
+              }
+            }
+            return `${prefix}${filtered.length > 0 ? filtered.join(', ') : 'None'}`;
+          }
+        );
+
+        rebuilt += chunk;
+      }
+      modulesBlock = rebuilt;
+    }
+  }
+
+  // 2. Fix unclaimed files: assign each unclaimed file to best-matching existing module
+  const unclaimedFiles: string[] = [];
+  for (const err of errors) {
+    const unMatch = err.match(/File "([^"]+)" from Project Folder Structure is not claimed by any module/i);
+    if (unMatch) {
+      const norm = normalizeProjectPath(unMatch[1]);
+      if (!unclaimedFiles.some((f) => f.toLowerCase() === norm.toLowerCase())) {
+        unclaimedFiles.push(norm);
+      }
+    }
+  }
+
+  if (unclaimedFiles.length > 0) {
+    const reparsed = parseArchitecture(beforeModules + modulesBlock + afterModules);
+    const additionsByModule = new Map<string, string[]>();
+
+    for (const uf of unclaimedFiles) {
+      const targetMod = chooseOwningModuleForFile(uf, reparsed.sections.modules);
+      if (targetMod) {
+        const list = additionsByModule.get(targetMod) || [];
+        list.push(uf);
+        additionsByModule.set(targetMod, list);
+      }
+    }
+
+    if (additionsByModule.size > 0) {
+      // Split modulesBlock by **Module Name** headers
+      const modHeaderRegex = /(?:^|\n)\*\*([^*\n]+)\*\*[^\n]*/g;
+      const matches = Array.from(modulesBlock.matchAll(modHeaderRegex));
+      if (matches.length > 0) {
+        let rebuilt = modulesBlock.slice(0, matches[0].index);
+        for (let i = 0; i < matches.length; i++) {
+          const start = matches[i].index!;
+          const end = i + 1 < matches.length ? matches[i + 1].index! : modulesBlock.length;
+          let chunk = modulesBlock.slice(start, end);
+          const rawModName = matches[i][1].replace(/[:\-–]+$/, '').trim();
+          const toAdd = additionsByModule.get(rawModName);
+
+          if (toAdd && toAdd.length > 0) {
+            const ownedRegex = /^(\s*-\s*\*{0,2}Owned Files\*{0,2}\s*:\s*)(.*)$/im;
+            if (ownedRegex.test(chunk)) {
+              chunk = chunk.replace(ownedRegex, (_m, prefix: string, existing: string) => {
+                const trimmedExisting = existing.trim();
+                const currentList =
+                  !trimmedExisting || /^none$/i.test(trimmedExisting)
+                    ? []
+                    : trimmedExisting.split(',').map((s) => s.trim()).filter(Boolean);
+                for (const file of toAdd) {
+                  if (!currentList.some((c) => c.toLowerCase() === file.toLowerCase())) {
+                    currentList.push(file);
+                    fixes.push(`Assigned unclaimed file "${file}" to module "${rawModName}"`);
+                  }
+                }
+                return `${prefix}${currentList.join(', ')}`;
+              });
+            }
+          }
+          rebuilt += chunk;
+        }
+        modulesBlock = rebuilt;
+      }
+    }
+  }
+
+  // 3. Fix self-dependencies & file-path dependencies in Depends On
+  const selfDepErrors = errors.filter((e) => /cannot depend on itself/i.test(e));
+  const invalidDepErrors = errors.filter((e) => /has invalid dependency/i.test(e));
+
+  if (selfDepErrors.length > 0 || invalidDepErrors.length > 0) {
+    const reparsed = parseArchitecture(beforeModules + modulesBlock + afterModules);
+    const fileOwnerMap = new Map<string, string>();
+    for (const mod of reparsed.sections.modules) {
+      for (const f of mod.ownedFiles) {
+        fileOwnerMap.set(normalizeProjectPath(f).toLowerCase(), mod.name);
+      }
+    }
+
+    const modHeaderRegex = /(?:^|\n)\*\*([^*\n]+)\*\*[^\n]*/g;
+    const matches = Array.from(modulesBlock.matchAll(modHeaderRegex));
+    if (matches.length > 0) {
+      let rebuilt = modulesBlock.slice(0, matches[0].index);
+      for (let i = 0; i < matches.length; i++) {
+        const start = matches[i].index!;
+        const end = i + 1 < matches.length ? matches[i + 1].index! : modulesBlock.length;
+        let chunk = modulesBlock.slice(start, end);
+        const modName = matches[i][1].replace(/[:\-–]+$/, '').trim();
+
+        chunk = chunk.replace(
+          /^(\s*-\s*\*{0,2}Depends On\*{0,2}\s*:\s*)(.*)$/im,
+          (_m, prefix: string, depsStr: string) => {
+            const trimmed = depsStr.trim();
+            if (!trimmed || /^none$/i.test(trimmed)) return `${prefix}${trimmed || 'None'}`;
+
+            const deps = trimmed.split(',').map((s) => s.trim()).filter(Boolean);
+            const cleanedDeps: string[] = [];
+            for (const dep of deps) {
+              if (dep.toLowerCase() === modName.toLowerCase()) {
+                fixes.push(`Removed self-dependency from module "${modName}"`);
+                continue;
+              }
+              const normDep = normalizeProjectPath(dep).toLowerCase();
+              const ownerMod = fileOwnerMap.get(normDep);
+              if (ownerMod) {
+                if (ownerMod.toLowerCase() !== modName.toLowerCase() && !cleanedDeps.includes(ownerMod)) {
+                  cleanedDeps.push(ownerMod);
+                  fixes.push(`Replaced file dependency "${dep}" with owning module "${ownerMod}" in "${modName}"`);
+                }
+                continue;
+              }
+              if (!cleanedDeps.includes(dep)) {
+                cleanedDeps.push(dep);
+              }
+            }
+            return `${prefix}${cleanedDeps.length > 0 ? cleanedDeps.join(', ') : 'None'}`;
+          }
+        );
+
+        rebuilt += chunk;
+      }
+      modulesBlock = rebuilt;
+    }
+  }
+
+  return {
+    content: beforeModules + modulesBlock + afterModules,
+    fixes,
+  };
+}
+
+function repairBlueprintDocument(content: string): { content: string; fixes: string[] } {
+  const fixes: string[] = [];
+  let updated = content;
+
+  // Normalize ### File: casing and leading ./
+  const normalizedFiles = updated.replace(
+    /^###\s*file\s*:\s*\.\/([^\n]+)/gim,
+    '### File: $1'
+  ).replace(
+    /^###\s*file\s*:\s*([^\n]+)/gim,
+    '### File: $1'
+  );
+  if (normalizedFiles !== updated) {
+    updated = normalizedFiles;
+    fixes.push('Normalized ### File: header casing and leading "./" paths in blueprint.md');
+  }
+
+  return { content: updated, fixes };
+}
+
+/**
+ * Attempts safe, deterministic repairs on a generated contract document before
+ * spending another LLM retry. Re-validation must still be performed by the caller.
+ */
+export function attemptDeterministicDocumentRepair(params: {
+  stageName: string;
+  candidateContent: string;
+  errors: string[];
+}): DeterministicRepairResult {
+  const { stageName, candidateContent, errors } = params;
+  if (!candidateContent || !candidateContent.trim()) {
+    return { repaired: false, content: candidateContent, appliedFixes: [] };
+  }
+
+  // Never deterministically mutate Security/Reviewer/Tester/Debugger reports or Coder JSON manifests
+  if (
+    stageName === 'Coder' ||
+    stageName === 'Tester' ||
+    stageName === 'Debugger' ||
+    stageName === 'Security' ||
+    stageName === 'Reviewer'
+  ) {
+    return { repaired: false, content: candidateContent, appliedFixes: [] };
+  }
+
+  const allFixes: string[] = [];
+  let current = candidateContent;
+
+  const hygiene = stripOuterFenceAndPreamble(stageName, current);
+  current = hygiene.content;
+  allFixes.push(...hygiene.fixes);
+
+  if (stageName === 'Architect') {
+    const archRepair = repairArchitectureDocument(current, errors);
+    current = archRepair.content;
+    allFixes.push(...archRepair.fixes);
+  } else if (stageName === 'Blueprinter') {
+    const bpRepair = repairBlueprintDocument(current);
+    current = bpRepair.content;
+    allFixes.push(...bpRepair.fixes);
+  }
+
+  return {
+    repaired: allFixes.length > 0 && current !== candidateContent,
+    content: current,
+    appliedFixes: allFixes,
+  };
+}
+
+export interface SelfHealingThrowLoopParams<T> {
+  stageName: StageName;
+  maxThrowHealRounds?: number;
+  onEvent: (event: any) => void;
+  executeStage: (stage: StageName, customDirective?: string) => Promise<T>;
+  onStageRevised?: () => Promise<void>;
+}
+
+function isHealAbleContractFailure(stageName: StageName, errMessage: string): boolean {
+  if (/aborted|lease|cancelled|unauthorized/i.test(errMessage)) {
+    // Note: UNAUTHORIZED_BLUEPRINT_FILE is a blueprint contract code, not a lease/auth abort
+    if (!errMessage.includes('UNAUTHORIZED_BLUEPRINT_FILE')) {
+      return false;
+    }
+  }
+  if (stageName === 'Tester' || stageName === 'Debugger') {
+    // Tester/Debugger have their own dedicated repair-coordinator loop
+    return false;
+  }
+  return (
+    errMessage.includes(`Stage validation failed for ${stageName}`) ||
+    errMessage.includes('Coder preflight failed: invalid Blueprint dependency graph')
+  );
+}
+
+/**
+ * Self-healing throw loop around stage execution:
+ * Whenever a stage throws a contract/preflight failure, catches it, remembers
+ * all prior thrown failures so they are never repeated, optionally heals upstream
+ * architecture/blueprint contracts when cross-stage mismatch is detected, and retries.
+ */
+export async function executeWithSelfHealingThrowLoop<T>(
+  params: SelfHealingThrowLoopParams<T>
+): Promise<T> {
+  const {
+    stageName,
+    maxThrowHealRounds = 2,
+    onEvent,
+    executeStage,
+    onStageRevised,
+  } = params;
+
+  const thrownMemory = new ContractFailureMemory();
+  const seenErrorFingerprints = new Set<string>();
+  let customDirective: string | undefined;
+
+  for (let round = 0; round <= maxThrowHealRounds; round++) {
+    try {
+      return await executeStage(stageName, customDirective);
+    } catch (err: any) {
+      const errMessage = String(err?.message || err || '');
+
+      if (!isHealAbleContractFailure(stageName, errMessage) || round >= maxThrowHealRounds) {
+        throw err;
+      }
+
+      const fp = crypto.createHash('sha256').update(errMessage.trim()).digest('hex');
+      if (seenErrorFingerprints.has(fp)) {
+        onEvent({
+          type: 'AGENT_LOG',
+          agent: stageName,
+          message: `🛑 [Self-Heal Throw Loop] Identical contract failure repeated for ${stageName}; halting to prevent loop.`,
+        });
+        throw err;
+      }
+      seenErrorFingerprints.add(fp);
+      thrownMemory.recordFailure(round + 1, 'THROWN', [errMessage]);
+
+      const allRemembered = thrownMemory.getAllUniqueErrors();
+
+      // Cross-stage self-healing: Blueprinter failed because architecture.md lacks files
+      if (
+        stageName === 'Blueprinter' &&
+        (errMessage.includes('ARCHITECTURE_REVISION_REQUIRED') ||
+          errMessage.includes('UNAUTHORIZED_BLUEPRINT_FILE'))
+      ) {
+        onEvent({
+          type: 'AGENT_LOG',
+          agent: 'Architect',
+          message: `🩹 [Self-Heal Throw Loop] Blueprinter contract failed (${round + 1}/${maxThrowHealRounds}). Re-running Architect with remembered failure before retrying Blueprinter...`,
+          data: { errors: allRemembered },
+        });
+
+        const archDirective =
+          `[SELF-HEALING ARCHITECTURE REVISION REQUIRED]:\n` +
+          `Downstream Blueprinter contract validation failed with:\n` +
+          `${allRemembered.map((e) => `- ${e}`).join('\n')}\n` +
+          `Revise architecture.md so every required file is present in Project Folder Structure, Project Files, and claimed by exactly one module in ### Modules. Do NOT repeat the same omission.`;
+
+        await executeStage('Architect', archDirective);
+        await onStageRevised?.();
+
+        customDirective =
+          `[SELF-HEALING BLUEPRINT RETRY — ROUND ${round + 1}/${maxThrowHealRounds}]:\n` +
+          `Architect has been revised. Regenerate blueprint.md remembering these prior failures (DO NOT REPEAT):\n` +
+          `${allRemembered.map((e) => `- ${e}`).join('\n')}`;
+        continue;
+      }
+
+      // Cross-stage self-healing: Coder preflight failed due to invalid Blueprint graph
+      if (
+        stageName === 'Coder' &&
+        errMessage.includes('Coder preflight failed: invalid Blueprint dependency graph')
+      ) {
+        onEvent({
+          type: 'AGENT_LOG',
+          agent: 'Blueprinter',
+          message: `🩹 [Self-Heal Throw Loop] Coder preflight failed on Blueprint graph (${round + 1}/${maxThrowHealRounds}). Re-running Blueprinter with remembered failure...`,
+          data: { errors: allRemembered },
+        });
+
+        const bpDirective =
+          `[SELF-HEALING BLUEPRINT GRAPH REPAIR]:\n` +
+          `Coder preflight rejected blueprint.md with:\n` +
+          `${allRemembered.map((e) => `- ${e}`).join('\n')}\n` +
+          `Fix the dependency graph in blueprint.md (no cycles, no missing local dependencies, only authorized files). Do NOT repeat these errors.`;
+
+        await executeStage('Blueprinter', bpDirective);
+        await onStageRevised?.();
+
+        customDirective =
+          `[SELF-HEALING CODER RETRY — ROUND ${round + 1}/${maxThrowHealRounds}]:\n` +
+          `Blueprinter has been repaired. Proceed with Coder.`;
+        continue;
+      }
+
+      // Same-stage self-healing throw retry with full remembered failure history
+      onEvent({
+        type: 'AGENT_LOG',
+        agent: stageName,
+        message: `🩹 [Self-Heal Throw Loop] Caught contract failure on ${stageName} (Round ${round + 1}/${maxThrowHealRounds}). Redoing with remembered failure history...`,
+        data: { errors: allRemembered },
+      });
+
+      customDirective =
+        `[SELF-HEALING CONTRACT RECOVERY — ROUND ${round + 1}/${maxThrowHealRounds}]:\n` +
+        `This stage previously threw a contract validation failure. You MUST fix every issue below and ensure NONE of these contract violations repeat:\n` +
+        `${allRemembered.map((e) => `- ${e}`).join('\n')}`;
+    }
+  }
+
+  throw new Error(`Self-healing throw loop exhausted for stage ${stageName}`);
+}
