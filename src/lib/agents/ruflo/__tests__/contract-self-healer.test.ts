@@ -1,0 +1,311 @@
+import { describe, it, afterEach } from 'node:test';
+import assert from 'node:assert';
+import { prisma } from '../../../db';
+import {
+  ContractFailureMemory,
+  attemptDeterministicDocumentRepair,
+  executeWithSelfHealingThrowLoop,
+  loadPriorStageFailures,
+} from '../contract-self-healer';
+import { validateArchitectureArtifact } from '../spec-contract';
+
+describe('Contract Self-Healer: Deterministic Repair, Failure Memory & Throw Loop', () => {
+  const createdConvIds: string[] = [];
+
+  afterEach(async () => {
+    for (const cid of createdConvIds) {
+      await prisma.stageExecution.deleteMany({ where: { conversationId: cid } }).catch(() => {});
+      await prisma.pipelineRun.deleteMany({ where: { conversationId: cid } }).catch(() => {});
+      await prisma.conversation.deleteMany({ where: { id: cid } }).catch(() => {});
+    }
+    createdConvIds.length = 0;
+  });
+
+  describe('1. Deterministic Document Auto-Repair', () => {
+    it('claims unclaimed src/styles/globals.css into Frontend Application and passes validation', () => {
+      const brokenArch = `Here is the architecture:
+\`\`\`markdown
+### Tech Stack
+- **Frontend**: React
+- **Frontend Entry Point**: src/app/page.tsx
+- **Backend**: Next.js API Routes
+- **Backend Entry Point**: src/app/api/route.ts
+- **Database**: SQLite
+- **ORM**: Prisma
+- **Authentication**: None
+- **Build Tool**: Next.js
+- **Additional**: Tailwind CSS
+
+### Project Folder Structure
+project-root/
+├── src/
+│   ├── app/
+│   │   ├── page.tsx
+│   │   ├── layout.tsx
+│   │   └── api/
+│   │       └── route.ts
+│   ├── lib/
+│   │   └── prisma.ts
+│   └── styles/
+│       └── globals.css
+├── package.json
+└── prisma/
+    └── schema.prisma
+
+### Project Files
+- src/app/page.tsx
+- src/app/layout.tsx
+- src/app/api/route.ts
+- src/lib/prisma.ts
+- src/styles/globals.css
+- package.json
+- prisma/schema.prisma
+
+### Modules
+
+**Frontend Application**
+- Responsibility: Renders the main UI pages
+- Owned Files: src/app/page.tsx, src/app/layout.tsx
+- Depends On: API Module
+- Supports Features: Dashboard
+
+**API Module**
+- Responsibility: Serves backend API endpoints
+- Owned Files: src/app/api/route.ts
+- Depends On: Data Access Module
+- Supports Features: API
+
+**Data Access Module**
+- Responsibility: Manages Prisma database access
+- Owned Files: src/lib/prisma.ts, prisma/schema.prisma
+- Depends On: None
+- Supports Features: Persistence
+
+### Conventions
+- **File Naming**: camelCase
+- **Function Naming**: camelCase
+- **Import Style**: ES6 import/export
+- **Entry Point**: src/app/page.tsx
+\`\`\``;
+
+      // Strip outer fence/preamble first via repairer
+      const initialCheck = validateArchitectureArtifact(brokenArch);
+      assert.strictEqual(initialCheck.valid, false);
+
+      const repair = attemptDeterministicDocumentRepair({
+        stageName: 'Architect',
+        candidateContent: brokenArch,
+        errors: [
+          ...initialCheck.errors,
+          'Architecture Contract Error: File "src/styles/globals.css" from Project Folder Structure is not claimed by any module.',
+        ],
+      });
+
+      assert.strictEqual(repair.repaired, true);
+      const recheck = validateArchitectureArtifact(repair.content);
+      assert.strictEqual(recheck.valid, true, `Expected repaired arch to pass, got: ${recheck.errors.join('; ')}`);
+      assert.ok(repair.content.includes('src/styles/globals.css'));
+    });
+
+    it('deduplicates duplicate file ownership and fixes self-dependency + file-path Depends On', () => {
+      const brokenArch = `### Tech Stack
+- **Frontend**: React
+- **Frontend Entry Point**: src/app/page.tsx
+- **Backend**: Next.js API Routes
+- **Backend Entry Point**: src/app/api/route.ts
+- **Database**: SQLite
+- **ORM**: Prisma
+- **Authentication**: None
+- **Build Tool**: Next.js
+- **Additional**: None
+
+### Project Folder Structure
+project-root/
+├── src/
+│   ├── app/
+│   │   ├── page.tsx
+│   │   └── api/
+│   │       └── route.ts
+│   └── lib/
+│       └── prisma.ts
+└── package.json
+
+### Project Files
+- src/app/page.tsx
+- src/app/api/route.ts
+- src/lib/prisma.ts
+- package.json
+
+### Modules
+
+**Frontend Application**
+- Responsibility: Renders UI
+- Owned Files: src/app/page.tsx, src/lib/prisma.ts
+- Depends On: Frontend Application, src/lib/prisma.ts
+- Supports Features: UI
+
+**Data Access Module**
+- Responsibility: Manages DB
+- Owned Files: src/lib/prisma.ts
+- Depends On: None
+- Supports Features: DB
+
+**API Module**
+- Responsibility: Handles API
+- Owned Files: src/app/api/route.ts
+- Depends On: Data Access Module
+- Supports Features: API
+
+### Conventions
+- **File Naming**: camelCase
+- **Function Naming**: camelCase
+- **Import Style**: ES6
+- **Entry Point**: src/app/page.tsx`;
+
+      const initialCheck = validateArchitectureArtifact(brokenArch);
+      assert.strictEqual(initialCheck.valid, false);
+
+      const repair = attemptDeterministicDocumentRepair({
+        stageName: 'Architect',
+        candidateContent: brokenArch,
+        errors: initialCheck.errors,
+      });
+
+      assert.strictEqual(repair.repaired, true);
+      const recheck = validateArchitectureArtifact(repair.content);
+      assert.strictEqual(recheck.valid, true, `Expected repaired arch to pass, got: ${recheck.errors.join('; ')}`);
+    });
+
+    it('never mutates Security or Reviewer reports', () => {
+      const res = attemptDeterministicDocumentRepair({
+        stageName: 'Security',
+        candidateContent: '### Security Status\nSECURE',
+        errors: ['Missing Workspace Hash'],
+      });
+      assert.strictEqual(res.repaired, false);
+    });
+  });
+
+  describe('2. Accumulated Failure Memory & Resumed DB History', () => {
+    it('remembers all prior attempt errors and includes previous draft for surgical fix', () => {
+      const mem = new ContractFailureMemory();
+      mem.recordFailure(1, 'CANDIDATE', ['Error A: Missing src/styles/globals.css'], 'draft v1');
+      mem.recordFailure(2, 'CANDIDATE', ['Error B: Duplicate src/lib/prisma.ts'], 'draft v2');
+
+      const feedback = mem.buildRetryFeedback('Architect', ['Error B: Duplicate src/lib/prisma.ts']);
+      assert.ok(feedback.includes('Error B: Duplicate src/lib/prisma.ts'));
+      assert.ok(feedback.includes('ACCUMULATED FAILURE MEMORY'));
+      assert.ok(feedback.includes('Error A: Missing src/styles/globals.css'));
+      assert.ok(feedback.includes('draft v2'));
+    });
+
+    it('loads prior failed StageExecution validationErrors from DB on resume', async () => {
+      const cid = `self-heal-db-${Date.now()}`;
+      createdConvIds.push(cid);
+
+      await prisma.conversation.create({
+        data: { id: cid, title: 'Self Heal Test', originalPrompt: 'test', status: 'Running', currentStage: 'Architect' },
+      });
+      const run = await prisma.pipelineRun.create({
+        data: { conversationId: cid, state: 'RUNNING', currentStage: 'Architect', attempt: 1 },
+      });
+      await prisma.stageExecution.create({
+        data: {
+          conversationId: cid,
+          pipelineRunId: run.id,
+          stageName: 'Architect',
+          attempt: 1,
+          state: 'FAILED',
+          validationErrors: 'Architecture Contract Error: File "src/styles/globals.css" from Project Folder Structure is not claimed by any module.',
+        },
+      });
+
+      const prior = await loadPriorStageFailures(run.id, 'Architect');
+      assert.strictEqual(prior.length, 1);
+      assert.ok(prior[0].includes('src/styles/globals.css'));
+    });
+  });
+
+  describe('3. Self-Healing Throw Loop', () => {
+    it('catches Stage validation throw, remembers failure, and retries to success', async () => {
+      let calls = 0;
+      const directives: Array<string | undefined> = [];
+      const events: any[] = [];
+
+      const result = await executeWithSelfHealingThrowLoop({
+        stageName: 'Architect',
+        maxThrowHealRounds: 2,
+        onEvent: (e) => events.push(e),
+        executeStage: async (_stage, directive) => {
+          calls++;
+          directives.push(directive);
+          if (calls === 1) {
+            throw new Error(
+              'Stage validation failed for Architect: Architecture Contract Error: File "src/styles/globals.css" from Project Folder Structure is not claimed by any module.'
+            );
+          }
+          return { content: 'healed-architecture' };
+        },
+      });
+
+      assert.strictEqual(calls, 2);
+      assert.deepStrictEqual(result, { content: 'healed-architecture' });
+      assert.strictEqual(directives[0], undefined);
+      assert.ok(directives[1]?.includes('src/styles/globals.css'));
+      assert.ok(events.some((e) => e.message?.includes('Self-Heal Throw Loop')));
+    });
+
+    it('re-runs Architect when Blueprinter throws ARCHITECTURE_REVISION_REQUIRED', async () => {
+      const executedStages: string[] = [];
+      let revisedCount = 0;
+      let bpAttempts = 0;
+
+      const result = await executeWithSelfHealingThrowLoop({
+        stageName: 'Blueprinter',
+        maxThrowHealRounds: 2,
+        onEvent: () => {},
+        onStageRevised: async () => {
+          revisedCount++;
+        },
+        executeStage: async (stage, directive) => {
+          executedStages.push(stage);
+          if (stage === 'Blueprinter') {
+            bpAttempts++;
+            if (bpAttempts === 1) {
+              throw new Error(
+                'Stage validation failed for Blueprinter: ARCHITECTURE_REVISION_REQUIRED: src/styles/globals.css missing from architecture.md'
+              );
+            }
+            assert.ok(directive?.includes('ARCHITECTURE_REVISION_REQUIRED'));
+            return { content: 'healed-blueprint' };
+          }
+          assert.strictEqual(stage, 'Architect');
+          assert.ok(directive?.includes('SELF-HEALING ARCHITECTURE REVISION REQUIRED'));
+          return { content: 'revised-architecture' };
+        },
+      });
+
+      assert.deepStrictEqual(executedStages, ['Blueprinter', 'Architect', 'Blueprinter']);
+      assert.strictEqual(revisedCount, 1);
+      assert.deepStrictEqual(result, { content: 'healed-blueprint' });
+    });
+
+    it('halts fail-closed if identical contract failure repeats', async () => {
+      let calls = 0;
+      await assert.rejects(
+        () =>
+          executeWithSelfHealingThrowLoop({
+            stageName: 'Architect',
+            maxThrowHealRounds: 2,
+            onEvent: () => {},
+            executeStage: async () => {
+              calls++;
+              throw new Error('Stage validation failed for Architect: Identical persistent error');
+            },
+          }),
+        /Identical persistent error/
+      );
+      assert.strictEqual(calls, 2);
+    });
+  });
+});

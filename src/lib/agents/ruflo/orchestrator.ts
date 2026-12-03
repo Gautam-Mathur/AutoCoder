@@ -43,6 +43,7 @@ import { getStageContract, StageName } from './contracts/registry';
 import { getCanonicalStageOrder } from './contracts/stage-graph';
 import { CONTRACT_VERSIONS } from './contracts/versions';
 import { executeContractStage } from './contract-executor';
+import { executeWithSelfHealingThrowLoop } from './contract-self-healer';
 import { evaluateFinalPipelineGate } from './final-gate';
 import crypto from 'crypto';
 import { arbitrateSpecificationContradiction } from './spec-arbitrator';
@@ -468,17 +469,27 @@ export async function runOrchestrator(
       }
 
 
-      // Execute canonical contract stage via executeContractStage
-      const contractResult = await executeContractStage({
-        conversationId,
-        pipelineRunId: runId,
+      // Execute canonical contract stage via self-healing throw loop
+      const contractResult = await executeWithSelfHealingThrowLoop({
         stageName,
-        attempt: 1,
-        userPromptText: userPrompt,
+        maxThrowHealRounds: 2,
         onEvent: emit,
-        ledger,
-        leaseOwnerId,
-        signal: executionSignal,
+        onStageRevised: async () => {
+          await flushVfsToDisk(conversationId);
+        },
+        executeStage: (targetStage, customDirective) =>
+          executeContractStage({
+            conversationId,
+            pipelineRunId: runId,
+            stageName: targetStage,
+            attempt: 1,
+            userPromptText: userPrompt,
+            onEvent: emit,
+            ledger,
+            leaseOwnerId,
+            signal: executionSignal,
+            ...(customDirective ? { customUserContent: customDirective } : {}),
+          }),
       });
 
       emit({
