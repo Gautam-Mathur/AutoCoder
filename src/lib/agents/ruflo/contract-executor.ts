@@ -35,6 +35,25 @@ import {
   loadPriorStageFailures,
   attemptDeterministicDocumentRepair,
 } from './contract-self-healer';
+import {
+  classifyValidationFailures,
+  computeChangedSections,
+  confirmPreCodeInMeetingRoom,
+  DependencyCheckId,
+  DependencyCheckStatus,
+  evaluateTaskImportance,
+  evaluateValidationDependencies,
+  extractRequirementTraceabilityMatrix,
+  finalizeExpertDeliverableOutflow,
+  formatResolutionBriefForDownstreamPrompt,
+  recordArtifactRevision,
+  recordCorrectionAndRevalidation,
+  reportAgentBlunderInMeetingRoom,
+  reviewDraftArtifactBeforeFinalization,
+  runChallengeResolutionCycle,
+  runInflowAuditAndDiscussion,
+  synthesizeResolutionBrief,
+} from './meeting-room';
 
 export interface ExecuteContractStageParams {
   conversationId: string;
@@ -113,6 +132,20 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
     payload: { attempt, inputArtifacts: resolvedInputs.artifactIds, stageExecutionId: stageExecution.id },
   });
 
+  // Transparent Inflow Q&A & upstream critique in Meeting Room before stage runs (skip live LLM if test injected inferenceTurnFn)
+  if (
+    Object.keys(resolvedInputs.inputs).length > 0 &&
+    stageName !== 'Tester' &&
+    !runtimeToolOptions?.inferenceTurnFn
+  ) {
+    await runInflowAuditAndDiscussion({
+      conversationId,
+      pipelineRunId,
+      stageName,
+      inflowArtifacts: resolvedInputs.inputs,
+    }).catch(() => {});
+  }
+
   const inputNames = Object.keys(resolvedInputs.inputs);
   const totalInflowChars = Object.values(resolvedInputs.inputs).reduce((sum, content) => sum + content.length, 0);
   const inflowSummary = inputNames.length > 0
@@ -131,6 +164,11 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
     const MAX_STAGE_ATTEMPTS = 3;
     let validationResult: any = null;
     let contentHash = '';
+    let activeResolutionId: string | null = null;
+    let activeDecisionId: string | null = null;
+    let previousCandidateContent = '';
+    const previouslyPassedChecks = new Set<DependencyCheckId>();
+    let previousDepStatus: Partial<Record<DependencyCheckId, DependencyCheckStatus>> = {};
     const failureMemory = new ContractFailureMemory();
     const priorFailures = await loadPriorStageFailures(pipelineRunId, stageName);
     if (priorFailures.length > 0) {
@@ -140,12 +178,33 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
       ? failureMemory.buildRetryFeedback(stageName, priorFailures)
       : '';
 
+    // Section 4 & 8: Sync Queen's Requirement Traceability Matrix and build bounded Resolution Brief + prior Outflow context
+    await extractRequirementTraceabilityMatrix({
+      conversationId,
+      pipelineRunId,
+      userPrompt: userPromptText,
+      planMd: resolvedInputs.inputs['plan.md'],
+      requirementsMd: resolvedInputs.inputs['requirements.md'],
+    }).catch(() => []);
+
+    const [latestBrief, latestOutflow] = await Promise.all([
+      prisma.resolutionBrief
+        .findFirst({ where: { conversationId }, orderBy: [{ updatedAt: 'desc' }, { version: 'desc' }] })
+        .catch(() => null),
+      prisma.expertDeliverableOutflow
+        .findFirst({ where: { conversationId }, orderBy: { createdAt: 'desc' } })
+        .catch(() => null),
+    ]);
+    const downstreamBriefContext = formatResolutionBriefForDownstreamPrompt(latestBrief, latestOutflow);
+
     for (let genAttempt = 1; genAttempt <= MAX_STAGE_ATTEMPTS; genAttempt++) {
       if (signal?.aborted) {
         throw new Error(`Stage execution for ${stageName} was aborted by signal.`);
       }
 
-      const rawCustomUserContent = customUserContent || '';
+      const rawCustomUserContent = [customUserContent || '', downstreamBriefContext]
+        .filter(Boolean)
+        .join('\n\n');
 
       // Stage-specific candidate generation logic
       if (stageName === 'Coder') {
@@ -258,6 +317,13 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
               allFiles: targetFilesToBuild,
             },
           });
+
+          await confirmPreCodeInMeetingRoom({
+            conversationId,
+            pipelineRunId,
+            targetFile: tf,
+            agentName: 'Coder',
+          }).catch(() => {});
 
           const agentResult = await runAgent(
             conversationId,
@@ -602,8 +668,135 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
         },
       });
 
+      const changedSections = previousCandidateContent
+        ? computeChangedSections(previousCandidateContent, candidateContent)
+        : undefined;
+
       if (validationResult.accepted) {
-        break;
+        const artifactImportance = evaluateTaskImportance({
+          stageName,
+          artifactContent: candidateContent,
+          userPrompt: userPromptText,
+        });
+
+        let readyToFinalize = true;
+        if (artifactImportance.requiresDraftReviewBeforeFinalization && !runtimeToolOptions?.inferenceTurnFn) {
+          const reviewRes = await reviewDraftArtifactBeforeFinalization({
+            conversationId,
+            pipelineRunId,
+            stageName,
+            artifactName: contract.outputArtifact.name,
+            draftContent: candidateContent,
+            upstreamArtifacts: resolvedInputs.inputs,
+            importanceLevel: artifactImportance.level,
+            recommendedAgents: artifactImportance.recommendedAgents,
+            originalObjective: userPromptText,
+            maxRevisionCycles: 3,
+            reviseDraftFn: async (revisionDirectives, latestDraft) => {
+              const revisedResult = await runAgent(
+                conversationId,
+                stageName,
+                userPromptText,
+                onEvent,
+                ledger,
+                attempt,
+                `${customUserContent ? customUserContent + '\n\n' : ''}[FOUNDATIONAL ARTIFACT REVISION DIRECTIVE]:\n${revisionDirectives}`,
+                signal,
+                revisionDirectives,
+                targetFile,
+                true
+              );
+              const rawRevised = revisedResult?.content || latestDraft || candidateContent;
+              const repairedRevised = attemptDeterministicDocumentRepair({
+                stageName,
+                candidateContent: rawRevised,
+                errors: [],
+              });
+              return repairedRevised.repaired ? repairedRevised.content : rawRevised;
+            },
+          });
+
+          if (reviewRes.finalContent && reviewRes.finalContent !== candidateContent) {
+            candidateContent = reviewRes.finalContent;
+            contentHash = createContentHash(candidateContent);
+            const postReviewValidation = await validateStageCandidate({
+              conversationId,
+              pipelineRunId,
+              candidate: {
+                stage: stageName,
+                executionId: stageExecution.id,
+                attempt,
+                content: candidateContent,
+                contentHash,
+                generatedAt: new Date(),
+              },
+              upstreamContext: resolvedInputs.inputs,
+              evidence: {
+                currentWorkspaceHash,
+                authorized: authorizedForEvidence,
+                ...(workspaceFilesForEvidence ? { workspaceFiles: workspaceFilesForEvidence } : {}),
+              },
+            });
+            if (!postReviewValidation.accepted) {
+              validationResult = postReviewValidation;
+              readyToFinalize = false;
+            }
+          }
+
+          if (readyToFinalize && !reviewRes.finalized) {
+            readyToFinalize = false;
+            const draftBlockers =
+              reviewRes.unresolvedConcerns && reviewRes.unresolvedConcerns.length > 0
+                ? reviewRes.unresolvedConcerns
+                : [reviewRes.blockingReason || `Foundational artifact "${contract.outputArtifact.name}" requires collaborative rework.`];
+            validationResult = {
+              accepted: false,
+              errors: draftBlockers,
+              warnings: validationResult.warnings || [],
+            };
+            onEvent({
+              type: 'AGENT_LOG',
+              agent: 'Queen',
+              message: `🔄 [Rework Loop] Collective review flagged remaining in-scope issues on ${contract.outputArtifact.name}; handing over to Challenge Resolution for collaborative rework (attempt ${genAttempt}/${MAX_STAGE_ATTEMPTS}).`,
+              data: { draftBlockers },
+            });
+          }
+        }
+
+        if (readyToFinalize) {
+          const depEval = evaluateValidationDependencies({
+            errors: [],
+            changedSections,
+            previousStatus: previousDepStatus,
+          });
+          if (activeResolutionId) {
+            await recordCorrectionAndRevalidation({
+              resolutionId: activeResolutionId,
+              conversationId,
+              stageName,
+              revisedContent: candidateContent,
+              previousContent: previousCandidateContent || undefined,
+              upstreamArtifacts: resolvedInputs.inputs,
+              passed: true,
+            }).catch(() => {});
+          }
+          await recordArtifactRevision({
+            conversationId,
+            pipelineRunId,
+            stageName,
+            artifactName: contract.outputArtifact.name,
+            content: candidateContent,
+            previousContent: previousCandidateContent || undefined,
+            errorsBefore: failureMemory.getAllUniqueErrors(),
+            errorsAfter: [],
+            dependencyStatus: depEval,
+            decisionId: activeDecisionId || undefined,
+            resolutionId: activeResolutionId || undefined,
+            responsibleAgent: stageName,
+            verificationEvidence: `Stage validation accepted on attempt ${genAttempt} (preserved=${depEval.preservedChecks.join(',') || 'none'})`,
+          }).catch(() => {});
+          break;
+        }
       }
 
       // Attempt deterministic document auto-repair before burning another LLM retry
@@ -635,15 +828,44 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
         });
 
         if (revalidation.accepted) {
+          const preRepairContent = candidateContent;
           candidateContent = repairAttempt.content;
           contentHash = repairedHash;
           validationResult = revalidation;
+          const repairDepEval = evaluateValidationDependencies({
+            errors: [],
+            changedSections: computeChangedSections(preRepairContent, candidateContent),
+            previousStatus: previousDepStatus,
+          });
+          await recordArtifactRevision({
+            conversationId,
+            pipelineRunId,
+            stageName,
+            artifactName: contract.outputArtifact.name,
+            content: candidateContent,
+            previousContent: preRepairContent,
+            errorsBefore: failureMemory.getAllUniqueErrors(),
+            errorsAfter: [],
+            dependencyStatus: repairDepEval,
+            decisionId: activeDecisionId || undefined,
+            resolutionId: activeResolutionId || undefined,
+            responsibleAgent: stageName,
+            verificationEvidence: `Deterministically repaired: ${repairAttempt.appliedFixes.join('; ')}`,
+          }).catch(() => {});
           onEvent({
             type: 'AGENT_LOG',
             agent: stageName,
             message: `🩹 [Self-Heal] Deterministically repaired ${stageName} contract issue(s): ${repairAttempt.appliedFixes.join('; ')}`,
             data: { appliedFixes: repairAttempt.appliedFixes },
           });
+          await reportAgentBlunderInMeetingRoom({
+            conversationId,
+            pipelineRunId,
+            offendingStage: stageName,
+            attempt: genAttempt,
+            validationErrors: validationResult.warnings || [],
+            deterministicFixes: repairAttempt.appliedFixes,
+          }).catch(() => {});
           break;
         }
 
@@ -655,20 +877,126 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
         }
       }
 
+      // Classify failures (A-F) and compute dependency ledger BEFORE triggering Challenge Resolution
+      const attemptClassifications = classifyValidationFailures({
+        stageName,
+        errors: validationResult.errors,
+        candidateContent,
+        upstreamArtifacts: resolvedInputs.inputs,
+        previouslyPassedChecks: Array.from(previouslyPassedChecks),
+      });
+      const attemptDepEval = evaluateValidationDependencies({
+        errors: validationResult.errors,
+        changedSections,
+        previousStatus: previousDepStatus,
+      });
+
+      // Record checks that passed on this attempt so subsequent regressions are detected cleanly
+      for (const [depId, depState] of Object.entries(attemptDepEval.nodes) as Array<[DependencyCheckId, any]>) {
+        if (depState.status === 'PASSED' || depState.status === 'PRESERVED') {
+          previouslyPassedChecks.add(depId);
+          previousDepStatus[depId] = depState.status;
+        } else {
+          previousDepStatus[depId] = depState.status;
+        }
+      }
+
+      // Call out exact agent contract blunder in Meeting Room for team transparency
+      await reportAgentBlunderInMeetingRoom({
+        conversationId,
+        pipelineRunId,
+        offendingStage: stageName,
+        attempt: genAttempt,
+        validationErrors: validationResult.errors,
+        deterministicFixes: repairAttempt.appliedFixes,
+      }).catch(() => {});
+
       // Tester is deterministic (non-LLM), so do not retry Tester in the LLM generation loop
       if (stageName === 'Tester') {
         break;
       }
 
+      let cosmeticFixBlocked = false;
+      if (activeResolutionId) {
+        const revalRes = await recordCorrectionAndRevalidation({
+          resolutionId: activeResolutionId,
+          conversationId,
+          stageName,
+          revisedContent: candidateContent,
+          previousContent: previousCandidateContent || undefined,
+          upstreamArtifacts: resolvedInputs.inputs,
+          passed: false,
+          validationErrors: validationResult.errors,
+        }).catch(() => null);
+        if (revalRes?.cosmeticFixBlocked) {
+          cosmeticFixBlocked = true;
+          validationResult.errors = Array.from(
+            new Set([...validationResult.errors, ...revalRes.cosmeticViolations])
+          );
+        }
+      }
+
+      const resolutionCycle = await runChallengeResolutionCycle({
+        conversationId,
+        pipelineRunId,
+        stageName,
+        challengerAgent: 'Reviewer',
+        validationErrors: validationResult.errors,
+        candidateContent,
+        upstreamArtifacts: resolvedInputs.inputs,
+        originalObjective: userPromptText,
+        maxRetries: MAX_STAGE_ATTEMPTS,
+        previouslyPassedChecks: Array.from(previouslyPassedChecks),
+        skipAutonomousLLM: Boolean(runtimeToolOptions?.inferenceTurnFn),
+      }).catch(() => null);
+
+      await recordArtifactRevision({
+        conversationId,
+        pipelineRunId,
+        stageName,
+        artifactName: contract.outputArtifact.name,
+        content: candidateContent,
+        previousContent: previousCandidateContent || undefined,
+        errorsBefore: failureMemory.getAllUniqueErrors(),
+        errorsAfter: validationResult.errors,
+        classifications: attemptClassifications,
+        dependencyStatus: attemptDepEval,
+        decisionId: resolutionCycle?.decisionId || activeDecisionId || undefined,
+        resolutionId: resolutionCycle?.resolutionId || activeResolutionId || undefined,
+        responsibleAgent: stageName,
+        noOpChange: Boolean(previousCandidateContent && previousCandidateContent === candidateContent),
+        cosmeticFixBlocked,
+      }).catch(() => {});
+
+      previousCandidateContent = candidateContent;
+
       failureMemory.recordFailure(genAttempt, 'CANDIDATE', validationResult.errors, candidateContent);
-      retryFeedback = failureMemory.buildRetryFeedback(stageName, validationResult.errors);
+      const baseRetryFeedback = failureMemory.buildRetryFeedback(stageName, validationResult.errors);
+      retryFeedback = resolutionCycle?.approvedDirective
+        ? `${resolutionCycle.approvedDirective}\n\n${baseRetryFeedback}`
+        : baseRetryFeedback;
+
+      if (resolutionCycle) {
+        activeResolutionId = resolutionCycle.resolutionId;
+        activeDecisionId = resolutionCycle.decisionId || activeDecisionId;
+        if (!resolutionCycle.allowRetry) {
+          validationResult.errors = Array.from(
+            new Set([
+              ...validationResult.errors,
+              `[${resolutionCycle.lifecycleState}] ${resolutionCycle.reason}`,
+            ])
+          );
+          break;
+        }
+      }
 
       if (genAttempt < MAX_STAGE_ATTEMPTS) {
         onEvent({
           type: 'VALIDATION_RETRY',
           agent: stageName,
-          message: `Candidate validation failed on attempt ${genAttempt}/${MAX_STAGE_ATTEMPTS}. Retrying with accumulated failure memory...`,
+          message: `Challenge Resolution (${resolutionCycle?.lifecycleState || 'CORRECTION'}) approved targeted correction for attempt ${genAttempt + 1}/${MAX_STAGE_ATTEMPTS}.`,
           data: {
+            resolutionId: activeResolutionId,
             errors: validationResult.errors,
             accumulatedErrors: failureMemory.getAllUniqueErrors(),
           },
@@ -774,10 +1102,44 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
     // Invalidate descendant artifacts since a new version was accepted
     await invalidateDescendants(conversationId, stageName, pipelineRunId);
 
+    // Section 5 & 6: Persist Queen's Resolution Brief & Expert-Authored Deliverable Outflow
+    const activeBrief =
+      stageName === 'Queen' || stageName === 'Planner' || stageName === 'Architect' || stageName === 'Blueprinter'
+        ? await synthesizeResolutionBrief({
+            conversationId,
+            pipelineRunId,
+            stageName,
+            originalObjective: userPromptText,
+            artifactVersion: acceptedArtifact.version,
+          }).catch(() => null)
+        : latestBrief;
+
+    const expertOutflow = await finalizeExpertDeliverableOutflow({
+      conversationId,
+      pipelineRunId,
+      stageName,
+      responsibleAgent: stageName,
+      actingActor: stageName,
+      deliverableName: acceptedArtifact.filePath,
+      deliverableVersion: acceptedArtifact.version,
+      artifactId: acceptedArtifact.id,
+      resolutionBriefId: activeBrief?.id,
+      technicalApproach: `Produced ${stageName} deliverable (${contract.outputArtifact.contract} v${contract.outputArtifact.version}) under expert ownership.`,
+      workCompleted: `Generated and validated ${acceptedArtifact.filePath} (${candidateContent.length} bytes).`,
+      filesProduced: [acceptedArtifact.filePath],
+      verificationEvidence: `Stage contract validation passed (${acceptedArtifact.filePath} v${acceptedArtifact.version}).`,
+      readiness:
+        stageName === 'Tester' && /\b(?:INCOMPLETE|BLOCKED)\b/i.test(candidateContent)
+          ? 'BLOCKED'
+          : 'READY',
+      readinessRationale: `${stageName} verified contract compliance and authored its final outflow directly.`,
+      testsExecuted: stageName === 'Tester' ? !/\bNO EXECUTION|BLOCKED\b/i.test(candidateContent) : undefined,
+    }).catch(() => null);
+
     onEvent({
       type: 'AGENT_LOG',
       agent: stageName,
-      message: `📤 Outflow Synthesized: ${acceptedArtifact.filePath} (${candidateContent.length.toLocaleString()} bytes, Contract: ${acceptedArtifact.contractName} v${acceptedArtifact.contractVersion})`,
+      message: `📤 Outflow Synthesized: ${acceptedArtifact.filePath} (${candidateContent.length.toLocaleString()} bytes, Contract: ${acceptedArtifact.contractName} v${acceptedArtifact.contractVersion}${expertOutflow ? `, ExpertOwner=${expertOutflow.responsibleAgent}, Readiness=${expertOutflow.expertReadiness}` : ''})`,
     });
 
     // Step 8.10 — Update StageExecution state to ACCEPTED

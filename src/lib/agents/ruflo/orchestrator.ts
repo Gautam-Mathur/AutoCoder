@@ -44,6 +44,11 @@ import { getCanonicalStageOrder } from './contracts/stage-graph';
 import { CONTRACT_VERSIONS } from './contracts/versions';
 import { executeContractStage } from './contract-executor';
 import { executeWithSelfHealingThrowLoop } from './contract-self-healer';
+import {
+  captureFailureTelemetry,
+  runCollaborativeIncidentRecovery,
+  syncMeetingRoomForPipelineEvent,
+} from './meeting-room';
 import { evaluateFinalPipelineGate } from './final-gate';
 import crypto from 'crypto';
 import { arbitrateSpecificationContradiction } from './spec-arbitrator';
@@ -355,10 +360,19 @@ export async function runOrchestrator(
     const pipelineRun = await prisma.pipelineRun.findUnique({ where: { conversationId } });
     const runId = pipelineRun?.id || '';
 
+    await syncMeetingRoomForPipelineEvent({
+      conversationId,
+      pipelineRunId: runId || undefined,
+      stageName: startStage || STAGES[0],
+      event: startStage ? 'RESUME' : 'START',
+      detail: userPrompt,
+    });
+
     let debuggerExecutedInRun = false;
 
     for (const stageName of executionStages) {
       if (executionSignal.aborted) throw new Error('Pipeline compilation aborted by user.');
+      await prisma.pipelineRun.updateMany({ where: { conversationId }, data: { currentStage: stageName } }).catch(() => {});
 
       // Update currentStage in database so state and UI remain 100% in sync
       await prisma.conversation.update({
@@ -372,6 +386,13 @@ export async function runOrchestrator(
           data: { currentStage: stageName },
         }).catch(() => {});
       }
+
+      await syncMeetingRoomForPipelineEvent({
+        conversationId,
+        pipelineRunId: runId || undefined,
+        stageName,
+        event: 'STAGE_START',
+      });
 
       // Assert lease before stage execution
       await assertPipelineLease(conversationId, leaseOwnerId);
@@ -497,6 +518,14 @@ export async function runOrchestrator(
         agent: stageName,
         message: `Stage ${stageName} completed successfully.`,
         data: contractResult.content,
+      });
+
+      await syncMeetingRoomForPipelineEvent({
+        conversationId,
+        pipelineRunId: runId || undefined,
+        stageName,
+        event: 'STAGE_COMPLETE',
+        detail: contractResult.content,
       });
 
       // Auto-flush VFS to physical disk after each stage completes
@@ -767,6 +796,12 @@ export async function runOrchestrator(
       }),
     ]);
 
+    await syncMeetingRoomForPipelineEvent({
+      conversationId,
+      pipelineRunId: runId || undefined,
+      event: 'COMPLETE',
+    });
+
     emit({
       type: 'PIPELINE_COMPLETE',
       message: '🎉 AutoCoder Hybrid v2 Pipeline executed successfully!',
@@ -775,6 +810,10 @@ export async function runOrchestrator(
   } catch (err: any) {
     if (isAbortError(err, executionSignal)) {
       finalPipelineState = 'CANCELLED';
+      await syncMeetingRoomForPipelineEvent({
+        conversationId,
+        event: 'CANCELLED',
+      });
       emit({
         type: 'PIPELINE_CANCELLED',
         message: 'Pipeline execution was cancelled.',
@@ -818,6 +857,27 @@ export async function runOrchestrator(
       });
       return;
     }
+    const convSnap = await prisma.conversation.findUnique({
+      where: { id: conversationId },
+      select: { currentStage: true, pipelineRun: { select: { id: true } } },
+    }).catch(() => null);
+
+    try {
+      const telemetry = await captureFailureTelemetry({
+        conversationId,
+        pipelineRunId: convSnap?.pipelineRun?.id,
+        failingStage: convSnap?.currentStage || 'Pipeline',
+        failingComponent: convSnap?.currentStage || 'Orchestrator',
+        error: err,
+      });
+      await runCollaborativeIncidentRecovery({
+        failureContext: telemetry,
+        maxRecoveryAttempts: 1,
+      });
+    } catch {
+      // Non-fatal incident capture guard
+    }
+
     emit({
       type: 'PIPELINE_ERROR',
       message: `Pipeline Execution Failed: ${err.message}`,

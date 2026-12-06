@@ -8,7 +8,7 @@ import {
   ImplementationBoundary,
 } from './contracts';
 
-import { parseArchitecture } from './architecture-parser';
+import { parseArchitecture, parseArchitectureModulesSection } from './architecture-parser';
 import { requiresModuleOwnership } from './architecture-file-policy';
 import { isValidNextDynamicSegment } from './api-contract-validator';
 import { classifyAuthenticationScope } from './auth-scoping';
@@ -381,202 +381,13 @@ export interface ParsedArchitectureArtifact {
   parserErrors: string[];
 }
 
-const MODULE_HEADER_RE = /^\*\*\s*([^*\r\n]+?)\s*\*\*\s*$/;
-const RESPONSIBILITY_RE = /^-\s*Responsibility:\s*(.*)$/i;
-const OWNED_FILES_RE = /^-\s*Owned Files:\s*(.*)$/i;
-const DEPENDS_ON_RE = /^-\s*Depends On:\s*(.*)$/i;
-const SUPPORTS_FEATURES_RE = /^-\s*Supports Features:\s*(.*)$/i;
-
 export function parseArchitectureModules(
   architectureContent: string
 ): {
   modules: ParsedArchitectureModule[];
   errors: string[];
 } {
-  const lines = architectureContent.replace(/\r\n/g, '\n').split('\n');
-
-  const modules: ParsedArchitectureModule[] = [];
-  const errors: string[] = [];
-
-  const modulesHeadingIndex = lines.findIndex((line) =>
-    /^###\s*Modules\s*$/i.test(line.trim())
-  );
-
-  if (modulesHeadingIndex === -1) {
-    return {
-      modules: [],
-      errors: ['Architecture Parser Error: Missing "### Modules" section.'],
-    };
-  }
-
-  const conventionsHeadingIndex = lines.findIndex(
-    (line, index) =>
-      index > modulesHeadingIndex &&
-      /^###\s*Conventions\s*$/i.test(line.trim())
-  );
-
-  const endIndex =
-    conventionsHeadingIndex === -1
-      ? lines.length
-      : conventionsHeadingIndex;
-
-  let current: ParsedArchitectureModule | null = null;
-  let currentStartLine = -1;
-
-  const finishCurrent = (endLine: number) => {
-    if (!current) return;
-
-    current.endLine = endLine;
-
-    if (!current.responsibility.trim()) {
-      errors.push(
-        `Architecture Parser Error: Module "${current.name}" is missing "- Responsibility:".`
-      );
-    }
-
-    if (current.ownedFiles.length === 0) {
-      errors.push(
-        `Architecture Parser Error: Module "${current.name}" has no "- Owned Files:" entries.`
-      );
-    }
-
-    modules.push(current);
-    current = null;
-    currentStartLine = -1;
-  };
-
-  for (let index = modulesHeadingIndex + 1; index < endIndex; index++) {
-    const rawLine = lines[index];
-    const line = rawLine.trim();
-
-    if (!line) continue;
-
-    const moduleMatch = line.match(MODULE_HEADER_RE);
-
-    if (moduleMatch) {
-      finishCurrent(index);
-
-      const name = moduleMatch[1].trim();
-
-      if (!name || name.includes(':')) {
-        errors.push(
-          `Architecture Parser Error: Invalid module name "${name}".`
-        );
-        continue;
-      }
-
-      currentStartLine = index + 1;
-
-      current = {
-        name,
-        responsibility: '',
-        ownedFiles: [],
-        dependsOn: [],
-        supportsFeatures: [],
-        startLine: currentStartLine,
-        endLine: currentStartLine,
-      };
-
-      continue;
-    }
-
-    if (!current) {
-      errors.push(
-        `Architecture Parser Error: Unexpected content in "### Modules" at line ${index + 1}: "${line}"`
-      );
-      continue;
-    }
-
-    const responsibilityMatch = line.match(RESPONSIBILITY_RE);
-    if (responsibilityMatch) {
-      current.responsibility = responsibilityMatch[1].trim();
-      continue;
-    }
-
-    const ownedFilesMatch = line.match(OWNED_FILES_RE);
-    if (ownedFilesMatch) {
-      const rawFiles = ownedFilesMatch[1].trim();
-
-      if (
-        rawFiles &&
-        rawFiles.toLowerCase() !== 'none'
-      ) {
-        current.ownedFiles = rawFiles
-          .split(/[,;]/)
-          .map((file) =>
-            file
-              .trim()
-              .replace(/[*`'"]/g, '')
-              .replace(/^\.\/+/, '')
-              .replace(/^\/+/, '')
-          )
-          .filter(Boolean);
-      }
-
-      continue;
-    }
-
-    const dependsOnMatch = line.match(DEPENDS_ON_RE);
-    if (dependsOnMatch) {
-      const rawDeps = dependsOnMatch[1].trim();
-
-      if (
-        rawDeps &&
-        rawDeps.toLowerCase() !== 'none'
-      ) {
-        current.dependsOn = rawDeps
-          .split(/[,;]/)
-          .map((dep) =>
-            dep
-              .trim()
-              .replace(/[*`'"]/g, '')
-          )
-          .filter(Boolean);
-      }
-
-      continue;
-    }
-
-    const supportsFeaturesMatch = line.match(SUPPORTS_FEATURES_RE);
-    if (supportsFeaturesMatch) {
-      const rawFeatures = supportsFeaturesMatch[1].trim();
-
-      if (
-        rawFeatures &&
-        rawFeatures.toLowerCase() !== 'none'
-      ) {
-        current.supportsFeatures = rawFeatures
-          .split(/[,;]/)
-          .map((feature) =>
-            feature.trim().replace(/[*`'"]/g, '')
-          )
-          .filter(Boolean);
-      }
-
-      continue;
-    }
-  }
-
-  finishCurrent(endIndex);
-
-  const seen = new Set<string>();
-
-  for (const module of modules) {
-    const key = module.name.toLowerCase();
-
-    if (seen.has(key)) {
-      errors.push(
-        `Architecture Parser Error: Duplicate module declaration "${module.name}".`
-      );
-    }
-
-    seen.add(key);
-  }
-
-  return {
-    modules,
-    errors,
-  };
+  return parseArchitectureModulesSection(architectureContent);
 }
 
 export function looksLikeArchitectureModuleName(value: string): boolean {

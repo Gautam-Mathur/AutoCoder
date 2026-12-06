@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getLLMConfig } from '@/lib/agents/inference';
 import { getAuthenticatedSession } from '@/lib/auth';
+import { isMeetingRoomEnabled } from '@/lib/agents/ruflo/meeting-room';
 import fs from 'fs';
 import path from 'path';
 
@@ -12,6 +13,7 @@ export interface PublicLLMSettings {
   anthropicModel: string | null;
   openaiApiKeyConfigured: boolean;
   anthropicApiKeyConfigured: boolean;
+  meetingRoomEnabled: boolean;
 }
 
 export function toPublicLLMSettings(config: {
@@ -22,6 +24,7 @@ export function toPublicLLMSettings(config: {
   openaiModel?: string;
   anthropicApiKey?: string;
   anthropicModel?: string;
+  meetingRoomEnabled?: boolean;
 }): PublicLLMSettings {
   return {
     provider: config.provider ?? null,
@@ -31,6 +34,7 @@ export function toPublicLLMSettings(config: {
     anthropicModel: config.anthropicModel ?? null,
     openaiApiKeyConfigured: Boolean(config.openaiApiKey && config.openaiApiKey.trim().length > 0),
     anthropicApiKeyConfigured: Boolean(config.anthropicApiKey && config.anthropicApiKey.trim().length > 0),
+    meetingRoomEnabled: typeof config.meetingRoomEnabled === 'boolean' ? config.meetingRoomEnabled : isMeetingRoomEnabled(),
   };
 }
 
@@ -75,6 +79,7 @@ export async function POST(request: NextRequest) {
       openaiModel: typeof body.openaiModel === 'string' ? body.openaiModel : existing.openaiModel,
       anthropicApiKey: typeof body.anthropicApiKey === 'string' && body.anthropicApiKey.trim() !== '' ? body.anthropicApiKey.trim() : existing.anthropicApiKey,
       anthropicModel: typeof body.anthropicModel === 'string' ? body.anthropicModel : existing.anthropicModel,
+      meetingRoomEnabled: typeof body.meetingRoomEnabled === 'boolean' ? body.meetingRoomEnabled : existing.meetingRoomEnabled,
     };
 
     fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2), { encoding: 'utf8', mode: 0o600 });

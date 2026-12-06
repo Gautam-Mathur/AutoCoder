@@ -10,6 +10,10 @@ export const allowedTools: string[] = [
   "check_syntax",
   "typecheck",
   "build_project",
+  "meeting_room_get_context",
+  "meeting_room_get_messages",
+  "meeting_room_send_message",
+  "meeting_room_mention_agent",
 ];
 
 // The orchestrator uses this prompt as the system message when asking the LLM

@@ -1,0 +1,1483 @@
+import crypto from 'crypto';
+import { prisma } from '../../../db';
+import {
+  InferenceOptions,
+  InferenceTurnResult,
+  Message,
+  runInferenceTurn,
+} from '../../inference';
+import { pipelineEvents } from '../pipeline-lifecycle';
+import { AGENT_DEFS } from '../agents';
+import { readVirtualFile } from '../vfs';
+import {
+  isMeetingRoomEnabled,
+  sanitizePublicDiscussionContent,
+  SECURITY_BOUNDARY_NOTICE,
+} from './config';
+import { getRegisteredAgentDirectory, getRegisteredAgentMetadata, isRegisteredAgent } from './directory';
+import {
+  createMeetingThread,
+  getOrCreateMeetingRoom,
+  isSemanticallyDuplicateMessage,
+  joinMeetingRoom,
+  postMeetingMessage,
+  proposeDecisionRecord,
+  updateDecisionStatus,
+} from './room-service';
+import { checkUnsupportedClaims } from './validation-integrity';
+import { buildQueenSpecificQuestion } from './organic-collaboration';
+
+export type EpistemicType =
+  | 'VERIFIED_FACT'
+  | 'TECHNICAL_REASONING'
+  | 'ASSUMPTION'
+  | 'PREFERENCE'
+  | 'UNVERIFIED_CLAIM';
+
+export type ArgumentStance =
+  | 'PROPOSE'
+  | 'CHALLENGE'
+  | 'CLARIFY'
+  | 'REVISE_POSITION'
+  | 'WITHDRAW'
+  | 'ACKNOWLEDGE'
+  | 'SUPPORT';
+
+export interface DeliberationProposal {
+  id: string;
+  author: string;
+  title: string;
+  summary: string;
+  status: 'ACTIVE' | 'REVISED' | 'ACCEPTED' | 'REJECTED';
+}
+
+export interface DeliberationArgument {
+  id: string;
+  round: number;
+  agent: string;
+  directedTo: string;
+  stance: ArgumentStance;
+  epistemicType: EpistemicType;
+  proposalId?: string;
+  content: string;
+  disagreementTopic?: string;
+}
+
+export interface DeliberationDisagreement {
+  id: string;
+  issue: string;
+  parties: string[];
+  assumptions: string[];
+  resolved: boolean;
+  resolutionNote?: string;
+}
+
+export interface DeliberationPositionChange {
+  round: number;
+  agent: string;
+  fromPosition: string;
+  toPosition: string;
+  reason: string;
+}
+
+export interface DeliberationQuestion {
+  id: string;
+  askedBy: string;
+  directedTo: string;
+  question: string;
+  resolved: boolean;
+  answer?: string;
+}
+
+export interface RejectedAlternative {
+  proposal: string;
+  reason: string;
+}
+
+export interface QueenGateCriteria {
+  objectiveAlignment: boolean;
+  technicalCoherence: boolean;
+  feasibility: boolean;
+  qualityAndSafety: boolean;
+  reasonedAgreement: boolean;
+}
+
+export interface QueenFinalOutcome {
+  decision: string;
+  interpretation: string;
+  rationale: string;
+  collectiveContributions: string[];
+  rejectedAlternatives: RejectedAlternative[];
+  unresolvedRisks: string[];
+  implementationPlan: string[];
+  validationCriteria: string[];
+}
+
+export interface ObservableDeliberationLog {
+  round: number;
+  actor: string;
+  addressedTo: string;
+  topicOrProposal: string;
+  stance?: ArgumentStance;
+  positionChanged?: boolean;
+  queenAction?: 'CONTINUE' | 'CONCLUDE' | 'NEEDS_CLARIFICATION' | 'REOPEN';
+  reason: string;
+}
+
+export type DeliberationInferenceFn = (
+  messages: Message[],
+  options?: InferenceOptions
+) => Promise<InferenceTurnResult>;
+
+function safeParseJson<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function extractJsonObject(raw: string): Record<string, any> | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const cleaned = sanitizePublicDiscussionContent(raw);
+  const fenced = cleaned.match(/```(?:json)?\s*\n?([\s\S]*?)\n?```/i);
+  const candidate = fenced ? fenced[1].trim() : cleaned.trim();
+  const firstBrace = candidate.indexOf('{');
+  const lastBrace = candidate.lastIndexOf('}');
+  if (firstBrace === -1 || lastBrace <= firstBrace) return null;
+  try {
+    return JSON.parse(candidate.slice(firstBrace, lastBrace + 1));
+  } catch {
+    return null;
+  }
+}
+
+function emitDeliberationLog(conversationId: string, log: ObservableDeliberationLog) {
+  pipelineEvents.emit(`event:${conversationId}`, {
+    type: 'DELIBERATION_LOG',
+    agent: log.actor,
+    message: `[CDC Round ${log.round}] ${log.actor} -> ${log.addressedTo} (${log.stance || log.queenAction}): ${log.reason}`,
+    data: log,
+  });
+}
+
+export function formatQueenFinalOutcomeMarkdown(outcome: QueenFinalOutcome): string {
+  return [
+    `**DECISION:** ${outcome.decision}`,
+    `**INTERPRETATION:** ${outcome.interpretation}`,
+    `**RATIONALE:** ${outcome.rationale}`,
+    `**COLLECTIVE CONTRIBUTIONS:**\n${
+      outcome.collectiveContributions.length > 0
+        ? outcome.collectiveContributions.map((c) => `- ${c}`).join('\n')
+        : '- Synthesized across team inputs'
+    }`,
+    `**REJECTED ALTERNATIVES:**\n${
+      outcome.rejectedAlternatives.length > 0
+        ? outcome.rejectedAlternatives.map((r) => `- ${r.proposal}: ${r.reason}`).join('\n')
+        : '- None explicitly proposed'
+    }`,
+    `**UNRESOLVED RISKS:**\n${
+      outcome.unresolvedRisks.length > 0
+        ? outcome.unresolvedRisks.map((r) => `- ${r}`).join('\n')
+        : '- None identified'
+    }`,
+    `**IMPLEMENTATION PLAN:**\n${
+      outcome.implementationPlan.length > 0
+        ? outcome.implementationPlan.map((s, idx) => `${idx + 1}. ${s}`).join('\n')
+        : '1. Execute downstream stages according to approved decision'
+    }`,
+    `**VALIDATION CRITERIA:**\n${
+      outcome.validationCriteria.length > 0
+        ? outcome.validationCriteria.map((v) => `- ${v}`).join('\n')
+        : '- Verify functional alignment, security boundaries, and build/test pass'
+    }`,
+  ].join('\n\n');
+}
+
+function summarizeDeliberationMemory(state: {
+  originalObjective: string;
+  queenInterpretation: string;
+  constraints: string[];
+  proposals: DeliberationProposal[];
+  args: DeliberationArgument[];
+  disagreements: DeliberationDisagreement[];
+  positionChanges: DeliberationPositionChange[];
+  questions: DeliberationQuestion[];
+  rejected: RejectedAlternative[];
+}): string {
+  const parts: string[] = [
+    `Original Objective: ${state.originalObjective}`,
+    `Queen Current Interpretation: ${state.queenInterpretation}`,
+  ];
+
+  if (state.constraints.length > 0) {
+    parts.push(`Constraints:\n${state.constraints.map((c) => `- ${c}`).join('\n')}`);
+  }
+  if (state.proposals.length > 0) {
+    parts.push(
+      `Active Proposals:\n${state.proposals
+        .map((p) => `- [${p.id} | ${p.status}] ${p.title} (by ${p.author}): ${p.summary}`)
+        .join('\n')}`
+    );
+  }
+  if (state.disagreements.length > 0) {
+    parts.push(
+      `Disagreements:\n${state.disagreements
+        .map(
+          (d) =>
+            `- [${d.resolved ? 'RESOLVED' : 'OPEN'}] ${d.issue} (Parties: ${d.parties.join(', ')}; Assumptions: ${d.assumptions.join('; ')})`
+        )
+        .join('\n')}`
+    );
+  }
+  if (state.questions.filter((q) => !q.resolved).length > 0) {
+    parts.push(
+      `Unresolved Questions:\n${state.questions
+        .filter((q) => !q.resolved)
+        .map((q) => `- ${q.askedBy} -> @${q.directedTo}: ${q.question}`)
+        .join('\n')}`
+    );
+  }
+  if (state.positionChanges.length > 0) {
+    parts.push(
+      `Position Changes:\n${state.positionChanges
+        .map((pc) => `- [R${pc.round}] ${pc.agent}: "${pc.fromPosition}" -> "${pc.toPosition}" (${pc.reason})`)
+        .join('\n')}`
+    );
+  }
+  if (state.rejected.length > 0) {
+    parts.push(
+      `Rejected Alternatives:\n${state.rejected.map((r) => `- ${r.proposal}: ${r.reason}`).join('\n')}`
+    );
+  }
+  if (state.args.length > 0) {
+    parts.push(
+      `Recent Technical Arguments (Do NOT repeat points already stated):\n${state.args
+        .slice(-14)
+        .map(
+          (a) =>
+            `- [R${a.round}] ${a.agent} -> ${a.directedTo} (${a.stance} | ${a.epistemicType}): ${a.content}`
+        )
+        .join('\n')}`
+    );
+  }
+
+  return parts.join('\n\n');
+}
+
+export function allQueenCriteriaSatisfied(c?: Partial<QueenGateCriteria> | null): boolean {
+  if (!c) return false;
+  return Boolean(
+    c.objectiveAlignment &&
+      c.technicalCoherence &&
+      c.feasibility &&
+      c.qualityAndSafety &&
+      c.reasonedAgreement
+  );
+}
+
+/**
+ * Reopens an existing deliberation when downstream implementation, testing, debugging,
+ * security, or review exposes a fundamental flaw (Section 8).
+ */
+export async function reopenDeliberationOnFinding(params: {
+  conversationId: string;
+  findingSource: string;
+  reason: string;
+  affectedFiles?: string[];
+  newEvidence?: string;
+}) {
+  if (!isMeetingRoomEnabled()) return null;
+
+  const { conversationId, findingSource, reason, affectedFiles = [], newEvidence } = params;
+  const state = await prisma.deliberationState.findFirst({
+    where: { conversationId },
+    orderBy: { updatedAt: 'desc' },
+  });
+  if (!state) return null;
+
+  const disagreements = safeParseJson<DeliberationDisagreement[]>(state.disagreementsJson, []);
+  const questions = safeParseJson<DeliberationQuestion[]>(state.unresolvedQuestionsJson, []);
+
+  const issueLabel = newEvidence
+    ? `Implementation finding from ${findingSource}: ${reason.slice(0, 200)} (New Evidence: ${newEvidence.slice(0, 120)})`
+    : `Implementation finding from ${findingSource}: ${reason.slice(0, 260)}`;
+
+  // Priority 6: Do not allow the exact same issue to reopen repeatedly without new evidence
+  const normalizedReason = reason.trim().toLowerCase();
+  const alreadyTracked = disagreements.some(
+    (d) =>
+      isSemanticallyDuplicateMessage(issueLabel, [d.issue], 0.75) ||
+      (normalizedReason.length >= 12 && d.issue.toLowerCase().includes(normalizedReason))
+  );
+  if (alreadyTracked && !newEvidence) {
+    return state;
+  }
+
+  disagreements.push({
+    id: `dis-${disagreements.length + 1}`,
+    issue: issueLabel,
+    parties: [findingSource, 'Queen', 'Architect'],
+    assumptions: ['Prior design/assumption contradicted during implementation/verification'],
+    resolved: false,
+  });
+
+  questions.push({
+    id: `q-${questions.length + 1}`,
+    askedBy: findingSource,
+    directedTo: 'Queen',
+    question: `How should we revise the approved design given: ${reason.slice(0, 240)}?`,
+    resolved: false,
+  });
+
+  const updated = await prisma.deliberationState.update({
+    where: { id: state.id },
+    data: {
+      status: 'REOPENED',
+      disagreementsJson: JSON.stringify(disagreements),
+      unresolvedQuestionsJson: JSON.stringify(questions),
+      lastAssessmentReason: `Reopened by ${findingSource}: ${reason.slice(0, 200)}`,
+    },
+  });
+
+  await postMeetingMessage({
+    roomId: state.roomId,
+    threadId: state.threadId,
+    authorName: isRegisteredAgent(findingSource) ? findingSource : 'System',
+    authorType: isRegisteredAgent(findingSource) ? 'AGENT' : 'SYSTEM',
+    messageType: 'CHALLENGE',
+    content: `@Queen @Architect Reopening deliberation due to implementation finding: ${reason}`,
+    referencedFiles: affectedFiles,
+    mentions: ['Queen', 'Architect'],
+    isImportant: true,
+  }).catch(() => {});
+
+  emitDeliberationLog(conversationId, {
+    round: state.roundCount,
+    actor: findingSource,
+    addressedTo: 'Queen',
+    topicOrProposal: reason.slice(0, 80),
+    queenAction: 'REOPEN',
+    reason: `Implementation finding reopened deliberation: ${reason.slice(0, 140)}`,
+  });
+
+  return updated;
+}
+
+export interface RunContinuousDeliberationParams {
+  conversationId: string;
+  pipelineRunId?: string;
+  topic: string;
+  topicTitle: string;
+  originalObjective: string;
+  initialProposalContext: string;
+  seedAgents?: string[];
+  referencedFiles?: string[];
+  maxRounds?: number;
+  inferenceTurnFn?: DeliberationInferenceFn;
+}
+
+export interface ContinuousDeliberationResult {
+  roomId: string;
+  threadId: string;
+  deliberationId: string;
+  status: 'CONCLUDED' | 'NEEDS_CLARIFICATION' | 'SKIPPED';
+  roundsExecuted: number;
+  decisionId?: string;
+  finalOutcome?: QueenFinalOutcome;
+  observableLogs: ObservableDeliberationLog[];
+  participatingAgents: string[];
+}
+
+/**
+ * Core Continuous Deliberative Consensus (CDC) Engine:
+ * - Maintains persistent structured DeliberationState (Section 10)
+ * - Allows repeated, targeted multi-agent turns (challenge, revise, withdraw, acknowledge)
+ * - Requires epistemic labeling (facts vs reasoning vs assumptions vs unverified claims)
+ * - Uses Queen Decision Gate across all 5 criteria (A-E) rather than fixed rounds or majority vote
+ * - Prevents duplicate/zero-value loops & premature convergence
+ */
+export async function runContinuousDeliberativeConsensus(
+  params: RunContinuousDeliberationParams
+): Promise<ContinuousDeliberationResult> {
+  if (!isMeetingRoomEnabled()) {
+    throw new Error('Meeting Room feature is disabled by configuration.');
+  }
+
+  const {
+    conversationId,
+    pipelineRunId,
+    topic,
+    topicTitle,
+    originalObjective,
+    initialProposalContext,
+    seedAgents = ['Planner', 'Architect', 'Security'],
+    referencedFiles = [],
+    maxRounds = 6,
+    inferenceTurnFn = runInferenceTurn,
+  } = params;
+
+  const room = await getOrCreateMeetingRoom({
+    conversationId,
+    pipelineRunId,
+    objective: originalObjective,
+    stageName: 'Queen',
+  });
+
+  if (room.status !== 'ACTIVE') {
+    return {
+      roomId: room.id,
+      threadId: '',
+      deliberationId: '',
+      status: 'SKIPPED',
+      roundsExecuted: 0,
+      observableLogs: [],
+      participatingAgents: [],
+    };
+  }
+
+  const directory = getRegisteredAgentDirectory();
+  for (const meta of directory) {
+    await joinMeetingRoom({
+      roomId: room.id,
+      agentName: meta.agentName,
+      currentAssignment: meta.role,
+    }).catch(() => {});
+  }
+
+  const thread = await createMeetingThread({
+    roomId: room.id,
+    topic,
+    title: topicTitle,
+    category: 'architecture',
+    createdBy: 'Queen',
+  });
+
+  // Load or create structured DeliberationState
+  let stateRow = await prisma.deliberationState.create({
+    data: {
+      conversationId,
+      roomId: room.id,
+      threadId: thread.id,
+      status: 'DELIBERATING',
+      roundCount: 0,
+      maxRounds,
+      originalObjective,
+      queenInterpretation: originalObjective,
+      constraintsJson: '[]',
+      activeProposalsJson: JSON.stringify([
+        {
+          id: 'P1',
+          author: 'Queen',
+          title: topicTitle,
+          summary: initialProposalContext.slice(0, 800),
+          status: 'ACTIVE',
+        },
+      ]),
+      argumentsJson: '[]',
+      disagreementsJson: '[]',
+      positionChangesJson: '[]',
+      unresolvedQuestionsJson: '[]',
+      rejectedAlternativesJson: '[]',
+    },
+  });
+
+  const observableLogs: ObservableDeliberationLog[] = [];
+  const seenArgHashes = new Set<string>();
+  const participatingSet = new Set<string>(['Queen']);
+
+  const constraints = safeParseJson<string[]>(stateRow.constraintsJson, []);
+  const proposals = safeParseJson<DeliberationProposal[]>(stateRow.activeProposalsJson, []);
+  const args = safeParseJson<DeliberationArgument[]>(stateRow.argumentsJson, []);
+  const disagreements = safeParseJson<DeliberationDisagreement[]>(stateRow.disagreementsJson, []);
+  const positionChanges = safeParseJson<DeliberationPositionChange[]>(stateRow.positionChangesJson, []);
+  const questions = safeParseJson<DeliberationQuestion[]>(stateRow.unresolvedQuestionsJson, []);
+  const rejected = safeParseJson<RejectedAlternative[]>(stateRow.rejectedAlternativesJson, []);
+
+  // Load referenced workspace files (bounded)
+  const fileExcerpts: string[] = [];
+  for (const fp of referencedFiles.slice(0, 2)) {
+    const content = await readVirtualFile(conversationId, fp).catch(() => null);
+    if (content) {
+      fileExcerpts.push(`--- File: ${fp} ---\n${content.slice(0, 2200)}`);
+    }
+  }
+
+  let nextSpeakers: string[] = seedAgents.filter((a) => isRegisteredAgent(a) && a !== 'Queen');
+  let queenPromptDirective = `Evaluate the initial objective & context, challenge assumptions, and surface disagreements or missing constraints.`;
+
+  for (let round = 1; round <= maxRounds; round++) {
+    // 1. Targeted Agent Deliberation Turns (agents may speak repeatedly across rounds when needed)
+    const speakersThisRound = Array.from(new Set(nextSpeakers)).slice(0, 3);
+    for (const agentName of speakersThisRound) {
+      const meta = getRegisteredAgentMetadata(agentName);
+      if (!meta) continue;
+
+      const memoryText = summarizeDeliberationMemory({
+        originalObjective,
+        queenInterpretation: stateRow.queenInterpretation,
+        constraints,
+        proposals,
+        args,
+        disagreements,
+        positionChanges,
+        questions,
+        rejected,
+      });
+
+      const sysMsg = [
+        `You are ${agentName} (${meta.role}) in AutoCoder's Continuous Deliberative Consensus (CDC).`,
+        `Specialization: ${meta.specialization}.`,
+        `You may propose, challenge another agent (or @Queen if flawed), clarify, revise your earlier position, withdraw an error, or acknowledge a superior solution.`,
+        `Do NOT repeat arguments already in memory. Distinguish VERIFIED_FACT, TECHNICAL_REASONING, ASSUMPTION, PREFERENCE, and UNVERIFIED_CLAIM. Never fabricate evidence.`,
+        `Respond STRICTLY with JSON: { "message": string, "directedTo": string, "stance": "PROPOSE"|"CHALLENGE"|"CLARIFY"|"REVISE_POSITION"|"WITHDRAW"|"ACKNOWLEDGE"|"SUPPORT", "epistemicType": "VERIFIED_FACT"|"TECHNICAL_REASONING"|"ASSUMPTION"|"PREFERENCE"|"UNVERIFIED_CLAIM", "challengesQueenInterpretation": boolean, "revisedFrom": string|null, "revisedTo": string|null, "revisionReason": string|null, "newDisagreement": string|null, "resolvedDisagreementId": string|null, "newQuestion": string|null, "alternativeProposal": { "title": string, "summary": string }|null, "nextNeededAgent": string|null }`,
+        SECURITY_BOUNDARY_NOTICE,
+      ].join('\n\n');
+
+      const usrMsg = [
+        memoryText,
+        fileExcerpts.length > 0 ? `=== REFERENCED FILES ===\n${fileExcerpts.join('\n\n')}` : '',
+        `=== ROUND ${round} FOCUS (Directed by @Queen) ===\n${queenPromptDirective}`,
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      let turnRes: InferenceTurnResult;
+      try {
+        turnRes = await inferenceTurnFn(
+          [
+            { role: 'system', content: sysMsg },
+            { role: 'user', content: usrMsg },
+          ],
+          { temperature: Math.min(AGENT_DEFS[agentName].temperature ?? 0.3, 0.4), maxTokens: 450 }
+        );
+      } catch {
+        continue;
+      }
+
+      const parsed = extractJsonObject(turnRes.content);
+      const rawMessage = sanitizePublicDiscussionContent(
+        typeof parsed?.message === 'string' && parsed.message.trim()
+          ? parsed.message.trim()
+          : turnRes.content
+      );
+      if (!rawMessage) continue;
+
+      // Deduplication / zero-value guard per agent
+      const msgHash = crypto
+        .createHash('sha256')
+        .update(`${agentName}:${rawMessage.toLowerCase().trim()}`)
+        .digest('hex');
+      if (seenArgHashes.has(msgHash)) continue;
+      seenArgHashes.add(msgHash);
+
+      participatingSet.add(agentName);
+      const stance: ArgumentStance = (parsed?.stance as ArgumentStance) || 'SUPPORT';
+      const epistemicType: EpistemicType =
+        (parsed?.epistemicType as EpistemicType) || 'TECHNICAL_REASONING';
+      const directedTo = typeof parsed?.directedTo === 'string' && parsed.directedTo.trim()
+        ? parsed.directedTo.trim()
+        : 'Queen';
+
+      args.push({
+        id: `A${args.length + 1}`,
+        round,
+        agent: agentName,
+        directedTo,
+        stance,
+        epistemicType,
+        content: rawMessage,
+      });
+
+      const posChanged = Boolean(
+        (stance === 'REVISE_POSITION' || stance === 'WITHDRAW' || stance === 'ACKNOWLEDGE') &&
+          parsed?.revisedTo
+      );
+      if (posChanged) {
+        positionChanges.push({
+          round,
+          agent: agentName,
+          fromPosition: String(parsed?.revisedFrom || 'Prior position'),
+          toPosition: String(parsed?.revisedTo),
+          reason: String(parsed?.revisionReason || 'Addressed technical counterargument'),
+        });
+      }
+
+      if (typeof parsed?.newDisagreement === 'string' && parsed.newDisagreement.trim()) {
+        disagreements.push({
+          id: `D${disagreements.length + 1}`,
+          issue: parsed.newDisagreement.trim(),
+          parties: [agentName, directedTo],
+          assumptions: [epistemicType === 'ASSUMPTION' ? rawMessage.slice(0, 140) : 'Requires verification'],
+          resolved: false,
+        });
+      } else if (stance === 'CHALLENGE') {
+        disagreements.push({
+          id: `D${disagreements.length + 1}`,
+          issue: rawMessage.slice(0, 180),
+          parties: [agentName, directedTo],
+          assumptions: [epistemicType],
+          resolved: false,
+        });
+      }
+
+      if (typeof parsed?.resolvedDisagreementId === 'string') {
+        const targetDis = disagreements.find((d) => d.id === parsed.resolvedDisagreementId);
+        if (targetDis) {
+          targetDis.resolved = true;
+          targetDis.resolutionNote = `Resolved by ${agentName} in round ${round}`;
+        }
+      }
+
+      if (typeof parsed?.newQuestion === 'string' && parsed.newQuestion.trim()) {
+        questions.push({
+          id: `Q${questions.length + 1}`,
+          askedBy: agentName,
+          directedTo,
+          question: parsed.newQuestion.trim(),
+          resolved: false,
+        });
+      }
+
+      if (parsed?.alternativeProposal?.title && parsed?.alternativeProposal?.summary) {
+        proposals.push({
+          id: `P${proposals.length + 1}`,
+          author: agentName,
+          title: String(parsed.alternativeProposal.title),
+          summary: String(parsed.alternativeProposal.summary),
+          status: 'ACTIVE',
+        });
+      }
+
+      await postMeetingMessage({
+        roomId: room.id,
+        threadId: thread.id,
+        authorName: agentName,
+        authorType: 'AGENT',
+        messageType: stance === 'CHALLENGE' ? 'CHALLENGE' : stance === 'CLARIFY' ? 'ASSISTANCE_REQUEST' : 'DISCUSSION',
+        content: `[${epistemicType}${posChanged ? ' | POSITION REVISED' : ''}] ${rawMessage}`,
+        referencedFiles,
+        mentions: isRegisteredAgent(directedTo) ? [directedTo] : [],
+        isImportant: stance === 'CHALLENGE' || posChanged,
+      });
+
+      const logEntry: ObservableDeliberationLog = {
+        round,
+        actor: agentName,
+        addressedTo: directedTo,
+        topicOrProposal: topicTitle,
+        stance,
+        positionChanged: posChanged,
+        reason: rawMessage.slice(0, 160),
+      };
+      observableLogs.push(logEntry);
+      emitDeliberationLog(conversationId, logEntry);
+    }
+
+    // 2. Queen Central Evaluation & Decision Gate (Sections 2, 6, 7, 11)
+    const memoryForQueen = summarizeDeliberationMemory({
+      originalObjective,
+      queenInterpretation: stateRow.queenInterpretation,
+      constraints,
+      proposals,
+      args,
+      disagreements,
+      positionChanges,
+      questions,
+      rejected,
+    });
+
+    const isFinalBudgetRound = round >= maxRounds;
+    const queenSys = [
+      `You are Queen, central interpretation and decision authority of AutoCoder's Continuous Deliberative Consensus.`,
+      `Do NOT blindly follow majority vote or treat agreement as correctness. Reconsider your own interpretation if an agent identifies a genuine flaw.`,
+      `Evaluate ALL 5 Decision Gate criteria strictly: (A) objectiveAlignment, (B) technicalCoherence, (C) feasibility, (D) qualityAndSafety, (E) reasonedAgreement.`,
+      `You may output action="CONCLUDE" ONLY if ALL 5 criteria are true and meaningful objections are addressed. Otherwise output action="CONTINUE" with specific nextAgents (who may speak again) and a targeted directive question, OR action="NEEDS_CLARIFICATION" if critical user info is missing.`,
+      isFinalBudgetRound
+        ? `FINAL BUDGET ASSESSMENT (Round ${round}/${maxRounds}): You are at the iteration limit. Do NOT auto-accept unresolved critical flaws; choose CONCLUDE only if justified, otherwise NEEDS_CLARIFICATION with unresolved risks.`
+        : '',
+      `Respond STRICTLY in JSON: { "action": "CONTINUE"|"CONCLUDE"|"NEEDS_CLARIFICATION", "updatedInterpretation": string, "assessmentReason": string, "criteria": { "objectiveAlignment": boolean, "technicalCoherence": boolean, "feasibility": boolean, "qualityAndSafety": boolean, "reasonedAgreement": boolean }, "resolvedDisagreementIds": string[], "rejectedAlternatives": [{"proposal": string, "reason": string}], "nextAgents": string[], "nextDirective": string, "finalOutcome": { "decision": string, "interpretation": string, "rationale": string, "collectiveContributions": string[], "rejectedAlternatives": [{"proposal": string, "reason": string}], "unresolvedRisks": string[], "implementationPlan": string[], "validationCriteria": string[] } | null }`,
+      SECURITY_BOUNDARY_NOTICE,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    let queenTurn: InferenceTurnResult;
+    try {
+      queenTurn = await inferenceTurnFn(
+        [
+          { role: 'system', content: queenSys },
+          { role: 'user', content: memoryForQueen },
+        ],
+        { temperature: 0.2, maxTokens: 700 }
+      );
+    } catch (err: any) {
+      return {
+        roomId: room.id,
+        threadId: thread.id,
+        deliberationId: stateRow.id,
+        status: 'SKIPPED',
+        roundsExecuted: round,
+        observableLogs,
+        participatingAgents: Array.from(participatingSet),
+      };
+    }
+
+    const qJson = extractJsonObject(queenTurn.content) || {};
+    if (typeof qJson.updatedInterpretation === 'string' && qJson.updatedInterpretation.trim()) {
+      stateRow.queenInterpretation = qJson.updatedInterpretation.trim();
+    }
+    if (Array.isArray(qJson.resolvedDisagreementIds)) {
+      for (const id of qJson.resolvedDisagreementIds) {
+        const found = disagreements.find((d) => d.id === id);
+        if (found) {
+          found.resolved = true;
+          found.resolutionNote = qJson.assessmentReason || 'Resolved at Queen Gate';
+        }
+      }
+    }
+    if (Array.isArray(qJson.rejectedAlternatives)) {
+      for (const ra of qJson.rejectedAlternatives) {
+        if (ra?.proposal && !rejected.some((x) => x.proposal === ra.proposal)) {
+          rejected.push({ proposal: String(ra.proposal), reason: String(ra.reason || 'Rejected by Queen') });
+        }
+      }
+    }
+
+    const criteria: QueenGateCriteria = {
+      objectiveAlignment: Boolean(qJson.criteria?.objectiveAlignment),
+      technicalCoherence: Boolean(qJson.criteria?.technicalCoherence),
+      feasibility: Boolean(qJson.criteria?.feasibility),
+      qualityAndSafety: Boolean(qJson.criteria?.qualityAndSafety),
+      reasonedAgreement: Boolean(qJson.criteria?.reasonedAgreement),
+    };
+
+    let requestedAction: 'CONTINUE' | 'CONCLUDE' | 'NEEDS_CLARIFICATION' =
+      qJson.action === 'CONCLUDE' || qJson.action === 'NEEDS_CLARIFICATION' ? qJson.action : 'CONTINUE';
+
+    // Fail-closed Gate invariant (Section 7): reject premature CONCLUDE if any criterion A-E is false
+    const hasOpenDisagreement = disagreements.some((d) => !d.resolved);
+    if (requestedAction === 'CONCLUDE' && !allQueenCriteriaSatisfied(criteria)) {
+      requestedAction = isFinalBudgetRound ? 'NEEDS_CLARIFICATION' : 'CONTINUE';
+    }
+    if (requestedAction === 'CONCLUDE' && hasOpenDisagreement && !isFinalBudgetRound) {
+      requestedAction = 'CONTINUE';
+    }
+
+    const assessmentReason =
+      typeof qJson.assessmentReason === 'string' && qJson.assessmentReason.trim()
+        ? qJson.assessmentReason.trim()
+        : `Queen evaluated Round ${round}`;
+
+    const qLog: ObservableDeliberationLog = {
+      round,
+      actor: 'Queen',
+      addressedTo: requestedAction === 'CONTINUE' ? (qJson.nextAgents || []).join(', ') || 'Team' : 'All',
+      topicOrProposal: topicTitle,
+      queenAction: requestedAction,
+      reason: assessmentReason,
+    };
+    observableLogs.push(qLog);
+    emitDeliberationLog(conversationId, qLog);
+
+    if (requestedAction === 'CONCLUDE') {
+      const outcome: QueenFinalOutcome = {
+        decision: qJson.finalOutcome?.decision || `Proceed with aligned technical plan for "${topicTitle}"`,
+        interpretation: qJson.finalOutcome?.interpretation || stateRow.queenInterpretation,
+        rationale: qJson.finalOutcome?.rationale || assessmentReason,
+        collectiveContributions: Array.isArray(qJson.finalOutcome?.collectiveContributions)
+          ? qJson.finalOutcome.collectiveContributions
+          : args.map((a) => `${a.agent}: ${a.content.slice(0, 140)}`),
+        rejectedAlternatives: Array.isArray(qJson.finalOutcome?.rejectedAlternatives)
+          ? qJson.finalOutcome.rejectedAlternatives
+          : rejected,
+        unresolvedRisks: Array.isArray(qJson.finalOutcome?.unresolvedRisks)
+          ? qJson.finalOutcome.unresolvedRisks
+          : disagreements.filter((d) => !d.resolved).map((d) => d.issue),
+        implementationPlan: Array.isArray(qJson.finalOutcome?.implementationPlan)
+          ? qJson.finalOutcome.implementationPlan
+          : ['Execute downstream pipeline stages against this approved decision'],
+        validationCriteria: Array.isArray(qJson.finalOutcome?.validationCriteria)
+          ? qJson.finalOutcome.validationCriteria
+          : ['All contract checks, Tester verification, and Security gate pass'],
+      };
+
+      await prisma.deliberationState.update({
+        where: { id: stateRow.id },
+        data: {
+          status: 'CONCLUDED',
+          roundCount: round,
+          queenInterpretation: stateRow.queenInterpretation,
+          activeProposalsJson: JSON.stringify(proposals),
+          argumentsJson: JSON.stringify(args),
+          disagreementsJson: JSON.stringify(disagreements),
+          positionChangesJson: JSON.stringify(positionChanges),
+          unresolvedQuestionsJson: JSON.stringify(questions),
+          rejectedAlternativesJson: JSON.stringify(rejected),
+          finalOutcomeJson: JSON.stringify(outcome),
+          lastAssessmentReason: assessmentReason,
+        },
+      });
+
+      const formatted = formatQueenFinalOutcomeMarkdown(outcome);
+      await postMeetingMessage({
+        roomId: room.id,
+        threadId: thread.id,
+        authorName: 'Queen',
+        authorType: 'AGENT',
+        messageType: 'DECISION_PROPOSAL',
+        content: formatted,
+        referencedFiles,
+        isImportant: true,
+      });
+
+      const rec = await proposeDecisionRecord({
+        roomId: room.id,
+        threadId: thread.id,
+        title: outcome.decision.slice(0, 120),
+        context: outcome.interpretation,
+        problem: topicTitle,
+        alternatives: proposals.map((p) => `${p.title} (${p.author})`),
+        participatingAgents: Array.from(participatingSet),
+        argumentsPresented: args.map((a) => ({ agent: a.agent, argument: `[${a.stance}/${a.epistemicType}] ${a.content}` })),
+        decision: outcome.decision,
+        supportingEvidence: `CDC concluded in ${round} round(s): ${outcome.rationale}`,
+        associatedFiles: referencedFiles,
+        status: 'PROPOSED',
+        proposedBy: 'Queen',
+      });
+
+      await updateDecisionStatus({
+        decisionId: rec.id,
+        status: 'ACCEPTED',
+        actor: 'Queen',
+        supportingEvidence: `Queen Decision Gate passed (A-E) after ${round} iterative round(s).`,
+      });
+
+      await prisma.meetingThread.update({
+        where: { id: thread.id },
+        data: { status: 'RESOLVED' },
+      }).catch(() => {});
+
+      return {
+        roomId: room.id,
+        threadId: thread.id,
+        deliberationId: stateRow.id,
+        status: 'CONCLUDED',
+        roundsExecuted: round,
+        decisionId: rec.id,
+        finalOutcome: outcome,
+        observableLogs,
+        participatingAgents: Array.from(participatingSet),
+      };
+    }
+
+    if (requestedAction === 'NEEDS_CLARIFICATION' || isFinalBudgetRound) {
+      await prisma.deliberationState.update({
+        where: { id: stateRow.id },
+        data: {
+          status: 'NEEDS_CLARIFICATION',
+          roundCount: round,
+          queenInterpretation: stateRow.queenInterpretation,
+          activeProposalsJson: JSON.stringify(proposals),
+          argumentsJson: JSON.stringify(args),
+          disagreementsJson: JSON.stringify(disagreements),
+          positionChangesJson: JSON.stringify(positionChanges),
+          unresolvedQuestionsJson: JSON.stringify(questions),
+          rejectedAlternativesJson: JSON.stringify(rejected),
+          lastAssessmentReason: assessmentReason,
+        },
+      });
+
+      await postMeetingMessage({
+        roomId: room.id,
+        threadId: thread.id,
+        authorName: 'Queen',
+        authorType: 'AGENT',
+        messageType: 'CHALLENGE',
+        content: `[DELIBERATION PAUSED — CLARIFICATION REQUIRED]\n${assessmentReason}\nUnresolved Disagreements:\n${
+          disagreements.filter((d) => !d.resolved).map((d) => `- ${d.issue}`).join('\n') || '- Criteria A-E not yet satisfied'
+        }`,
+        referencedFiles,
+        isImportant: true,
+      });
+
+      return {
+        roomId: room.id,
+        threadId: thread.id,
+        deliberationId: stateRow.id,
+        status: 'NEEDS_CLARIFICATION',
+        roundsExecuted: round,
+        observableLogs,
+        participatingAgents: Array.from(participatingSet),
+      };
+    }
+
+    // CONTINUE: persist state & schedule next targeted agents (including repeated turns!)
+    await prisma.deliberationState.update({
+      where: { id: stateRow.id },
+      data: {
+        status: 'DELIBERATING',
+        roundCount: round,
+        queenInterpretation: stateRow.queenInterpretation,
+        activeProposalsJson: JSON.stringify(proposals),
+        argumentsJson: JSON.stringify(args),
+        disagreementsJson: JSON.stringify(disagreements),
+        positionChangesJson: JSON.stringify(positionChanges),
+        unresolvedQuestionsJson: JSON.stringify(questions),
+        rejectedAlternativesJson: JSON.stringify(rejected),
+        lastAssessmentReason: assessmentReason,
+      },
+    });
+
+    const requestedNext = Array.isArray(qJson.nextAgents)
+      ? qJson.nextAgents.filter((a: unknown) => typeof a === 'string' && isRegisteredAgent(a) && a !== 'Queen')
+      : [];
+    nextSpeakers = requestedNext.length > 0 ? requestedNext : ['Architect', 'Security'];
+    const rawDirective =
+      typeof qJson.nextDirective === 'string' && qJson.nextDirective.trim()
+        ? qJson.nextDirective.trim()
+        : assessmentReason;
+
+    // Section 5: Ensure Queen asks specific, answer-constrained specialist requests instead of vague open questions
+    queenPromptDirective =
+      rawDirective.length >= 90
+        ? rawDirective
+        : buildQueenSpecificQuestion({
+            targetAgent: nextSpeakers[0],
+            issueTitle: topicTitle,
+            missingDecision: rawDirective,
+          });
+
+    await postMeetingMessage({
+      roomId: room.id,
+      threadId: thread.id,
+      authorName: 'Queen',
+      authorType: 'AGENT',
+      messageType: 'ASSISTANCE_REQUEST',
+      content: `${nextSpeakers.map((a) => `@${a}`).join(' ')} ${queenPromptDirective}`,
+      mentions: nextSpeakers,
+      referencedFiles,
+    });
+  }
+
+  return {
+    roomId: room.id,
+    threadId: thread.id,
+    deliberationId: stateRow.id,
+    status: 'NEEDS_CLARIFICATION',
+    roundsExecuted: maxRounds,
+    observableLogs,
+    participatingAgents: Array.from(participatingSet),
+  };
+}
+
+export interface ReviewDraftArtifactParams {
+  conversationId: string;
+  pipelineRunId?: string;
+  stageName: string;
+  artifactName: string;
+  draftContent: string;
+  upstreamArtifacts?: Record<string, string>;
+  importanceLevel: 'LEVEL_1_ROUTINE' | 'LEVEL_2_CROSS_FUNCTIONAL' | 'LEVEL_3_COLLECTIVE';
+  recommendedAgents: string[];
+  originalObjective: string;
+  reviseDraftFn?: (revisionDirectives: string, currentDraft: string) => Promise<string>;
+  maxRevisionCycles?: number;
+  inferenceTurnFn?: DeliberationInferenceFn;
+}
+
+export interface DraftReviewResult {
+  finalized: boolean;
+  skippedReview: boolean;
+  finalContent: string;
+  revisionCount: number;
+  deliberationId?: string;
+  decisionId?: string;
+  blockingReason?: string;
+  unresolvedConcerns: string[];
+  participatingAgents: string[];
+}
+
+const STAGE_SCOPE_GUIDANCE: Record<string, string> = {
+  Architect:
+    'architecture.md ONLY defines Tech Stack, Project Folder Structure, Project Files, Modules (Owned Files + Depends On), and Conventions. Architect is FORBIDDEN from defining database SQL/Prisma schemas, API CRUD endpoint contracts, or implementation code (those belong to System, Blueprinter, and Coder). Raise CRITICAL objections ONLY for missing files/modules, Tech Stack contradictions (e.g. Authentication), cycle/ownership errors, or folder topology defects.',
+  System:
+    'backend_spec.md defines Database Design, Seed Data, and API Endpoints mapped to approved architecture.md files. Do NOT demand frontend CSS/UI styling or source code implementations.',
+  Blueprinter:
+    'blueprint.md defines per-file interfaces, exports, and dependencies strictly for files authorized in architecture.md.',
+};
+
+function classifyStageDraftObjectionScope(
+  stageName: string,
+  issue: string
+): { scope: 'IN_STAGE_SCOPE' | 'DOWNSTREAM_HANDOFF'; targetOwner?: string } {
+  if (stageName !== 'Architect') {
+    return { scope: 'IN_STAGE_SCOPE' };
+  }
+
+  const lower = issue.toLowerCase();
+  const citesArchInScopeConcept =
+    /\b(?:tech stack|project folder structure|project files|owned files|depends on|dependency cycle|cycle|authentication:\s*none|missing file|unclaimed|orphan|conventions|dynamic segment|next\.js)\b/i.test(
+      lower
+    );
+
+  if (citesArchInScopeConcept) {
+    return { scope: 'IN_STAGE_SCOPE' };
+  }
+
+  if (
+    /\b(?:database schema|prisma\/schema\.prisma|tables for|columns|foreign key|relationships and constraints|data model definitions|persisted and managed server-side)\b/i.test(
+      lower
+    )
+  ) {
+    return { scope: 'DOWNSTREAM_HANDOFF', targetOwner: 'System' };
+  }
+
+  if (
+    /\b(?:api endpoint contracts|crud operations|input validation and sanitization|request\/response|http status codes)\b/i.test(
+      lower
+    )
+  ) {
+    return { scope: 'DOWNSTREAM_HANDOFF', targetOwner: 'System' };
+  }
+
+  if (
+    /\b(?:secret management|loading .*keys.*environment variables|secure vaults|implementation code|unit tests?)\b/i.test(
+      lower
+    )
+  ) {
+    return { scope: 'DOWNSTREAM_HANDOFF', targetOwner: 'Coder / Security' };
+  }
+
+  return { scope: 'IN_STAGE_SCOPE' };
+}
+
+/**
+ * Section 3 Collective Artifact Review Before Finalization:
+ * Distinguishes Draft Generation -> Collective Review -> Revision -> Finalization.
+ * Foundational artifacts (e.g., Blueprinter blueprint.md, Architect architecture.md, System backend_spec.md)
+ * cannot be finalized while in-scope critical specialist objections remain unresolved;
+ * downstream implementation/schema/endpoint concerns are routed cleanly as DOWNSTREAM_HANDOFF directives.
+ */
+export async function reviewDraftArtifactBeforeFinalization(
+  params: ReviewDraftArtifactParams
+): Promise<DraftReviewResult> {
+  const {
+    conversationId,
+    pipelineRunId,
+    stageName,
+    artifactName,
+    draftContent,
+    upstreamArtifacts = {},
+    importanceLevel,
+    recommendedAgents,
+    originalObjective,
+    reviseDraftFn,
+    maxRevisionCycles = 2,
+    inferenceTurnFn,
+  } = params;
+
+  if (!isMeetingRoomEnabled() || importanceLevel === 'LEVEL_1_ROUTINE') {
+    return {
+      finalized: true,
+      skippedReview: true,
+      finalContent: draftContent,
+      revisionCount: 0,
+      unresolvedConcerns: [],
+      participatingAgents: [stageName],
+    };
+  }
+
+  if (process.env.MOCK_INFERENCE === 'true' && !inferenceTurnFn) {
+    return {
+      finalized: true,
+      skippedReview: true,
+      finalContent: draftContent,
+      revisionCount: 0,
+      unresolvedConcerns: [],
+      participatingAgents: [stageName],
+    };
+  }
+
+  const turnFn = inferenceTurnFn || runInferenceTurn;
+  const room = await getOrCreateMeetingRoom({
+    conversationId,
+    pipelineRunId,
+    objective: originalObjective,
+    stageName,
+  });
+
+  const thread = await createMeetingThread({
+    roomId: room.id,
+    topic: `draft-review-${artifactName.replace(/[^a-z0-9]/gi, '-').toLowerCase()}`,
+    title: `[${importanceLevel}] Collective Draft Review: ${artifactName}`,
+    category: stageName === 'System' ? 'api' : stageName === 'Designer' ? 'frontend' : 'architecture',
+    createdBy: stageName,
+  });
+
+  const delib = await prisma.deliberationState.create({
+    data: {
+      conversationId,
+      roomId: room.id,
+      threadId: thread.id,
+      importanceLevel,
+      relatedArtifact: artifactName,
+      revisionCount: 0,
+      status: 'DELIBERATING',
+      roundCount: 0,
+      maxRounds: maxRevisionCycles,
+      originalObjective,
+      queenInterpretation: originalObjective,
+      activeProposalsJson: JSON.stringify([
+        {
+          id: 'DRAFT-1',
+          author: stageName,
+          title: `Draft ${artifactName}`,
+          summary: draftContent.slice(0, 600),
+          status: 'ACTIVE',
+        },
+      ]),
+    },
+  });
+
+  await postMeetingMessage({
+    roomId: room.id,
+    threadId: thread.id,
+    authorName: isRegisteredAgent(stageName) ? stageName : 'System',
+    authorType: isRegisteredAgent(stageName) ? 'AGENT' : 'SYSTEM',
+    messageType: 'REVIEW_REQUEST',
+    content: `[DRAFT AWAITING REVIEW] Submitting draft \`${artifactName}\` (${draftContent.length} chars) for ${importanceLevel} review before finalization.`,
+    referencedFiles: [artifactName, ...Object.keys(upstreamArtifacts)],
+    mentions: recommendedAgents.filter((a) => isRegisteredAgent(a)),
+    isImportant: true,
+  });
+
+  let currentDraft = draftContent;
+  let revisionCount = 0;
+  const participatingSet = new Set<string>([stageName, 'Queen']);
+  const significantChallenges: string[] = [];
+  const revisionsSummary: string[] = [];
+
+  const upstreamContextExcerpt = Object.entries(upstreamArtifacts)
+    .slice(0, 4)
+    .map(([k, v]) => `--- Upstream ${k} ---\n${v.slice(0, 1400)}`)
+    .join('\n\n');
+
+  for (let cycle = 1; cycle <= maxRevisionCycles; cycle++) {
+    const cycleObjections: Array<{ agent: string; severity: 'CRITICAL' | 'ADVISORY'; issue: string }> = [];
+    const downstreamHandoffs: Array<{ agent: string; targetOwner: string; issue: string }> = [];
+
+    for (const reviewer of recommendedAgents) {
+      if (reviewer === stageName || reviewer === 'Queen' || !isRegisteredAgent(reviewer)) continue;
+      const meta = getRegisteredAgentMetadata(reviewer);
+      if (!meta) continue;
+
+      const scopeRule = STAGE_SCOPE_GUIDANCE[stageName] || '';
+      const sysMsg = [
+        `You are ${reviewer} (${meta.role}) inspecting draft foundational artifact "${artifactName}" created by ${stageName}.`,
+        `Specialization: ${meta.specialization}.`,
+        scopeRule ? `STAGE SCOPE BOUNDARY: ${scopeRule}` : '',
+        `Inspect the ACTUAL draft and upstream dependencies carefully.`,
+        `DO NOT demand work that belongs to a downstream stage (such as DB table schemas, API CRUD contracts, or code implementation inside architecture.md).`,
+        `DO NOT manufacture a message if you have no meaningful in-scope finding: set "hasContribution": false and "message": "NO_CONTRIBUTION".`,
+        `Only set "hasContribution": true if you found a real in-scope gap, contradiction, missing file/module, or feasibility blocker.`,
+        `Respond STRICTLY in JSON: { "hasContribution": boolean, "severity": "CRITICAL"|"ADVISORY", "message": string }`,
+        SECURITY_BOUNDARY_NOTICE,
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      const usrMsg = [
+        `Original Objective: ${originalObjective}`,
+        upstreamContextExcerpt,
+        `=== DRAFT ARTIFACT: ${artifactName} (Revision ${revisionCount}) ===\n${currentDraft.slice(0, 5000)}`,
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      let res: InferenceTurnResult;
+      try {
+        res = await turnFn(
+          [
+            { role: 'system', content: sysMsg },
+            { role: 'user', content: usrMsg },
+          ],
+          { temperature: 0.2, maxTokens: 320 }
+        );
+      } catch {
+        continue;
+      }
+
+      const parsed = extractJsonObject(res.content);
+      const hasContrib = parsed ? Boolean(parsed.hasContribution) : !/NO_CONTRIBUTION/i.test(res.content);
+      const body = sanitizePublicDiscussionContent(parsed?.message || res.content);
+
+      if (!hasContrib || !body || /^NO_CONTRIBUTION$/i.test(body.trim())) {
+        // Section 4: Do NOT force empty messages into Meeting Room
+        continue;
+      }
+
+      participatingSet.add(reviewer);
+      let severity: 'CRITICAL' | 'ADVISORY' = parsed?.severity === 'CRITICAL' ? 'CRITICAL' : 'ADVISORY';
+      const scopeCheck = classifyStageDraftObjectionScope(stageName, body);
+
+      // Priority 1: Suppress semantically duplicate objections in the same cycle
+      const existingCycleTexts = [
+        ...cycleObjections.map((o) => o.issue),
+        ...downstreamHandoffs.map((h) => h.issue),
+      ];
+      if (isSemanticallyDuplicateMessage(body, existingCycleTexts, 0.72)) {
+        continue;
+      }
+
+      // Priority 5: Flag ungrounded implementation/test claims in draft review
+      const existingVfsRows = await prisma.virtualFile
+        .findMany({ where: { conversationId }, select: { filePath: true } })
+        .catch(() => []);
+      const grounded = checkUnsupportedClaims({
+        text: body,
+        existingVfsFiles: existingVfsRows.map((r) => r.filePath),
+        testsExecuted: stageName === 'Tester',
+        phase: stageName,
+      });
+
+      if (scopeCheck.scope === 'DOWNSTREAM_HANDOFF') {
+        const targetOwner = scopeCheck.targetOwner || 'Downstream Stages';
+        downstreamHandoffs.push({ agent: reviewer, targetOwner, issue: body });
+        await postMeetingMessage({
+          roomId: room.id,
+          threadId: thread.id,
+          authorName: reviewer,
+          authorType: 'AGENT',
+          messageType: 'DISCUSSION',
+          content: `[DOWNSTREAM_HANDOFF -> ${targetOwner}] ${grounded.annotatedContent}`,
+          referencedFiles: [artifactName],
+          mentions: [targetOwner.split('/')[0].trim()].filter((m) => isRegisteredAgent(m)),
+          isImportant: false,
+        });
+        continue;
+      }
+
+      cycleObjections.push({ agent: reviewer, severity, issue: body });
+      if (severity === 'CRITICAL') {
+        significantChallenges.push(`${reviewer}: ${body}`);
+      }
+
+      await postMeetingMessage({
+        roomId: room.id,
+        threadId: thread.id,
+        authorName: reviewer,
+        authorType: 'AGENT',
+        messageType: severity === 'CRITICAL' ? 'CHALLENGE' : 'DISCUSSION',
+        content: `[${severity}] ${grounded.annotatedContent}`,
+        referencedFiles: [artifactName],
+        mentions: [stageName],
+        isImportant: severity === 'CRITICAL',
+      });
+    }
+
+    // Queen Decision Gate on Draft Finalization
+    const queenSys = [
+      `You are Queen evaluating whether draft "${artifactName}" is ready for FINALIZATION.`,
+      STAGE_SCOPE_GUIDANCE[stageName] ? `STAGE SCOPE BOUNDARY: ${STAGE_SCOPE_GUIDANCE[stageName]}` : '',
+      `Check all 5 Decision Gate criteria (objectiveAlignment, technicalCoherence, feasibility, qualityAndSafety, reasonedAgreement).`,
+      `CRITICAL: Do NOT reject ${stageName} for concerns that belong strictly to downstream stages (e.g. Prisma SQL schemas, API CRUD endpoint schemas, or secret env-var implementation belong to System/Coder, NOT Architect).`,
+      `If IN-SCOPE CRITICAL unresolved objections remain, set "approveFinalization": false and provide concrete "revisionDirectives" valid for ${stageName}. Otherwise set "approveFinalization": true.`,
+      `Respond STRICTLY in JSON: { "approveFinalization": boolean, "rationale": string, "revisionDirectives": string, "unresolvedConcerns": string[] }`,
+      SECURITY_BOUNDARY_NOTICE,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const queenUsr = [
+      `Original Objective: ${originalObjective}`,
+      `Cycle: ${cycle}/${maxRevisionCycles}`,
+      `In-Scope Reviewer Findings:\n${
+        cycleObjections.length > 0
+          ? cycleObjections.map((o) => `- [${o.severity}] ${o.agent}: ${o.issue}`).join('\n')
+          : '- No in-scope objections raised by inspecting specialists'
+      }`,
+      downstreamHandoffs.length > 0
+        ? `Routed to Downstream Stages (Do NOT block ${stageName} for these):\n${downstreamHandoffs
+            .map((h) => `- [${h.agent} -> ${h.targetOwner}] ${h.issue}`)
+            .join('\n')}`
+        : '',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    let qApprove = cycleObjections.filter((o) => o.severity === 'CRITICAL').length === 0;
+    let qRationale = 'No critical objections remaining.';
+    let qRevisionDirectives = '';
+    let qUnresolved: string[] = [];
+
+    try {
+      const qRes = await turnFn(
+        [
+          { role: 'system', content: queenSys },
+          { role: 'user', content: queenUsr },
+        ],
+        { temperature: 0.2, maxTokens: 450 }
+      );
+      const qJson = extractJsonObject(qRes.content);
+      if (qJson) {
+        qApprove = Boolean(qJson.approveFinalization);
+        qRationale = String(qJson.rationale || qRationale);
+        qRevisionDirectives = String(qJson.revisionDirectives || '');
+        qUnresolved = Array.isArray(qJson.unresolvedConcerns) ? qJson.unresolvedConcerns.map(String) : [];
+      }
+    } catch {
+      // Fallback safely to deterministic critical-objection check
+    }
+
+    // Fail-closed invariant ONLY when in-scope CRITICAL objections exist;
+    // when zero in-scope objections remain (any downstream concerns were handed off), do NOT block finalization.
+    const inScopeCritical = cycleObjections.filter((o) => o.severity === 'CRITICAL');
+    if (inScopeCritical.length > 0 && qApprove) {
+      qApprove = false;
+      if (!qRevisionDirectives) {
+        qRevisionDirectives = inScopeCritical.map((o) => `- ${o.agent}: ${o.issue}`).join('\n');
+      }
+    } else if (inScopeCritical.length === 0 && !qApprove && cycleObjections.length === 0) {
+      qApprove = true;
+      qRationale =
+        downstreamHandoffs.length > 0
+          ? `Approved ${artifactName}: all in-scope objections resolved; ${downstreamHandoffs.length} downstream concern(s) handed off to System/Coder.`
+          : 'Approved: zero in-scope critical objections.';
+    }
+
+    if (qApprove) {
+      const decisionRec = await prisma.meetingDecisionRecord.create({
+        data: {
+          roomId: room.id,
+          threadId: thread.id,
+          title: `Finalize ${artifactName}`,
+          context: `Collective Draft Review (${importanceLevel}) across ${cycle} cycle(s)`,
+          problem: `Validate ${artifactName} against upstream contracts, feasibility, security, and objective`,
+          alternatives: JSON.stringify(revisionsSummary),
+          participatingAgents: JSON.stringify(Array.from(participatingSet)),
+          argumentsPresented: JSON.stringify(significantChallenges.map((c) => ({ argument: c }))),
+          decision: `Approved and finalized ${artifactName}`,
+          supportingEvidence: qRationale,
+          associatedFiles: JSON.stringify([artifactName]),
+          importanceLevel,
+          relatedArtifact: artifactName,
+          status: 'ACCEPTED',
+          proposedBy: 'Queen',
+        },
+      });
+
+      await prisma.deliberationState.update({
+        where: { id: delib.id },
+        data: {
+          status: 'CONCLUDED',
+          roundCount: cycle,
+          revisionCount,
+          lastAssessmentReason: qRationale,
+        },
+      });
+
+      await prisma.meetingThread.update({
+        where: { id: thread.id },
+        data: { status: 'RESOLVED' },
+      }).catch(() => {});
+
+      await postMeetingMessage({
+        roomId: room.id,
+        threadId: thread.id,
+        authorName: 'Queen',
+        authorType: 'AGENT',
+        messageType: 'STATUS_UPDATE',
+        content: `[ARTIFACT FINALIZED] \`${artifactName}\` approved after ${cycle} review cycle(s) and ${revisionCount} revision(s). Rationale: ${qRationale}`,
+        referencedFiles: [artifactName],
+        isImportant: true,
+      });
+
+      return {
+        finalized: true,
+        skippedReview: false,
+        finalContent: currentDraft,
+        revisionCount,
+        deliberationId: delib.id,
+        decisionId: decisionRec.id,
+        unresolvedConcerns: qUnresolved,
+        participatingAgents: Array.from(participatingSet),
+      };
+    }
+
+    // Revision requested!
+    if (cycle < maxRevisionCycles && reviseDraftFn) {
+      revisionCount++;
+      const combinedDirectives =
+        qRevisionDirectives ||
+        cycleObjections.map((o) => `- [${o.severity}] ${o.agent}: ${o.issue}`).join('\n');
+
+      revisionsSummary.push(`Revision ${revisionCount}: ${combinedDirectives.slice(0, 180)}`);
+
+      await prisma.deliberationState.update({
+        where: { id: delib.id },
+        data: {
+          status: 'REVISION_REQUESTED',
+          roundCount: cycle,
+          revisionCount,
+          lastAssessmentReason: `Revision requested before finalization: ${combinedDirectives.slice(0, 180)}`,
+        },
+      });
+
+      await postMeetingMessage({
+        roomId: room.id,
+        threadId: thread.id,
+        authorName: 'Queen',
+        authorType: 'AGENT',
+        messageType: 'CHALLENGE',
+        content: `[REVISION REQUESTED] @${stageName} must revise \`${artifactName}\` before finalization:\n${combinedDirectives}`,
+        referencedFiles: [artifactName],
+        mentions: isRegisteredAgent(stageName) ? [stageName] : [],
+        isImportant: true,
+      });
+
+      currentDraft = await reviseDraftFn(combinedDirectives, currentDraft);
+      continue;
+    }
+
+    // Exhausted cycles with unresolved critical concerns -> Fail closed!
+    const blockingReason =
+      qRevisionDirectives ||
+      cycleObjections.map((o) => `${o.agent}: ${o.issue}`).join('; ') ||
+      qRationale;
+
+    await prisma.deliberationState.update({
+      where: { id: delib.id },
+      data: {
+        status: 'NEEDS_CLARIFICATION',
+        roundCount: cycle,
+        revisionCount,
+        lastAssessmentReason: `Blocked finalization: ${blockingReason.slice(0, 200)}`,
+      },
+    });
+
+    return {
+      finalized: false,
+      skippedReview: false,
+      finalContent: currentDraft,
+      revisionCount,
+      deliberationId: delib.id,
+      blockingReason,
+      unresolvedConcerns: qUnresolved.length > 0 ? qUnresolved : cycleObjections.map((o) => o.issue),
+      participatingAgents: Array.from(participatingSet),
+    };
+  }
+
+  return {
+    finalized: false,
+    skippedReview: false,
+    finalContent: currentDraft,
+    revisionCount,
+    deliberationId: delib.id,
+    blockingReason: 'Max revision cycles exhausted without Queen finalization approval.',
+    unresolvedConcerns: significantChallenges,
+    participatingAgents: Array.from(participatingSet),
+  };
+}

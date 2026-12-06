@@ -55,8 +55,13 @@ export function classifyAuthenticationScope(text: string, source: string): Scope
 
   const hasServerAuth = serverAuthPatterns.some((pattern) => pattern.test(stripped));
 
-  // If text explicitly declares no auth in Tech Stack, check if it has server-level auth infrastructure elsewhere
-  if (explicitNoneInTechStack || explicitNoneInText) {
+  // In architecture.md / Tech Stack specs, an explicit Tech Stack declaration of Authentication: None governs over lower-level section mentions.
+  if (explicitNoneInTechStack) {
+    return { source, scope: 'NONE', rawText: 'Explicit Authentication: None in Tech Stack' };
+  }
+
+  // If text explicitly declares no auth in general prose, check if it has server-level auth infrastructure elsewhere
+  if (explicitNoneInText) {
     if (hasServerAuth) {
       return { source, scope: 'SERVER_AUTH_INFRASTRUCTURE', rawText: 'Server-side authentication infrastructure requested' };
     }

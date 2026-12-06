@@ -39,6 +39,7 @@ import {
   sanitizeCoderOutputForFile,
   extractLiveStreamingCode,
 } from "./code-sanitizer";
+import { getRelevantMeetingContext, isMeetingRoomEnabled } from "./meeting-room";
 
 export interface RunAgentRuntimeOptions {
   pipelineRunId?: string;
@@ -287,6 +288,18 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
       attempt,
       validationError,
     });
+  }
+
+  // Selective Meeting Room context injection (only decisions/threads relevant to current files/objective; untrusted contextual info)
+  if (isMeetingRoomEnabled()) {
+    const meetingContext = await getRelevantMeetingContext({
+      conversationId,
+      targetFiles: canonicalTargetFile ? [canonicalTargetFile] : [],
+      limitMessages: 6,
+    }).catch(() => '');
+    if (meetingContext && meetingContext.includes('\n\n')) {
+      userContent = `${userContent}\n\n${meetingContext}`;
+    }
   }
 
   let requiredArtifactNames: string[] = [];

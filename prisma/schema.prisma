@@ -45,6 +45,7 @@ model Conversation {
   gateDecisions       GateDecision[]
   verificationRuns    VerificationRun[]
   specificationReconciliations SpecificationReconciliation[]
+  meetingRooms        MeetingRoom[]
 }
 
 model AgentOutput {
@@ -105,6 +106,7 @@ model PipelineRun {
   gateDecisions GateDecision[]
   verificationRuns VerificationRun[]
   specificationReconciliations SpecificationReconciliation[]
+  meetingRooms MeetingRoom[]
 }
 
 model ExecutiveMemory {
@@ -626,3 +628,394 @@ model SpecificationReconciliation {
 }
 
 
+
+// ====================================================
+// AUTOCODER MEETING ROOM & COLLABORATIVE WORKSPACE
+// ====================================================
+
+model MeetingRoom {
+  id             String       @id @default(uuid())
+  conversationId String
+  pipelineRunId  String?
+  title          String
+  objective      String
+  phase          String       @default("Planning") // "Planning" | "Development" | "Review" | "Testing" | "Integration" | "Verification"
+  status         String       @default("ACTIVE")   // "ACTIVE" | "ARCHIVED"
+  summary        String?      // Preserved conclusions, unresolved issues & review findings upon archive
+  archivedAt     DateTime?
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  pipelineRun    PipelineRun? @relation(fields: [pipelineRunId], references: [id], onDelete: SetNull)
+  participants   MeetingParticipant[]
+  threads        MeetingThread[]
+  messages       MeetingMessage[]
+  decisions      MeetingDecisionRecord[]
+  fileActivities WorkspaceFileActivity[]
+
+  @@index([conversationId, status])
+  @@index([pipelineRunId])
+}
+
+model MeetingParticipant {
+  id                String      @id @default(uuid())
+  roomId            String
+  agentName         String      // Exact key from AGENT_DEFS or "Human"
+  role              String
+  specialization    String
+  status            String      @default("ACTIVE") // "ACTIVE" | "IDLE" | "LEFT"
+  currentAssignment String?
+  joinedAt          DateTime    @default(now())
+  lastActiveAt      DateTime    @default(now())
+
+  room              MeetingRoom @relation(fields: [roomId], references: [id], onDelete: Cascade)
+
+  @@unique([roomId, agentName])
+  @@index([roomId, status])
+}
+
+model MeetingThread {
+  id        String      @id @default(uuid())
+  roomId    String
+  topic     String
+  title     String
+  category  String      @default("general") // "architecture" | "database" | "api" | "security" | "frontend" | "testing" | "integration" | "general"
+  status    String      @default("OPEN")    // "OPEN" | "RESOLVED" | "BLOCKED"
+  createdBy String
+  createdAt DateTime    @default(now())
+  updatedAt DateTime    @updatedAt
+
+  room      MeetingRoom @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  messages  MeetingMessage[]
+  decisions MeetingDecisionRecord[]
+
+  @@index([roomId, status])
+  @@index([roomId, category])
+}
+
+model MeetingMessage {
+  id                 String        @id @default(uuid())
+  roomId             String
+  threadId           String?
+  parentId           String?
+  authorName         String        // Trusted runtime identity
+  authorType         String        // "AGENT" | "HUMAN" | "SYSTEM"
+  messageType        String        @default("DISCUSSION") // "DISCUSSION" | "CHALLENGE" | "REVIEW_REQUEST" | "ASSISTANCE_REQUEST" | "CODE_SHARE" | "DECISION_PROPOSAL" | "STATUS_UPDATE"
+  content            String
+  codeSnippet        String?
+  codeLanguage       String?
+  referencedFiles    String        @default("[]") // JSON array of file paths
+  mentions           String        @default("[]") // JSON array of mentioned agents/Human
+  isImportant        Boolean       @default(false)
+  isUntrustedContext Boolean       @default(true)
+  createdAt          DateTime      @default(now())
+
+  room               MeetingRoom   @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  thread             MeetingThread? @relation(fields: [threadId], references: [id], onDelete: SetNull)
+
+  @@index([roomId, createdAt])
+  @@index([threadId, createdAt])
+}
+
+model MeetingDecisionRecord {
+  id                 String        @id @default(uuid())
+  roomId             String
+  threadId           String?
+  title              String
+  context            String
+  problem            String
+  alternatives       String        @default("[]") // JSON array of alternatives
+  participatingAgents String       @default("[]") // JSON array of agent names
+  argumentsPresented String        @default("[]") // JSON array of { agent, argument }
+  decision           String
+  supportingEvidence String        @default("")
+  associatedFiles    String        @default("[]") // JSON array of file paths
+  importanceLevel    String        @default("LEVEL_2_CROSS_FUNCTIONAL") // "LEVEL_1_ROUTINE" | "LEVEL_2_CROSS_FUNCTIONAL" | "LEVEL_3_COLLECTIVE"
+  relatedArtifact    String?
+  status             String        @default("PROPOSED") // "PROPOSED" | "UNDER_DISCUSSION" | "ACCEPTED" | "REJECTED" | "DEFERRED"
+  proposedBy         String
+  createdAt          DateTime      @default(now())
+  updatedAt          DateTime      @updatedAt
+
+  room               MeetingRoom   @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  thread             MeetingThread? @relation(fields: [threadId], references: [id], onDelete: SetNull)
+
+  @@index([roomId, status])
+}
+
+model WorkspaceFileLock {
+  id             String   @id @default(uuid())
+  conversationId String
+  filePath       String
+  lockedByAgent  String
+  expectedBaseHash String?
+  status         String   @default("LOCKED") // "LOCKED" | "RELEASED"
+  acquiredAt     DateTime @default(now())
+  expiresAt      DateTime
+
+  @@unique([conversationId, filePath])
+  @@index([conversationId, status])
+}
+
+model WorkspaceFileActivity {
+  id              String       @id @default(uuid())
+  conversationId  String
+  roomId          String?
+  filePath        String
+  agentName       String       // Trusted runtime author identity
+  operation       String       // "CREATE" | "EDIT" | "DIFF" | "REVIEW" | "CONFLICT_DETECTED" | "CONFLICT_RESOLVED"
+  baseHash        String?
+  newHash         String?
+  previousContent String?
+  diffSummary     String?
+  conflictDetected Boolean     @default(false)
+  conflictDetails String?
+  createdAt       DateTime     @default(now())
+
+  room            MeetingRoom? @relation(fields: [roomId], references: [id], onDelete: SetNull)
+
+  @@index([conversationId, filePath, createdAt])
+  @@index([roomId, createdAt])
+}
+
+model DeliberationState {
+  id                   String      @id @default(uuid())
+  conversationId       String
+  roomId               String
+  threadId             String?
+  importanceLevel      String      @default("LEVEL_3_COLLECTIVE")
+  relatedArtifact      String?
+  revisionCount        Int         @default(0)
+  status               String      @default("DELIBERATING") // "DELIBERATING" | "REVISION_REQUESTED" | "CONCLUDED" | "NEEDS_CLARIFICATION" | "REOPENED"
+  roundCount           Int         @default(0)
+  maxRounds            Int         @default(6)
+  originalObjective    String
+  queenInterpretation  String
+  constraintsJson      String      @default("[]")
+  activeProposalsJson  String      @default("[]")
+  argumentsJson        String      @default("[]")
+  disagreementsJson    String      @default("[]")
+  positionChangesJson  String      @default("[]")
+  unresolvedQuestionsJson String   @default("[]")
+  rejectedAlternativesJson String  @default("[]")
+  finalOutcomeJson     String?
+  lastAssessmentReason String?
+  createdAt            DateTime    @default(now())
+  updatedAt            DateTime    @updatedAt
+
+  @@index([conversationId, status])
+  @@index([roomId])
+}
+
+model IncidentRecord {
+  id                   String    @id @default(uuid())
+  conversationId       String
+  pipelineRunId        String?
+  roomId               String?
+  threadId             String?
+  severityLevel        String    @default("LEVEL_2_CROSS_COMPONENT") // "LEVEL_1_LOCAL" | "LEVEL_2_CROSS_COMPONENT" | "LEVEL_3_FOUNDATIONAL" | "LEVEL_4_UNRESOLVED_UNSAFE"
+  status               String    @default("OPEN") // "OPEN" | "INVESTIGATING" | "FIX_PROPOSED" | "IMPLEMENTING" | "VERIFYING" | "RESOLVED" | "ESCALATED"
+  failingStage         String
+  failingComponent     String
+  errorType            String
+  errorMessage         String
+  stackTrace           String    @default("")
+  sourceFile           String?
+  sourceLine           Int?
+  artifactId           String?
+  recentEventsJson     String    @default("[]")
+  recoveryAttempt      Int       @default(0)
+  maxRecoveryAttempts  Int       @default(3)
+  rollbackSnapshotJson String    @default("{}")
+  hypothesesJson       String    @default("[]")
+  confirmedRootCause   String?
+  proposedFix          String?
+  verificationSummary  String?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+  resolvedAt           DateTime?
+
+  @@index([conversationId, status])
+  @@index([pipelineRunId, failingStage])
+}
+
+model ChallengeResolution {
+  id                       String    @id @default(uuid())
+  conversationId           String
+  pipelineRunId            String?
+  roomId                   String?
+  threadId                 String?
+  decisionId               String?
+  stageName                String
+  lifecycleState           String    @default("DETECTED") // "DETECTED" | "INCIDENT_OPENED" | "INVESTIGATION" | "DELIBERATION" | "DECISION" | "CORRECTION" | "REVALIDATION" | "RESUMPTION" | "HUMAN_CLARIFICATION_REQUIRED" | "HALTED_DUPLICATE"
+  challengeFingerprint     String
+  artifactHashHistoryJson  String    @default("[]")
+  persistentRetryCount     Int       @default(0)
+  maxRetries               Int       @default(3)
+  challengerAgent          String    @default("Reviewer")
+  contradictionJson        String    @default("{}")
+  classificationsJson      String    @default("[]")
+  queenDetermination       String?   // "FIX_STAGE_ARTIFACT" | "FIX_UPSTREAM_SPEC" | "AMBIGUOUS_NEED_HUMAN" | "FIX_VALIDATOR_CONTRACT"
+  correctionTarget         String?   // "ARTIFACT" | "AGENT_INSTRUCTIONS" | "ARTIFACT_SCHEMA" | "PARSER" | "VALIDATION_CONTRACT" | "UPSTREAM_REQUIREMENTS" | "HUMAN_CLARIFICATION"
+  approvedDirective        String?
+  revalidationPassed       Boolean   @default(false)
+  transitionsJson          String    @default("[]")
+  createdAt                DateTime  @default(now())
+  updatedAt                DateTime  @updatedAt
+  resolvedAt               DateTime?
+
+  @@index([conversationId, stageName])
+  @@index([conversationId, challengeFingerprint])
+}
+
+model ArtifactRevision {
+  id                    String    @id @default(uuid())
+  conversationId        String
+  pipelineRunId         String?
+  stageName             String
+  artifactName          String
+  version               Int
+  previousVersion       Int?
+  contentHash           String
+  previousContentHash   String?
+  content               String
+  changedSectionsJson   String    @default("[]")
+  contentDiffSummary    String    @default("")
+  errorsBeforeJson      String    @default("[]")
+  errorsAfterJson       String    @default("[]")
+  classificationsJson   String    @default("[]")
+  dependencyStatusJson  String    @default("{}")
+  decisionId            String?
+  resolutionId          String?
+  responsibleAgent      String
+  verificationEvidence  String?
+  noOpChange            Boolean   @default(false)
+  cosmeticFixBlocked    Boolean   @default(false)
+  createdAt             DateTime  @default(now())
+
+  @@unique([conversationId, artifactName, version])
+  @@index([conversationId, stageName])
+}
+
+model RequirementTraceItem {
+  id                   String   @id @default(uuid())
+  conversationId       String
+  pipelineRunId        String?
+  reqCode              String   // e.g. "R-01", "R-02"
+  originalRequirement  String
+  interpretation       String
+  priority             String   @default("HIGH") // "CRITICAL" | "HIGH" | "MEDIUM" | "LOW"
+  category             String   @default("EXPLICIT_USER") // "EXPLICIT_USER" | "NECESSARY_TECHNICAL" | "OPTIONAL_ENHANCEMENT" | "ASSUMPTION" | "RECOMMENDATION"
+  acceptanceCriteria   String   @default("")
+  relatedDecisionsJson String   @default("[]")
+  relatedArtifactsJson String   @default("[]")
+  responsibleAgent     String   @default("Queen")
+  verificationMethod   String   @default("Contract + Runtime Test")
+  status               String   @default("NOT_ANALYSED") // "NOT_ANALYSED" | "UNDER_DISCUSSION" | "APPROVED" | "IMPLEMENTED" | "VERIFIED" | "FAILED" | "DEFERRED"
+  complianceNotes      String?
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  @@unique([conversationId, reqCode])
+  @@index([conversationId, status])
+}
+
+model CollaborationIssue {
+  id                     String   @id @default(uuid())
+  conversationId         String
+  pipelineRunId          String?
+  roomId                 String?
+  issueCode              String   // e.g. "ISSUE-001"
+  title                  String
+  problem                String
+  evidence               String
+  impact                 String
+  proposedSolution       String
+  alternativesJson       String   @default("[]")
+  dependenciesJson       String   @default("[]")
+  acceptanceCriteria     String   @default("")
+  confidence             String   @default("MEDIUM") // "HIGH" | "MEDIUM" | "LOW"
+  evidenceStatus         String   @default("INFERRED") // "VERIFIED" | "INFERRED" | "ASSUMED" | "UNVERIFIED"
+  status                 String   @default("OPEN") // "OPEN" | "DISCUSSING" | "CHALLENGED" | "REVISED" | "ACCEPTED" | "REJECTED" | "DEFERRED" | "BLOCKED"
+  originatingAgent       String
+  responsibleOwner       String?
+  participatingAgentsJson String  @default("[]")
+  contributionsJson      String   @default("[]") // Array of { author, type, text, evidence, evidenceStatus, confidence, alternatives, createdAt }
+  decisionSummary        String?
+  decisionRationale      String?
+  queenResolvedBy        String?
+  relatedReqIdsJson      String   @default("[]")
+  createdAt              DateTime @default(now())
+  updatedAt              DateTime @updatedAt
+
+  @@unique([conversationId, issueCode])
+  @@index([conversationId, status])
+}
+
+model ResolutionBrief {
+  id                         String   @id @default(uuid())
+  conversationId             String
+  pipelineRunId              String?
+  roomId                     String?
+  stageName                  String
+  version                    Int
+  projectName                String   @default("AutoCoder Project")
+  discussionId               String?
+  originalObjective          String
+  contextJson                String   @default("{}") // Section A
+  issuesJson                 String   @default("[]") // Section B
+  contributionsJson          String   @default("[]") // Section C
+  queenDecisionsJson         String   @default("[]") // Section D
+  technicalDirectionJson     String   @default("{}") // Section E
+  acceptanceCriteriaJson     String   @default("[]") // Section F
+  traceabilityJson           String   @default("[]") // Section G
+  unresolvedItemsJson        String   @default("[]") // Section H
+  responsibleInstructionsJson String  @default("{}") // Section I
+  handoffContextJson         String   @default("{}") // Section J
+  recordStatus               String   @default("APPROVED") // "APPROVED" | "PARTIAL_COMPLIANCE" | "BLOCKED" | "DRAFT"
+  complianceAssessment       String   @default("")
+  artifactVersion            Int      @default(1)
+  createdAt                  DateTime @default(now())
+  updatedAt                  DateTime @updatedAt
+
+  @@unique([conversationId, stageName, version])
+  @@index([conversationId, stageName])
+}
+
+model ExpertDeliverableOutflow {
+  id                         String   @id @default(uuid())
+  conversationId             String
+  pipelineRunId              String?
+  stageName                  String
+  responsibleAgent           String
+  deliverableName            String
+  deliverableVersion         Int      @default(1)
+  artifactId                 String?
+  resolutionBriefId          String?
+  reviewerStatus             String   @default("PENDING") // "PENDING" | "PASS" | "FAIL" | "BLOCKED"
+  reviewerFindingsJson       String   @default("[]")
+  reviewerDisagreementJson   String   @default("[]")
+  queenComplianceRuling      String?
+  expertReadiness            String   @default("READY") // "READY" | "READY_WITH_DOCUMENTED_LIMITATIONS" | "NOT_READY" | "BLOCKED"
+  readinessRationale         String   @default("")
+  requirementsAddressedJson  String   @default("[]")
+  decisionsIncorporatedJson  String   @default("[]")
+  technicalApproach          String   @default("")
+  workCompleted              String   @default("")
+  filesProducedJson          String   @default("[]")
+  dependenciesJson           String   @default("[]")
+  acceptanceResultsJson      String   @default("[]")
+  verificationEvidence       String   @default("")
+  remainingLimitations       String   @default("None")
+  unresolvedRisks            String   @default("None")
+  expertDeclaration          String
+  nextAgent                  String?
+  handoffInstructions        String   @default("")
+  handedOffAt                DateTime?
+  createdAt                  DateTime @default(now())
+  updatedAt                  DateTime @updatedAt
+
+  @@unique([conversationId, stageName, deliverableVersion])
+  @@index([conversationId, stageName])
+}
