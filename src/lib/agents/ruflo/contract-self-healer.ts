@@ -288,7 +288,8 @@ function repairArchitectureDocument(content: string, errors: string[]): { conten
   let modulesBlock = fromModules.slice(0, modulesEndOffset);
   const afterModules = fromModules.slice(modulesEndOffset);
 
-  // 1. Fix duplicate file ownership: keep file in first (or best) module, remove from others
+  // 1. Fix duplicate file ownership by transferring exclusive ownership to the legitimate domain module.
+  // Priority 3 Guard: NEVER delete all files from a module leaving it empty, and NEVER emit placeholder "None".
   const duplicateFiles = new Set<string>();
   for (const err of errors) {
     const dupMatch = err.match(/File "([^"]+)" is claimed by modules/i);
@@ -297,9 +298,18 @@ function repairArchitectureDocument(content: string, errors: string[]): { conten
     }
   }
 
+  // Gather unclaimed files early so we know if an emptied claimant can legitimately adopt unclaimed files
+  const pendingUnclaimedLower = new Set<string>();
+  for (const err of errors) {
+    const unMatch = err.match(/File "([^"]+)" from Project Folder Structure is not claimed by any module/i);
+    if (unMatch) {
+      pendingUnclaimedLower.add(normalizeProjectPath(unMatch[1]).toLowerCase());
+    }
+  }
+
   if (duplicateFiles.size > 0) {
-    // Pick the best-matching domain module as the sole owner for each duplicated file
     const preferredOwner = new Map<string, string>();
+    const preferredOwnerDisplay = new Map<string, string>();
     for (const dupLower of duplicateFiles) {
       const claimants = parsed.sections.modules.filter((m) =>
         m.ownedFiles.some((f) => normalizeProjectPath(f).toLowerCase() === dupLower)
@@ -307,6 +317,7 @@ function repairArchitectureDocument(content: string, errors: string[]): { conten
       const chosen = chooseOwningModuleForFile(dupLower, claimants.length > 0 ? claimants : parsed.sections.modules);
       if (chosen) {
         preferredOwner.set(dupLower, chosen.toLowerCase());
+        preferredOwnerDisplay.set(dupLower, chosen);
       }
     }
 
@@ -318,16 +329,19 @@ function repairArchitectureDocument(content: string, errors: string[]): { conten
         const start = matches[i].index!;
         const end = i + 1 < matches.length ? matches[i + 1].index! : modulesBlock.length;
         let chunk = modulesBlock.slice(start, end);
-        const modNameLower = matches[i][1].replace(/[:\-–]+$/, '').trim().toLowerCase();
+        const rawModName = matches[i][1].replace(/[:\-–]+$/, '').trim();
+        const modNameLower = rawModName.toLowerCase();
 
         chunk = chunk.replace(
           /^(\s*-\s*\*{0,2}Owned Files\*{0,2}\s*:\s*)(.+)$/im,
-          (_full, prefix: string, filesStr: string) => {
+          (fullMatch, prefix: string, filesStr: string) => {
             const items = filesStr
               .split(',')
               .map((s) => s.trim())
               .filter(Boolean);
             const filtered: string[] = [];
+            const transferredOut: Array<{ item: string; to: string }> = [];
+
             for (const item of items) {
               const normLower = normalizeProjectPath(item).toLowerCase();
               if (duplicateFiles.has(normLower)) {
@@ -335,13 +349,31 @@ function repairArchitectureDocument(content: string, errors: string[]): { conten
                 if (!winner || winner === modNameLower) {
                   filtered.push(item);
                 } else {
-                  fixes.push(`Removed duplicate ownership of "${item}" from "${matches[i][1].trim()}"`);
+                  transferredOut.push({ item, to: preferredOwnerDisplay.get(normLower) || winner });
                 }
               } else {
                 filtered.push(item);
               }
             }
-            return `${prefix}${filtered.length > 0 ? filtered.join(', ') : 'None'}`;
+
+            // Priority 3: Do NOT delete sole ownership to silence a parser or insert placeholder "None"
+            if (filtered.length === 0) {
+              const couldAdoptUnclaimed = Array.from(pendingUnclaimedLower).some(
+                (uf) => chooseOwningModuleForFile(uf, parsed.sections.modules)?.toLowerCase() === modNameLower
+              );
+              if (!couldAdoptUnclaimed) {
+                return fullMatch;
+              }
+              // Even when adopting later, do not emit "None"; preserve first item until transfer/claim completes cleanly
+              return fullMatch;
+            }
+
+            for (const tr of transferredOut) {
+              fixes.push(
+                `Transferred exclusive ownership of "${tr.item}" to "${tr.to}" (removed duplicate claim from "${rawModName}")`
+              );
+            }
+            return `${prefix}${filtered.join(', ')}`;
           }
         );
 

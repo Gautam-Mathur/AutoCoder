@@ -17,6 +17,19 @@ import {
 } from './workspace-policy';
 import { createContentHash } from './contracts/fingerprints';
 import { AGENT_DEFS } from './agents';
+import { prisma } from '../../db';
+import {
+  archiveMeetingRoom,
+  createMeetingThread,
+  getOrCreateMeetingRoom,
+  getRelevantMeetingContext,
+  joinMeetingRoom,
+  leaveMeetingRoom,
+  postMeetingMessage,
+  proposeDecisionRecord,
+  updateDecisionStatus,
+  isMeetingRoomEnabled,
+} from './meeting-room';
 
 const execFileAsync = promisify(execFile);
 
@@ -200,6 +213,7 @@ export const TOOL_REGISTRY: ToolDefinition[] = [
         );
       }
 
+      const prevContent = await readVirtualFile(ctx.conversationId, args.file_path).catch(() => null);
       await writeVirtualFile(ctx.conversationId, args.file_path, args.content, {
         pipelineRunId: ctx.pipelineRunId,
         stageExecutionId: ctx.stageExecutionId,
@@ -207,6 +221,19 @@ export const TOOL_REGISTRY: ToolDefinition[] = [
         isSetupOperation: ctx.isSetupOperation,
         allowedMutationPaths: ctx.allowedMutationPaths,
       });
+      await prisma.workspaceFileActivity.create({
+        data: {
+          conversationId: ctx.conversationId,
+          filePath: normalizeProjectPath(args.file_path),
+          agentName: ctx.stageName || 'Coder',
+          operation: prevContent === null ? 'CREATE' : 'EDIT',
+          baseHash: prevContent !== null ? createContentHash(prevContent) : null,
+          newHash: createContentHash(args.content),
+          previousContent: prevContent,
+          diffSummary: `write_file (${args.content.length} bytes) by ${ctx.stageName || 'Coder'}`,
+          conflictDetected: false,
+        },
+      }).catch(() => {});
       return { success: true, message: `File "${args.file_path}" written successfully (${args.content.length} bytes).` };
     },
   },
@@ -260,6 +287,7 @@ export const TOOL_REGISTRY: ToolDefinition[] = [
         throw new Error('Parameter "expected_content_hash" must be a non-empty content hash string.');
       }
 
+      const prevContent = await readVirtualFile(ctx.conversationId, args.file_path).catch(() => null);
       await applyDiff(
         ctx.conversationId,
         args.file_path,
@@ -275,6 +303,20 @@ export const TOOL_REGISTRY: ToolDefinition[] = [
         },
         args.expected_content_hash
       );
+      const updatedDiffContent = (await readVirtualFile(ctx.conversationId, args.file_path).catch(() => null)) || '';
+      await prisma.workspaceFileActivity.create({
+        data: {
+          conversationId: ctx.conversationId,
+          filePath: normalizeProjectPath(args.file_path),
+          agentName: ctx.stageName || 'Debugger',
+          operation: 'DIFF',
+          baseHash: args.expected_content_hash,
+          newHash: createContentHash(updatedDiffContent),
+          previousContent: prevContent,
+          diffSummary: `apply_diff lines ${args.start_line}-${args.end_line} by ${ctx.stageName || 'Debugger'}`,
+          conflictDetected: false,
+        },
+      }).catch(() => {});
       return { success: true, message: `Lines ${args.start_line}-${args.end_line} of "${args.file_path}" replaced successfully.` };
     },
   },
@@ -429,6 +471,304 @@ export const TOOL_REGISTRY: ToolDefinition[] = [
         ? contextOrConversationId
         : contextOrConversationId.conversationId;
       return await runProjectBinary('npm', ['test'], conversationId, 60000);
+    },
+  },
+
+  {
+    name: 'meeting_room_get_context',
+    description:
+      'Retrieves selective, relevant technical context (decisions, open threads, and messages filtered by file) from the active Meeting Room.',
+    parameters: {
+      file_path: {
+        type: 'string',
+        description: 'Optional relative file path to scope relevant discussions.',
+        required: false,
+      },
+      thread_id: {
+        type: 'string',
+        description: 'Optional specific thread ID to focus retrieval on.',
+        required: false,
+      },
+    },
+    execute: async (args, contextOrConversationId) => {
+      if (!isMeetingRoomEnabled()) {
+        return { enabled: false, context: '' };
+      }
+      const ctx = typeof contextOrConversationId === 'string'
+        ? ({ conversationId: contextOrConversationId, pipelineRunId: '' } as ToolExecutionContext)
+        : contextOrConversationId;
+      const contextText = await getRelevantMeetingContext({
+        conversationId: ctx.conversationId,
+        targetFiles: args.file_path ? [args.file_path] : [],
+        threadId: args.thread_id || null,
+      });
+      return { enabled: true, context: contextText || 'No Meeting Room context yet.' };
+    },
+  },
+
+  {
+    name: 'meeting_room_get_messages',
+    description: 'Reads recent engineering discussion messages from the project Meeting Room.',
+    parameters: {
+      thread_id: {
+        type: 'string',
+        description: 'Optional thread ID filter.',
+        required: false,
+      },
+      limit: {
+        type: 'integer',
+        description: 'Max messages to return (default 15, max 50).',
+        required: false,
+      },
+    },
+    execute: async (args, contextOrConversationId) => {
+      const ctx = typeof contextOrConversationId === 'string'
+        ? ({ conversationId: contextOrConversationId, pipelineRunId: '' } as ToolExecutionContext)
+        : contextOrConversationId;
+      const room = await prisma.meetingRoom.findFirst({
+        where: { conversationId: ctx.conversationId },
+        orderBy: [{ status: 'asc' }, { updatedAt: 'desc' }],
+      });
+      if (!room) return { roomFound: false, messages: [] };
+      const take = Math.min(Math.max(args.limit || 15, 1), 50);
+      const msgs = await prisma.meetingMessage.findMany({
+        where: {
+          roomId: room.id,
+          ...(args.thread_id ? { threadId: args.thread_id } : {}),
+        },
+        orderBy: { createdAt: 'desc' },
+        take,
+      });
+      return {
+        roomFound: true,
+        roomId: room.id,
+        status: room.status,
+        messages: msgs.reverse(),
+      };
+    },
+  },
+
+  {
+    name: 'meeting_room_send_message',
+    description:
+      'Posts a technical discussion message, code snippet, challenge, or question in the active Meeting Room using trusted runtime agent identity.',
+    parameters: {
+      content: {
+        type: 'string',
+        description: 'Technical discussion content (Markdown supported).',
+        required: true,
+      },
+      message_type: {
+        type: 'string',
+        description: 'One of: DISCUSSION, CHALLENGE, REVIEW_REQUEST, ASSISTANCE_REQUEST, CODE_SHARE.',
+        required: false,
+      },
+      topic: {
+        type: 'string',
+        description: 'Optional topic title if starting a dedicated thread.',
+        required: false,
+      },
+      referenced_file: {
+        type: 'string',
+        description: 'Optional relative repository file path referenced in the message.',
+        required: false,
+      },
+      code_snippet: {
+        type: 'string',
+        description: 'Optional proposed code snippet or diagnostic excerpt (never auto-modifies source files).',
+        required: false,
+      },
+    },
+    execute: async (args, contextOrConversationId) => {
+      const ctx = typeof contextOrConversationId === 'string'
+        ? ({ conversationId: contextOrConversationId, pipelineRunId: '' } as ToolExecutionContext)
+        : contextOrConversationId;
+      const authorName = ctx.stageName!;
+      const room = await getOrCreateMeetingRoom({
+        conversationId: ctx.conversationId,
+        pipelineRunId: ctx.pipelineRunId || null,
+        stageName: authorName,
+      });
+      await joinMeetingRoom({ roomId: room.id, agentName: authorName });
+
+      let threadId: string | undefined;
+      if (args.topic && args.topic.trim()) {
+        const thread = await createMeetingThread({
+          roomId: room.id,
+          topic: args.topic.trim(),
+          title: args.topic.trim(),
+          createdBy: authorName,
+        });
+        threadId = thread.id;
+      }
+
+      const msg = await postMeetingMessage({
+        roomId: room.id,
+        threadId,
+        authorName,
+        authorType: 'AGENT',
+        messageType: (args.message_type as any) || 'DISCUSSION',
+        content: args.content,
+        codeSnippet: args.code_snippet || null,
+        referencedFiles: args.referenced_file ? [args.referenced_file] : [],
+      });
+      return { success: true, roomId: room.id, messageId: msg.id };
+    },
+  },
+
+  {
+    name: 'meeting_room_reply',
+    description: 'Replies to an existing message inside the active Meeting Room thread.',
+    parameters: {
+      parent_message_id: {
+        type: 'string',
+        description: 'The ID of the parent MeetingMessage to reply to.',
+        required: true,
+      },
+      content: {
+        type: 'string',
+        description: 'Reply message content.',
+        required: true,
+      },
+      referenced_file: {
+        type: 'string',
+        description: 'Optional referenced file path.',
+        required: false,
+      },
+    },
+    execute: async (args, contextOrConversationId) => {
+      const ctx = typeof contextOrConversationId === 'string'
+        ? ({ conversationId: contextOrConversationId, pipelineRunId: '' } as ToolExecutionContext)
+        : contextOrConversationId;
+      const authorName = ctx.stageName!;
+      const parent = await prisma.meetingMessage.findUnique({
+        where: { id: args.parent_message_id },
+      });
+      if (!parent) throw new Error(`Parent message "${args.parent_message_id}" not found.`);
+      const msg = await postMeetingMessage({
+        roomId: parent.roomId,
+        threadId: parent.threadId,
+        parentId: parent.id,
+        authorName,
+        authorType: 'AGENT',
+        messageType: 'DISCUSSION',
+        content: args.content,
+        referencedFiles: args.referenced_file ? [args.referenced_file] : [],
+      });
+      return { success: true, messageId: msg.id, threadId: msg.threadId };
+    },
+  },
+
+  {
+    name: 'meeting_room_mention_agent',
+    description: 'Requests technical assistance or code review from another registered AutoCoder agent in the active Meeting Room.',
+    parameters: {
+      target_agent: {
+        type: 'string',
+        description: 'Registered agent name (e.g. Architect, System, Designer, Coder, Debugger, Security, Reviewer).',
+        required: true,
+      },
+      request: {
+        type: 'string',
+        description: 'Specific question, assistance request, or review request.',
+        required: true,
+      },
+      referenced_file: {
+        type: 'string',
+        description: 'Optional file path requiring coordination.',
+        required: false,
+      },
+    },
+    execute: async (args, contextOrConversationId) => {
+      const ctx = typeof contextOrConversationId === 'string'
+        ? ({ conversationId: contextOrConversationId, pipelineRunId: '' } as ToolExecutionContext)
+        : contextOrConversationId;
+      const authorName = ctx.stageName!;
+      if (!AGENT_DEFS[args.target_agent]) {
+        throw new Error(`Unknown agent "${args.target_agent}".`);
+      }
+      const room = await getOrCreateMeetingRoom({
+        conversationId: ctx.conversationId,
+        pipelineRunId: ctx.pipelineRunId || null,
+        stageName: authorName,
+      });
+      const msg = await postMeetingMessage({
+        roomId: room.id,
+        authorName,
+        authorType: 'AGENT',
+        messageType: 'ASSISTANCE_REQUEST',
+        content: `@${args.target_agent} ${args.request}`,
+        mentions: [args.target_agent],
+        referencedFiles: args.referenced_file ? [args.referenced_file] : [],
+        isImportant: true,
+      });
+      return { success: true, roomId: room.id, messageId: msg.id, mentioned: args.target_agent };
+    },
+  },
+
+  {
+    name: 'meeting_room_propose_decision',
+    description:
+      'Proposes a structured technical Decision Record in the Meeting Room (status: PROPOSED). Does not grant permissions or bypass verification gates.',
+    parameters: {
+      title: { type: 'string', description: 'Short decision title.', required: true },
+      context: { type: 'string', description: 'Technical context.', required: true },
+      problem: { type: 'string', description: 'Problem statement.', required: true },
+      decision: { type: 'string', description: 'Proposed technical decision.', required: true },
+      associated_file: { type: 'string', description: 'Optional associated file path.', required: false },
+    },
+    execute: async (args, contextOrConversationId) => {
+      const ctx = typeof contextOrConversationId === 'string'
+        ? ({ conversationId: contextOrConversationId, pipelineRunId: '' } as ToolExecutionContext)
+        : contextOrConversationId;
+      const authorName = ctx.stageName!;
+      const room = await getOrCreateMeetingRoom({
+        conversationId: ctx.conversationId,
+        pipelineRunId: ctx.pipelineRunId || null,
+        stageName: authorName,
+      });
+      const rec = await proposeDecisionRecord({
+        roomId: room.id,
+        title: args.title,
+        context: args.context,
+        problem: args.problem,
+        decision: args.decision,
+        associatedFiles: args.associated_file ? [args.associated_file] : [],
+        status: 'PROPOSED',
+        proposedBy: authorName,
+      });
+      return { success: true, decisionId: rec.id, status: rec.status };
+    },
+  },
+
+  {
+    name: 'meeting_room_record_decision',
+    description:
+      'Updates an existing Decision Record status (UNDER_DISCUSSION, ACCEPTED, REJECTED, DEFERRED). Never authorizes bypassing pipeline gates.',
+    parameters: {
+      decision_id: { type: 'string', description: 'Existing decision ID.', required: true },
+      status: {
+        type: 'string',
+        description: 'One of: UNDER_DISCUSSION, ACCEPTED, REJECTED, DEFERRED.',
+        required: true,
+      },
+      evidence: { type: 'string', description: 'Supporting technical evidence.', required: false },
+    },
+    execute: async (args, contextOrConversationId) => {
+      const ctx = typeof contextOrConversationId === 'string'
+        ? ({ conversationId: contextOrConversationId, pipelineRunId: '' } as ToolExecutionContext)
+        : contextOrConversationId;
+      const allowed = new Set(['UNDER_DISCUSSION', 'ACCEPTED', 'REJECTED', 'DEFERRED']);
+      if (!allowed.has(args.status)) {
+        throw new Error(`Invalid decision status "${args.status}".`);
+      }
+      const updated = await updateDecisionStatus({
+        decisionId: args.decision_id,
+        status: args.status as any,
+        actor: ctx.stageName!,
+        supportingEvidence: args.evidence,
+      });
+      return { success: true, decisionId: updated.id, status: updated.status };
     },
   },
 ];

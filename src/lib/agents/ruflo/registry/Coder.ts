@@ -3,7 +3,18 @@ import { StageLedger } from '../memory';
 export const name = 'Coder';
 export const temperature = 0.1;
 export const maxTokens = 4096;
-export const allowedTools: string[] = ['read_file', 'write_file', 'apply_diff', 'list_files', 'check_syntax', 'typecheck'];
+export const allowedTools: string[] = [
+  'read_file',
+  'write_file',
+  'apply_diff',
+  'list_files',
+  'check_syntax',
+  'typecheck',
+  'meeting_room_get_context',
+  'meeting_room_get_messages',
+  'meeting_room_send_message',
+  'meeting_room_mention_agent',
+];
 
 export const systemPrompt = `You are a senior software developer. You write the COMPLETE source code for ONE file at a time.
 

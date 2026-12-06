@@ -92,13 +92,13 @@ Rules for Project Files:
 ### Modules
 
 For each logical grouping of files, write:
-Every module must have a documented responsibility and at least one consuming requirement.
+Every declared module must own legitimate files in Project Folder Structure (minimum architecture — never declare empty conceptual modules with no owned files, and never fabricate placeholder filenames).
 
 **[Module Name]**
-- Responsibility: One sentence — what this module does
-- Owned Files: Exact file paths from the folder structure above
-- Depends On: ONLY names of modules declared in the "### Modules" section, or "None"
-- Supports Features: Feature names from requirements.md that this module enables
+- Responsibility: [REQUIRED] One sentence — what this module does
+- Owned Files: [REQUIRED] Exact file paths from the folder structure above (comma-separated or indented sub-bullets; plain or bold labels like \`- **Owned Files**:\` are both valid)
+- Depends On: [OPTIONAL — defaults to None if omitted] ONLY names of modules declared in the "### Modules" section, or "None"
+- Supports Features: [OPTIONAL] Feature names from requirements.md that this module enables
 
 MODULE DEPENDENCY RULE:
 - "Depends On" is an architecture-module graph, not a general usage list.

@@ -7,6 +7,7 @@ import { useApp } from '@/context/AppContext';
 import {
   LayoutDashboard,
   Terminal,
+  MessagesSquare,
   Activity,
   HeartPulse,
   Settings,
@@ -26,6 +27,7 @@ export default function Sidebar() {
   const menuItems = [
     { name: 'Dashboard', path: '/', icon: LayoutDashboard },
     { name: 'Workspace', path: activeId ? `/workspace?id=${activeId}` : '/workspace', icon: Terminal },
+    { name: 'Meeting Room', path: activeId ? `/meeting-room?id=${activeId}` : '/meeting-room', icon: MessagesSquare },
     { name: 'Telemetry', path: '/telemetry', icon: Activity },
     { name: 'Health', path: '/health', icon: HeartPulse },
     { name: 'Settings', path: '/settings', icon: Settings },

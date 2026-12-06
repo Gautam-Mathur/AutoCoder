@@ -11,6 +11,13 @@ export interface ParsedArchitectureModule {
   ownedFiles: string[];
   dependsOn: string[];
   supportsFeatures: string[];
+  inputs?: string[];
+  outputs?: string[];
+  responsibleAgent?: string;
+  isLogicalModule?: boolean;
+  hasResponsibilityField?: boolean;
+  hasOwnedFilesField?: boolean;
+  rawOwnedFilesText?: string;
   startLine: number;
   endLine: number;
 }
@@ -55,11 +62,246 @@ const REQUIRED_SECTIONS = [
   'Conventions',
 ];
 
-const MODULE_HEADER_RE = /^(?:#{2,4}\s+|[-*]\s+|\d+\.\s+)?\*\*\s*([^*\r\n:]+?)\s*:?\*\*\s*:?\s*$/;
-const RESPONSIBILITY_RE = /^-\s*Responsibility:\s*(.*)$/i;
-const OWNED_FILES_RE = /^-\s*Owned Files:\s*(.*)$/i;
-const DEPENDS_ON_RE = /^-\s*Depends On:\s*(.*)$/i;
-const SUPPORTS_FEATURES_RE = /^-\s*Supports Features:\s*(.*)$/i;
+const MODULE_HEADER_RE = /^(?:#{2,4}\s+|[-*]\s+|\d+\.\s+)?(?:\*\*\s*([^*\r\n:]+?)\s*:?\*\*|#{4}\s+([^\r\n:]+?))\s*:?\s*$/;
+const RESPONSIBILITY_RE = /^[-*]\s*(?:\*\*|__)?(?:Responsibility|Purpose)(?:\*\*|__)?\s*:\s*(.*)$/i;
+const OWNED_FILES_RE = /^[-*]\s*(?:\*\*|__)?Owned\s+Files?(?:\*\*|__)?\s*:\s*(.*)$/i;
+const MODULE_TYPE_RE = /^[-*]\s*(?:\*\*|__)?(?:Module\s+Type|Logical\s+Module)(?:\*\*|__)?\s*:\s*(.*)$/i;
+const INPUTS_RE = /^[-*]\s*(?:\*\*|__)?Inputs?(?:\*\*|__)?\s*:\s*(.*)$/i;
+const OUTPUTS_RE = /^[-*]\s*(?:\*\*|__)?Outputs?(?:\*\*|__)?\s*:\s*(.*)$/i;
+const RESPONSIBLE_AGENT_RE = /^[-*]\s*(?:\*\*|__)?(?:Responsible\s+Agent|Owner\s+Agent)(?:\*\*|__)?\s*:\s*(.*)$/i;
+const DEPENDS_ON_RE = /^[-*]\s*(?:\*\*|__)?Depends\s+On(?:\*\*|__)?\s*:\s*(.*)$/i;
+const SUPPORTS_FEATURES_RE = /^[-*]\s*(?:\*\*|__)?Supports\s+Features?(?:\*\*|__)?\s*:\s*(.*)$/i;
+const UNKNOWN_FIELD_RE = /^[-*]\s*(?:\*\*|__)?([A-Za-z][A-Za-z0-9 _-]{1,40})(?:\*\*|__)?\s*:\s*(.*)$/;
+
+function cleanOwnedFileToken(token: string): string {
+  return token
+    .trim()
+    .replace(/\s+#.*$/, '')
+    .replace(/[*`'"]/g, '')
+    .replace(/^\.\/+/, '')
+    .replace(/^\/+/, '')
+    .replace(/\\/g, '/')
+    .trim();
+}
+
+/**
+ * Single authoritative module-section parser shared across parseArchitecture,
+ * parseArchitectureModules, validators, and self-healer.
+ * Supports plain or bold markdown labels and inline CSV or multi-line bulleted lists.
+ */
+export function parseArchitectureModulesSection(architectureContent: string): {
+  modules: ParsedArchitectureModule[];
+  errors: string[];
+} {
+  const lines = architectureContent.replace(/\r\n/g, '\n').split('\n');
+  const modules: ParsedArchitectureModule[] = [];
+  const errors: string[] = [];
+
+  const modulesHeadingIdx = lines.findIndex((l) => /^###\s*Modules\s*$/i.test(l.trim()));
+  if (modulesHeadingIdx === -1) {
+    return {
+      modules: [],
+      errors: ['Architecture Parser Error: Missing "### Modules" section.'],
+    };
+  }
+
+  const endIdx = lines.findIndex(
+    (l, idx) => idx > modulesHeadingIdx && /^###\s+[A-Za-z]/.test(l.trim())
+  );
+  const stopLine = endIdx === -1 ? lines.length : endIdx;
+
+  let current: ParsedArchitectureModule | null = null;
+  let activeListField: 'ownedFiles' | 'dependsOn' | 'supportsFeatures' | null = null;
+
+  const finishCurrent = (endLine: number) => {
+    if (!current) return;
+    current.endLine = endLine;
+
+    if (!current.responsibility.trim()) {
+      errors.push(`Architecture Parser Error: Module "${current.name}" (line ${current.startLine}) is missing "- Responsibility:".`);
+    }
+
+    // Section 7.1: Explicit logical non-file-owning modules are valid without placeholder files
+    if (current.ownedFiles.length === 0 && !current.isLogicalModule) {
+      errors.push(`Architecture Parser Error: Module "${current.name}" (line ${current.startLine}) has no "- Owned Files:" entries.`);
+    }
+
+    modules.push(current);
+    current = null;
+    activeListField = null;
+  };
+
+  for (let index = modulesHeadingIdx + 1; index < stopLine; index++) {
+    const rawLine = lines[index];
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    // Check known module fields FIRST so bolded fields like `- **Owned Files**: ...` never match module headers
+    if (current) {
+      const respMatch = line.match(RESPONSIBILITY_RE);
+      if (respMatch) {
+        current.hasResponsibilityField = true;
+        current.responsibility = respMatch[1].trim();
+        activeListField = null;
+        continue;
+      }
+
+      const ownedMatch = line.match(OWNED_FILES_RE);
+      if (ownedMatch) {
+        current.hasOwnedFilesField = true;
+        const rawFiles = ownedMatch[1].trim();
+        current.rawOwnedFilesText = rawFiles;
+        activeListField = 'ownedFiles';
+        if (/logical\s*(?:non[- ]file[- ]owning)?\s*module|no\s+files\s*\(\s*logical/i.test(rawFiles)) {
+          current.isLogicalModule = true;
+        } else if (rawFiles && !/^none\b/i.test(rawFiles)) {
+          const items = rawFiles.split(/[,;]/).map(cleanOwnedFileToken).filter(Boolean);
+          current.ownedFiles.push(...items);
+        }
+        continue;
+      }
+
+      const modTypeMatch = line.match(MODULE_TYPE_RE);
+      if (modTypeMatch) {
+        activeListField = null;
+        if (/^(?:logical|true|yes|non[- ]file[- ]owning)\b/i.test(modTypeMatch[1].trim())) {
+          current.isLogicalModule = true;
+        }
+        continue;
+      }
+
+      const inputsMatch = line.match(INPUTS_RE);
+      if (inputsMatch) {
+        activeListField = null;
+        current.inputs = inputsMatch[1].split(/[,;]/).map((s) => s.trim()).filter(Boolean);
+        continue;
+      }
+
+      const outputsMatch = line.match(OUTPUTS_RE);
+      if (outputsMatch) {
+        activeListField = null;
+        current.outputs = outputsMatch[1].split(/[,;]/).map((s) => s.trim()).filter(Boolean);
+        continue;
+      }
+
+      const respAgentMatch = line.match(RESPONSIBLE_AGENT_RE);
+      if (respAgentMatch) {
+        activeListField = null;
+        current.responsibleAgent = respAgentMatch[1].trim();
+        continue;
+      }
+
+      const depMatch = line.match(DEPENDS_ON_RE);
+      if (depMatch) {
+        const rawDeps = depMatch[1].trim();
+        activeListField = 'dependsOn';
+        const cleanedVal = rawDeps.replace(/\s*\(.*?\)\s*/g, '').trim();
+        if (cleanedVal && !/^none\b/i.test(cleanedVal)) {
+          const deps = cleanedVal
+            .split(/[,;]/)
+            .map((d) => d.replace(/\s*\(.*?\)\s*/g, '').trim().replace(/[*`'"]/g, ''))
+            .filter(Boolean);
+          current.dependsOn.push(...deps);
+        }
+        continue;
+      }
+
+      const featMatch = line.match(SUPPORTS_FEATURES_RE);
+      if (featMatch) {
+        const rawFeats = featMatch[1].trim();
+        activeListField = 'supportsFeatures';
+        const cleanedVal = rawFeats.replace(/\s*\(.*?\)\s*/g, '').trim();
+        if (cleanedVal && !/^none\b/i.test(cleanedVal)) {
+          const feats = cleanedVal
+            .split(/[,;]/)
+            .map((f) => f.replace(/\s*\(.*?\)\s*/g, '').trim().replace(/[*`'"]/g, ''))
+            .filter(Boolean);
+          current.supportsFeatures.push(...feats);
+        }
+        continue;
+      }
+    }
+
+    const moduleMatch = line.match(MODULE_HEADER_RE);
+    if (moduleMatch) {
+      finishCurrent(index);
+      const name = (moduleMatch[1] || moduleMatch[2] || '').trim();
+
+      if (!name || name.includes(':')) {
+        errors.push(`Architecture Parser Error: Invalid module name "${name}".`);
+        continue;
+      }
+
+      current = {
+        name,
+        responsibility: '',
+        ownedFiles: [],
+        dependsOn: [],
+        supportsFeatures: [],
+        hasResponsibilityField: false,
+        hasOwnedFilesField: false,
+        startLine: index + 1,
+        endLine: index + 1,
+      };
+      activeListField = null;
+      continue;
+    }
+
+    if (!current) {
+      errors.push(`Architecture Parser Error: Unexpected content in "### Modules" at line ${index + 1}: "${line}"`);
+      continue;
+    }
+
+    // Sub-bullet continuation items under `- Owned Files:` / `- Depends On:` / `- Supports Features:`
+    const unknownFieldMatch = line.match(UNKNOWN_FIELD_RE);
+    if (unknownFieldMatch) {
+      activeListField = null;
+      errors.push(`Architecture Parser Error: Unknown module field "${unknownFieldMatch[1].trim()}".`);
+      continue;
+    }
+
+    if (activeListField && (/^[-*]\s+/.test(line) || /^\s{2,}\S/.test(rawLine))) {
+      const itemRaw = line.replace(/^[-*]\s+/, '').trim();
+      if (itemRaw && !/^none\b/i.test(itemRaw)) {
+        if (activeListField === 'ownedFiles') {
+          const items = itemRaw.split(/[,;]/).map(cleanOwnedFileToken).filter(Boolean);
+          current.ownedFiles.push(...items);
+        } else if (activeListField === 'dependsOn') {
+          const deps = itemRaw
+            .split(/[,;]/)
+            .map((d) => d.replace(/\s*\(.*?\)\s*/g, '').trim().replace(/[*`'"]/g, ''))
+            .filter(Boolean);
+          current.dependsOn.push(...deps);
+        } else if (activeListField === 'supportsFeatures') {
+          const feats = itemRaw
+            .split(/[,;]/)
+            .map((f) => f.replace(/\s*\(.*?\)\s*/g, '').trim().replace(/[*`'"]/g, ''))
+            .filter(Boolean);
+          current.supportsFeatures.push(...feats);
+        }
+      }
+      continue;
+    }
+
+    if (line.startsWith('-')) {
+      const fieldName = line.replace(/^-/, '').split(':')[0].trim();
+      errors.push(`Architecture Parser Error: Unknown module field "${fieldName}".`);
+    }
+  }
+
+  finishCurrent(stopLine);
+
+  const seenModules = new Set<string>();
+  for (const m of modules) {
+    const key = m.name.toLowerCase();
+    if (seenModules.has(key)) {
+      errors.push(`Architecture Parser Error: Duplicate module declaration "${m.name}".`);
+    }
+    seenModules.add(key);
+  }
+
+  return { modules, errors };
+}
 
 export function parseArchitecture(architectureContent: string): ParsedArchitecture {
   const parserErrors: string[] = [];
@@ -227,128 +469,10 @@ export function parseArchitecture(architectureContent: string): ParsedArchitectu
     }
   }
 
-  // 3. Parse Modules
-  const modulesHeadingIdx = sectionIndices.find((s) => s.name === 'Modules')?.lineIndex ?? -1;
-  const conventionsHeadingIdx = sectionIndices.find((s) => s.name === 'Conventions')?.lineIndex ?? lines.length;
-
-  const parsedModules: ParsedArchitectureModule[] = [];
-  let current: ParsedArchitectureModule | null = null;
-  let currentStartLine = -1;
-
-  const finishCurrent = (endLine: number) => {
-    if (!current) return;
-    current.endLine = endLine;
-
-    if (!current.responsibility.trim()) {
-      parserErrors.push(`Architecture Parser Error: Module "${current.name}" is missing "- Responsibility:".`);
-    }
-
-    if (current.ownedFiles.length === 0) {
-      parserErrors.push(`Architecture Parser Error: Module "${current.name}" has no "- Owned Files:" entries.`);
-    }
-
-    parsedModules.push(current);
-    current = null;
-    currentStartLine = -1;
-  };
-
-  for (let index = modulesHeadingIdx + 1; index < conventionsHeadingIdx; index++) {
-    const rawLine = lines[index];
-    const line = rawLine.trim();
-    if (!line) continue;
-
-    const moduleMatch = line.match(MODULE_HEADER_RE);
-    if (moduleMatch) {
-      finishCurrent(index);
-      const name = moduleMatch[1].trim();
-
-      if (!name || name.includes(':')) {
-        parserErrors.push(`Architecture Parser Error: Invalid module name "${name}".`);
-        continue;
-      }
-
-      currentStartLine = index + 1;
-      current = {
-        name,
-        responsibility: '',
-        ownedFiles: [],
-        dependsOn: [],
-        supportsFeatures: [],
-        startLine: currentStartLine,
-        endLine: currentStartLine,
-      };
-      continue;
-    }
-
-    if (!current) {
-      parserErrors.push(`Architecture Parser Error: Unexpected content in "### Modules" at line ${index + 1}: "${line}"`);
-      continue;
-    }
-
-    const respMatch = line.match(RESPONSIBILITY_RE);
-    if (respMatch) {
-      current.responsibility = respMatch[1].trim();
-      continue;
-    }
-
-    const ownedMatch = line.match(OWNED_FILES_RE);
-    if (ownedMatch) {
-      const rawFiles = ownedMatch[1].trim();
-      if (rawFiles && rawFiles.toLowerCase() !== 'none') {
-        current.ownedFiles = rawFiles
-          .split(/[,;]/)
-          .map((f) => f.trim().replace(/[*`'"]/g, '').replace(/^\.\/+/, '').replace(/^\/+/, ''))
-          .filter(Boolean);
-      }
-      continue;
-    }
-
-    const depMatch = line.match(DEPENDS_ON_RE);
-    if (depMatch) {
-      const rawDeps = depMatch[1].trim();
-      const cleanedVal = rawDeps.replace(/\s*\(.*?\)\s*/g, '').trim();
-      if (cleanedVal && !/^none\b/i.test(cleanedVal)) {
-        const deps = cleanedVal
-          .split(/[,;]/)
-          .map((d) => d.replace(/\s*\(.*?\)\s*/g, '').trim().replace(/[*`'"]/g, ''))
-          .filter(Boolean);
-        current.dependsOn.push(...deps);
-      }
-      continue;
-    }
-
-    const featMatch = line.match(SUPPORTS_FEATURES_RE);
-    if (featMatch) {
-      const rawFeats = featMatch[1].trim();
-      const cleanedVal = rawFeats.replace(/\s*\(.*?\)\s*/g, '').trim();
-      if (cleanedVal && !/^none\b/i.test(cleanedVal)) {
-        const feats = cleanedVal
-          .split(/[,;]/)
-          .map((f) => f.replace(/\s*\(.*?\)\s*/g, '').trim().replace(/[*`'"]/g, ''))
-          .filter(Boolean);
-        current.supportsFeatures.push(...feats);
-      }
-      continue;
-    }
-
-    // Check for unknown field lines
-    if (line.startsWith('-')) {
-      const fieldName = line.replace(/^-/, '').split(':')[0].trim();
-      parserErrors.push(`Architecture Parser Error: Unknown module field "${fieldName}".`);
-    }
-  }
-
-  finishCurrent(conventionsHeadingIdx);
-
-  // Check duplicate module names
-  const seenModules = new Set<string>();
-  for (const m of parsedModules) {
-    const key = m.name.toLowerCase();
-    if (seenModules.has(key)) {
-      parserErrors.push(`Architecture Parser Error: Duplicate module declaration "${m.name}".`);
-    }
-    seenModules.add(key);
-  }
+  // 3. Parse Modules via single authoritative parseArchitectureModulesSection helper
+  const moduleResult = parseArchitectureModulesSection(architectureContent);
+  const parsedModules = moduleResult.modules;
+  parserErrors.push(...moduleResult.errors);
 
   // Build ownership map and module graph
   const ownership = new Map<string, string[]>();
