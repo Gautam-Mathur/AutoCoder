@@ -1,7 +1,12 @@
 'use client';
 
 import React from 'react';
-import { CoderFileProgress, STAGE_OUTPUT_FILES } from './workspace-helpers';
+import {
+  CoderFileProgress,
+  type InflowToolActivity,
+  type ModelResidencyStatus,
+  STAGE_OUTPUT_FILES,
+} from './workspace-helpers';
 
 interface StageStatusBannersProps {
   pipelineStatus: string;
@@ -10,6 +15,9 @@ interface StageStatusBannersProps {
   coderFileProgress: CoderFileProgress;
   activeStreamingFile: string | null;
   inflowDetail: string;
+  inflowFiles: string[];
+  inflowTools: InflowToolActivity[];
+  modelResidencyStatus: ModelResidencyStatus | null;
   streamingFileContent: string;
   streamProgress: any;
 }
@@ -21,11 +29,75 @@ export function StageStatusBanners({
   coderFileProgress,
   activeStreamingFile,
   inflowDetail,
+  inflowFiles,
+  inflowTools,
+  modelResidencyStatus,
   streamingFileContent,
   streamProgress,
 }: StageStatusBannersProps) {
+  const activeInflowToolItems = inflowTools.filter((t) => t.isInflow);
+  const showInflowStrip =
+    pipelineStatus === 'Active' && (inflowFiles.length > 0 || activeInflowToolItems.length > 0);
+
   return (
     <>
+      {pipelineStatus === 'Active' && modelResidencyStatus && (
+        <div
+          className={`border-b px-3 py-1.5 flex items-center justify-between text-[10px] font-mono select-none ${
+            modelResidencyStatus.phase === 'unloading' || modelResidencyStatus.phase === 'evict_failed'
+              ? 'bg-rose-950/60 border-rose-800/70 text-rose-200'
+              : modelResidencyStatus.phase === 'loading'
+              ? 'bg-sky-950/70 border-sky-700/70 text-sky-200'
+              : modelResidencyStatus.phase === 'unloaded'
+              ? 'bg-amber-950/50 border-amber-800/70 text-amber-200'
+              : 'bg-emerald-950/40 border-emerald-800/60 text-emerald-200'
+          }`}
+        >
+          <div className="flex items-center gap-2 truncate">
+            {(modelResidencyStatus.phase === 'loading' || modelResidencyStatus.phase === 'unloading') && (
+              <span
+                className={`w-2 h-2 rounded-full animate-ping flex-shrink-0 ${
+                  modelResidencyStatus.phase === 'unloading' ? 'bg-rose-400' : 'bg-sky-400'
+                }`}
+              />
+            )}
+            <span className="font-bold">
+              {modelResidencyStatus.phase === 'unloading'
+                ? `🔄 Unloading Model: ${modelResidencyStatus.model}`
+                : modelResidencyStatus.phase === 'unloaded'
+                ? `💤 Unloaded: ${modelResidencyStatus.model}${modelResidencyStatus.targetModel ? ` → ${modelResidencyStatus.targetModel}` : ''}`
+                : modelResidencyStatus.phase === 'evict_failed'
+                ? `⚠️ Unload Failed: ${modelResidencyStatus.model}`
+                : modelResidencyStatus.phase === 'loading'
+                ? `⏳ Loading Model: ${modelResidencyStatus.model}`
+                : `✅ Model Loaded: ${modelResidencyStatus.model}`}
+            </span>
+            {modelResidencyStatus.agentName && (
+              <span className="text-[9px] px-1.5 py-0.5 rounded bg-slate-900/70 border border-slate-700/60 text-slate-300">
+                Agent: {modelResidencyStatus.agentName}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2 text-[9px] text-slate-300 flex-shrink-0">
+            {modelResidencyStatus.phase === 'loaded' && (modelResidencyStatus.durationMs ?? 0) >= 200 && (
+              <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
+                {(modelResidencyStatus.durationMs! / 1000).toFixed(1)}s load
+              </span>
+            )}
+            {modelResidencyStatus.phase === 'loaded' && (modelResidencyStatus.durationMs ?? 0) < 200 && (
+              <span className="px-1.5 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-300">
+                resident
+              </span>
+            )}
+            {modelResidencyStatus.residentModels && modelResidencyStatus.residentModels.length > 0 && (
+              <span className="hidden sm:inline text-slate-400 truncate max-w-[220px]">
+                RAM: {modelResidencyStatus.residentModels.join(', ')}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+
       {pipelineStatus === 'Active' && agentActivityState === 'reading_inflow' && (
         <div className="bg-sky-950/70 border-b border-sky-800/80 px-3 py-2 flex flex-col gap-1 text-[10px] font-mono select-none">
           <div className="flex items-center justify-between">
@@ -47,6 +119,41 @@ export function StageStatusBanners({
           <div className="text-slate-300 bg-slate-900/80 border border-sky-900/50 rounded p-1.5 text-[9.5px] leading-relaxed break-words font-mono">
             {inflowDetail || 'Ingesting upstream stage specification artifacts and user constraints'}
           </div>
+        </div>
+      )}
+
+      {showInflowStrip && (
+        <div className="bg-sky-950/35 border-b border-sky-800/50 px-3 py-1.5 flex flex-wrap items-center gap-1.5 text-[9.5px] font-mono select-none">
+          <span className="text-sky-300 font-bold uppercase tracking-wide flex items-center gap-1 mr-1">
+            <span className="w-1.5 h-1.5 rounded-full bg-sky-400 animate-pulse" />
+            Inflowing:
+          </span>
+          {inflowFiles.map((f) => (
+            <span
+              key={`inflow-file-${f}`}
+              className="px-1.5 py-0.5 rounded bg-sky-400/15 border border-sky-400/35 text-sky-100 shadow-sm shadow-sky-500/10"
+              title={`Inflowing file: ${f}`}
+            >
+              📄 {f}
+            </span>
+          ))}
+          {activeInflowToolItems.map((t, idx) => (
+            <span
+              key={`inflow-tool-${t.toolName}-${t.targetPath || idx}`}
+              className={`px-1.5 py-0.5 rounded border flex items-center gap-1 ${
+                t.status === 'running'
+                  ? 'bg-sky-400/20 border-sky-300/60 text-sky-100 animate-pulse shadow-sm shadow-sky-400/20'
+                  : t.status === 'failed'
+                  ? 'bg-rose-500/15 border-rose-400/40 text-rose-200'
+                  : 'bg-sky-500/12 border-sky-400/30 text-sky-200'
+              }`}
+              title={t.targetPath ? `${t.toolName}(${t.targetPath})` : t.toolName}
+            >
+              <span>{t.status === 'running' ? '⚡' : '🔧'}</span>
+              <span className="font-semibold">{t.toolName}</span>
+              {t.targetPath && <span className="text-sky-300/90 max-w-[140px] truncate">({t.targetPath})</span>}
+            </span>
+          ))}
         </div>
       )}
 

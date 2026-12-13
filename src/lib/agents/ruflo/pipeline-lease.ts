@@ -1,9 +1,22 @@
 import { randomUUID } from 'crypto';
 import { prisma } from '../../db';
 
-// Stage timeout is up to 7200_000ms (120 minutes) for heavy models (e.g. qwen3-coder:30b on CPU).
-// Keep lease comfortably active for 120 minutes per renewal.
-const LEASE_MS = 7200_000;
+// Keep per-renewal lease at 3 minutes (heartbeat renews every 15s); dead process leases are reclaimed immediately.
+const LEASE_MS = 180_000;
+
+const globalLeaseBoot = global as unknown as { __autocoderProcessBootId?: string };
+if (!globalLeaseBoot.__autocoderProcessBootId) {
+  globalLeaseBoot.__autocoderProcessBootId = randomUUID().slice(0, 8);
+}
+export const PROCESS_BOOT_ID = globalLeaseBoot.__autocoderProcessBootId;
+
+export function isDeadProcessLeaseOwner(leaseOwner: string | null | undefined): boolean {
+  if (!leaseOwner || typeof leaseOwner !== 'string') return false;
+  const sepIdx = leaseOwner.indexOf(':');
+  if (sepIdx <= 0) return false;
+  const bootPrefix = leaseOwner.slice(0, sepIdx);
+  return bootPrefix !== PROCESS_BOOT_ID;
+}
 
 export interface PipelineLease {
   conversationId: string;
@@ -12,9 +25,10 @@ export interface PipelineLease {
 }
 
 export async function acquirePipelineLease(
-  conversationId: string
+  conversationId: string,
+  options?: { forceReclaim?: boolean }
 ): Promise<PipelineLease> {
-  const ownerId = randomUUID();
+  const ownerId = `${PROCESS_BOOT_ID}:${randomUUID()}`;
   const now = new Date();
   const expires = new Date(now.getTime() + LEASE_MS);
 
@@ -38,10 +52,13 @@ export async function acquirePipelineLease(
 
     const leaseExpired =
       !run.leaseExpiresAt || run.leaseExpiresAt.getTime() <= now.getTime();
+    const deadProcess = isDeadProcessLeaseOwner(run.leaseOwner);
 
     const available =
+      options?.forceReclaim === true ||
       run.leaseOwner === null ||
       leaseExpired ||
+      deadProcess ||
       run.state === 'QUEUED' ||
       run.state === 'PAUSED' ||
       run.state === 'FAILED' ||

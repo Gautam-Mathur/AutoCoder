@@ -10,6 +10,17 @@ export interface LogMessage {
   timestamp: string;
 }
 
+export interface AgentModelAssignment {
+  agentName: string;
+  modelTier: string | null;
+  modelTag: string;
+  provider: string;
+  deterministicOnly: boolean;
+  temperature: number;
+  maxTokens: number;
+  isInstalled: boolean;
+}
+
 interface AppContextType {
   activeId: string | null;
   activeTitle: string;
@@ -20,6 +31,7 @@ interface AppContextType {
   providerHost: string;
   healthReason: string;
   availableModels: string[];
+  agentModels: Record<string, AgentModelAssignment>;
   /** @deprecated Use providerConnected instead */
   ollamaConnected: boolean;
   /** @deprecated Use availableModels instead */
@@ -51,6 +63,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [providerHost, setProviderHost] = useState<string>('http://127.0.0.1:11434');
   const [healthReason, setHealthReason] = useState<string>('');
   const [availableModels, setAvailableModels] = useState<string[]>([]);
+  const [agentModels, setAgentModels] = useState<Record<string, AgentModelAssignment>>({});
   const [activeModel, setActiveModel] = useState<string>('');
   const [logs, setLogs] = useState<LogMessage[]>([]);
   const [activePrompt, setActivePrompt] = useState<string>('');
@@ -93,6 +106,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setProviderHost(data.host || '');
         setHealthReason(data.reason || '');
         setAvailableModels(data.models || []);
+        if (data.agentModels && typeof data.agentModels === 'object') {
+          setAgentModels(data.agentModels);
+        }
         if (data.model) setActiveModel(data.model);
         return isConnected;
       }
@@ -124,6 +140,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             [modelField]: model,
           }),
         });
+        await checkProviderHealth(false);
       }
     } catch (e) {
       console.error('Failed to update active model:', e);
@@ -172,6 +189,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         providerHost,
         healthReason,
         availableModels,
+        agentModels,
         ollamaConnected: providerConnected,
         ollamaModels: availableModels,
         activeModel,

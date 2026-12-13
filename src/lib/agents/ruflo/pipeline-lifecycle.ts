@@ -20,9 +20,35 @@ export type PipelineEventCallback = (event: {
 export const pipelineEvents = new EventEmitter();
 pipelineEvents.setMaxListeners(100);
 
-export const activePipelines = new Set<string>();
-export const pipelineAbortControllers = new Map<string, AbortController>();
-export const abortedBeforeRegistration = new Set<string>();
+const globalLifecycle = global as unknown as {
+  __autocoderPipelineLifecycle?: {
+    activePipelines: Set<string>;
+    pipelineAbortControllers: Map<string, AbortController>;
+    abortedBeforeRegistration: Set<string>;
+  };
+};
+
+if (!globalLifecycle.__autocoderPipelineLifecycle) {
+  globalLifecycle.__autocoderPipelineLifecycle = {
+    activePipelines: new Set<string>(),
+    pipelineAbortControllers: new Map<string, AbortController>(),
+    abortedBeforeRegistration: new Set<string>(),
+  };
+}
+
+export const activePipelines = globalLifecycle.__autocoderPipelineLifecycle.activePipelines;
+export const pipelineAbortControllers = globalLifecycle.__autocoderPipelineLifecycle.pipelineAbortControllers;
+export const abortedBeforeRegistration = globalLifecycle.__autocoderPipelineLifecycle.abortedBeforeRegistration;
+
+export function getPipelineAbortSignal(conversationId: string): AbortSignal | undefined {
+  return pipelineAbortControllers.get(conversationId)?.signal;
+}
+
+export function isPipelineAborted(conversationId: string, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  if (abortedBeforeRegistration.has(conversationId)) return true;
+  return Boolean(pipelineAbortControllers.get(conversationId)?.signal?.aborted);
+}
 
 export async function abortPipelineExecution(conversationId: string): Promise<void> {
   abortedBeforeRegistration.add(conversationId);
@@ -37,15 +63,17 @@ export async function abortPipelineExecution(conversationId: string): Promise<vo
   }
 
   try {
-    await prisma.conversation.update({
+    const updated = await prisma.conversation.updateMany({
       where: { id: conversationId },
       data: { status: 'Cancelled' },
     });
-    await prisma.pipelineRun.upsert({
-      where: { conversationId },
-      update: { state: 'CANCELLED', leaseOwner: null, leaseExpiresAt: null },
-      create: { conversationId, state: 'CANCELLED' },
-    });
+    if (updated.count > 0) {
+      await prisma.pipelineRun.upsert({
+        where: { conversationId },
+        update: { state: 'CANCELLED', leaseOwner: null, leaseExpiresAt: null },
+        create: { conversationId, state: 'CANCELLED' },
+      });
+    }
   } catch (e) {
     console.error(`Failed to update database status to Cancelled for ${conversationId}:`, e);
   }
@@ -141,6 +169,8 @@ Do not output any markdown code blocks, explanation text, or extra characters. R
         { role: 'user', content: `Analyze this request: "${prompt}"` },
       ],
       {
+        agentName: 'Queen',
+        mode: 'COLLABORATION',
         temperature: 0.1,
         format: 'json',
         maxTokens: 150,
@@ -233,7 +263,7 @@ Rules:
         { role: 'system', content: 'You are a build error triage bot.' },
         { role: 'user', content: thinkingPrompt },
       ],
-      { temperature: 0.1, format: 'json', maxTokens: 100 }
+      { agentName: 'Queen', mode: 'COLLABORATION', temperature: 0.1, format: 'json', maxTokens: 100 }
     );
     const cleaned = cleanJsonResponse(response);
     const parsed = JSON.parse(cleaned);

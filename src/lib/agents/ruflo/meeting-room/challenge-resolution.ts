@@ -227,27 +227,110 @@ export function extractStructuredChallenge(params: {
   };
 }
 
-function selectAgentsForChallenge(stageName: string, errors: string[]): string[] {
+export type V2FailureCategory =
+  | 'SOURCE_REQUIREMENT_CONFLICT'
+  | 'AGENT_OUTPUT_OMISSION'
+  | 'PARSER_FAILURE'
+  | 'SCHEMA_VALIDATION_FAILURE'
+  | 'FILE_MANIFEST_MISMATCH'
+  | 'ARTIFACT_VERSION_MISMATCH'
+  | 'CONTEXT_INJECTION_FAILURE'
+  | 'DEPENDENCY_MISMATCH'
+  | 'VALIDATOR_FALSE_POSITIVE'
+  | 'TOOL_EXECUTION_FAILURE';
+
+export interface RepairPacketPayload {
+  failureId: string;
+  failureCategory: V2FailureCategory;
+  originalArtifactVersion: number;
+  exactValidationError: string;
+  evidenceLocation: string;
+  expectedCondition: string;
+  actualCondition: string;
+  rootCauseDiagnosis: string;
+  responsibleComponent: string;
+  requiredCorrection: string;
+  acceptedDecisions: string[];
+  relevantRequirements: string[];
+  regressionConstraints: string;
+  acceptanceCriteria: string;
+  retryAttempt: number;
+}
+
+export function mapToV2FailureCategory(
+  error: string,
+  legacyCategory?: string
+): V2FailureCategory {
+  const lower = (error || '').toLowerCase();
+  if (legacyCategory === 'PARSER_DEFECT' || /parser error|unknown module field/i.test(lower)) {
+    return 'PARSER_FAILURE';
+  }
+  if (legacyCategory === 'CONTRACT_DEFECT' || /false positive|unsupported/i.test(lower)) {
+    return 'VALIDATOR_FALSE_POSITIVE';
+  }
+  if (legacyCategory === 'REQUIREMENT_AMBIGUITY' || /contradiction|conflict|specification contradiction/i.test(lower)) {
+    return 'SOURCE_REQUIREMENT_CONFLICT';
+  }
+  if (/missing required|missing\s+"?###|section.*empty|missing\s+"?-[^"]*:|no backend required/i.test(lower)) {
+    return 'SCHEMA_VALIDATION_FAILURE';
+  }
+  if (/project files|folder structure|absent from architecture|not claimed|manifest/i.test(lower)) {
+    return 'FILE_MANIFEST_MISMATCH';
+  }
+  if (/version|stale workspace hash/i.test(lower)) {
+    return 'ARTIFACT_VERSION_MISMATCH';
+  }
+  if (/depends on|cycle|dependency|unknown module/i.test(lower)) {
+    return 'DEPENDENCY_MISMATCH';
+  }
+  if (/inflow|context/i.test(lower)) {
+    return 'CONTEXT_INJECTION_FAILURE';
+  }
+  if (/command|tool|spawn|execution failed/i.test(lower)) {
+    return 'TOOL_EXECUTION_FAILURE';
+  }
+  return 'AGENT_OUTPUT_OMISSION';
+}
+
+export function selectDependencyAwareAgents(stageName: string, errors: string[]): string[] {
   const combined = `${stageName} ${errors.join(' ')}`.toLowerCase();
-  if (/auth|authentication|security|jwt|session/.test(combined)) {
-    return ['Planner', 'Architect', 'System', 'Security', 'Coder', 'Tester', 'Blueprinter', 'Reviewer'];
-  }
-  const agents = new Set<string>(['Reviewer', 'Debugger', stageName]);
-  if (/architecture|module|owned files|depends on/.test(combined)) {
-    agents.add('Architect');
-    agents.add('Planner');
-    agents.add('System');
-    agents.add('Blueprinter');
-  }
-  if (/api|database|schema|prisma|backend/.test(combined)) {
+  const agents = new Set<string>(['Reviewer']);
+
+  if (/\b(?:prisma|database|schema|sql|table|migration|entity)\b/.test(combined)) {
     agents.add('System');
     agents.add('Coder');
+    agents.add('Tester');
+    if (/\b(?:architecture|module|contract|auth|encryption|pii)\b/.test(combined)) {
+      agents.add('Architect');
+    }
+    if (/\b(?:auth|security|encryption|secret|token|pii|password)\b/.test(combined)) {
+      agents.add('Security');
+    }
+    // Note: Designer is NOT added for DB schema issues unless explicit UI/flow coupling exists
+    if (/\b(?:ui|component|page|form|user[- ]flow)\b/.test(combined)) {
+      agents.add('Designer');
+    }
+  } else if (/\b(?:auth|authentication|security|jwt|session|secret|vault)\b/.test(combined)) {
+    ['Planner', 'Architect', 'System', 'Security', 'Coder', 'Tester'].forEach((a) => agents.add(a));
+  } else if (/\b(?:ui|layout|design|component|css|page|responsive|drag|drop)\b/.test(combined)) {
+    ['Designer', 'Architect', 'Coder', 'Tester'].forEach((a) => agents.add(a));
+  } else if (/\b(?:architecture|module|owned files|depends on|project files|folder structure)\b/.test(combined)) {
+    ['Architect', 'System', 'Blueprinter'].forEach((a) => agents.add(a));
+  } else if (/\b(?:blueprint|interface|export)\b/.test(combined)) {
+    ['Blueprinter', 'Architect', 'Coder'].forEach((a) => agents.add(a));
+  } else {
+    agents.add(stageName);
+    agents.add('Debugger');
   }
-  if (/ui|layout|design|page/.test(combined)) {
-    agents.add('Designer');
+
+  if (isRegisteredAgent(stageName) && stageName !== 'Queen') {
+    agents.add(stageName);
   }
-  agents.add('Tester');
   return Array.from(agents).filter((a) => isRegisteredAgent(a) && a !== 'Queen');
+}
+
+function selectAgentsForChallenge(stageName: string, errors: string[]): string[] {
+  return selectDependencyAwareAgents(stageName, errors);
 }
 
 /**
@@ -421,6 +504,34 @@ export async function runChallengeResolutionCycle(params: {
         transitionsJson: JSON.stringify(transitions),
       },
     });
+
+    await prisma.repairPacketRecord
+      .create({
+        data: {
+          conversationId,
+          pipelineRunId: pipelineRunId || null,
+          stageName,
+          failureId: `FAIL-${record.id.slice(0, 8)}`,
+          failureCategory: mapToV2FailureCategory(
+            structuredChallenge.exactContradiction,
+            classifications[0]?.category
+          ),
+          originalArtifactVersion: 1,
+          exactValidationError: structuredChallenge.exactContradiction.slice(0, 1000),
+          evidenceLocation: stageName,
+          expectedCondition: 'Modified artifact resolving prior failure',
+          actualCondition: haltReason,
+          rootCauseDiagnosis: haltReason,
+          responsibleComponent: stageName,
+          requiredCorrection: isExactUnchangedRepeat
+            ? 'Artifact must be modified before retrying validation.'
+            : 'Escalate to Queen for decision resolution (bounded retry limit reached).',
+          retryAttempt: nextRetryCount,
+          validationResult: isExactUnchangedRepeat ? 'BLOCKED_UNCHANGED' : 'ESCALATED_TO_QUEEN',
+          unchangedArtifactBlocked: isExactUnchangedRepeat,
+        },
+      })
+      .catch(() => {});
 
     if (room && threadId) {
       await postMeetingMessage({
@@ -774,6 +885,37 @@ export async function runChallengeResolutionCycle(params: {
       : isRegisteredAgent(stageName)
       ? stageName
       : 'Architect';
+
+  const v2Category = mapToV2FailureCategory(
+    structuredChallenge.exactContradiction,
+    primaryClassification?.category
+  );
+
+  await prisma.repairPacketRecord
+    .create({
+      data: {
+        conversationId,
+        pipelineRunId: pipelineRunId || null,
+        stageName,
+        failureId: `FAIL-${record.id.slice(0, 8)}`,
+        failureCategory: v2Category,
+        originalArtifactVersion: 1,
+        exactValidationError: structuredChallenge.exactContradiction.slice(0, 1000),
+        evidenceLocation: `${stageName} (${structuredChallenge.sourceArtifacts.join(', ')})`,
+        expectedCondition: `Valid ${stageName} output complying with authoritative requirements & contract`,
+        actualCondition: structuredChallenge.exactContradiction.slice(0, 500),
+        rootCauseDiagnosis: `[${v2Category}] ${decisionRationale}`,
+        responsibleComponent: resolvedOwner,
+        requiredCorrection: approvedDirective.slice(0, 800),
+        acceptedDecisionsJson: JSON.stringify(decisionId ? [decisionId] : []),
+        relevantReqsJson: JSON.stringify(structuredChallenge.requirementReferences),
+        regressionConstraints: 'Preserve all previously passing sections, single file ownership, and dependency integrity.',
+        acceptanceCriteria: `Deterministic validation of ${stageName} passes with zero contract/requirement violations.`,
+        retryAttempt: nextRetryCount,
+        validationResult: nextRetryCount >= 2 ? 'ROOT_CAUSE_REASSESSMENT' : 'TARGETED_CORRECTION',
+      },
+    })
+    .catch(() => {});
 
   const resolutionOwnership: CriticalIssueOwnershipRecord = {
     incidentId: record.id,

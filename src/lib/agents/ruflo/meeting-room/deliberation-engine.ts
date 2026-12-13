@@ -6,7 +6,12 @@ import {
   Message,
   runInferenceTurn,
 } from '../../inference';
-import { pipelineEvents } from '../pipeline-lifecycle';
+import {
+  getPipelineAbortSignal,
+  isAbortError,
+  isPipelineAborted,
+  pipelineEvents,
+} from '../pipeline-lifecycle';
 import { AGENT_DEFS } from '../agents';
 import { readVirtualFile } from '../vfs';
 import {
@@ -26,6 +31,57 @@ import {
 } from './room-service';
 import { checkUnsupportedClaims } from './validation-integrity';
 import { buildQueenSpecificQuestion } from './organic-collaboration';
+import {
+  buildDraftReviewBatches,
+  buildRequirementReferenceIndex,
+  consolidateFindings,
+  detectDeterministicFindingViolation,
+  parseDraftIntoSections,
+  SECURITY_INVARIANTS_VERSION,
+  validateRequirementReference,
+  verifyFindingAgainstDraft,
+  type StructuredReviewFinding,
+} from './draft-review-grounding';
+import {
+  markTraceTimestamp,
+  recordTraceMetrics,
+  startExecutionTrace,
+} from '../runtime/telemetry';
+
+const DISAGREEMENT_STOPWORDS = new Set([
+  'that', 'this', 'with', 'from', 'have', 'missing', 'lack', 'regarding',
+  'about', 'should', 'could', 'would', 'there', 'their', 'which', 'into',
+  'challenge', 'unverified', 'claim', 'current', 'interpretation', 'detail',
+  'details', 'specification', 'specify', 'insufficient', 'specificity',
+]);
+
+function findMatchingOpenDisagreement(
+  candidateText: string,
+  disagreements: DeliberationDisagreement[]
+): DeliberationDisagreement | undefined {
+  const open = disagreements.filter((d) => !d.resolved);
+  if (open.length === 0) return undefined;
+  const extractTerms = (s: string) =>
+    new Set(
+      s
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .split(/\s+/)
+        .filter((w) => w.length >= 4 && !DISAGREEMENT_STOPWORDS.has(w))
+    );
+  const candTerms = extractTerms(candidateText);
+  return open.find((d) => {
+    if (isSemanticallyDuplicateMessage(candidateText, [d.issue], 0.58)) return true;
+    if (candTerms.size < 2) return false;
+    const issueTerms = extractTerms(d.issue);
+    if (issueTerms.size < 2) return false;
+    let overlap = 0;
+    for (const t of candTerms) {
+      if (issueTerms.has(t)) overlap++;
+    }
+    return overlap / Math.min(candTerms.size, issueTerms.size) >= 0.5;
+  });
+}
 
 export type EpistemicType =
   | 'VERIFIED_FACT'
@@ -375,6 +431,7 @@ export interface RunContinuousDeliberationParams {
   seedAgents?: string[];
   referencedFiles?: string[];
   maxRounds?: number;
+  signal?: AbortSignal;
   inferenceTurnFn?: DeliberationInferenceFn;
 }
 
@@ -415,8 +472,13 @@ export async function runContinuousDeliberativeConsensus(
     seedAgents = ['Planner', 'Architect', 'Security'],
     referencedFiles = [],
     maxRounds = 6,
+    signal,
     inferenceTurnFn = runInferenceTurn,
   } = params;
+  const effectiveSignal = signal || getPipelineAbortSignal(conversationId);
+  if (isPipelineAborted(conversationId, effectiveSignal)) {
+    throw new Error(`Deliberation aborted for conversation ${conversationId}.`);
+  }
 
   const room = await getOrCreateMeetingRoom({
     conversationId,
@@ -512,7 +574,7 @@ export async function runContinuousDeliberativeConsensus(
     const speakersThisRound = Array.from(new Set(nextSpeakers)).slice(0, 3);
     for (const agentName of speakersThisRound) {
       const meta = getRegisteredAgentMetadata(agentName);
-      if (!meta) continue;
+      if (!meta || AGENT_DEFS[agentName]?.modelTier === null) continue;
 
       const memoryText = summarizeDeliberationMemory({
         originalObjective,
@@ -543,16 +605,44 @@ export async function runContinuousDeliberativeConsensus(
         .filter(Boolean)
         .join('\n\n');
 
+      const isLiveInference = inferenceTurnFn === runInferenceTurn;
+      const speakerTrace = startExecutionTrace({
+        agentName,
+        conversationId,
+        pipelineRunId: pipelineRunId || undefined,
+        threadId: thread.id,
+        mode: 'COLLABORATION',
+        stageName: 'Queen',
+        modelTier: AGENT_DEFS[agentName]?.modelTier ?? null,
+      });
+
       let turnRes: InferenceTurnResult;
       try {
+        if (isPipelineAborted(conversationId, effectiveSignal)) {
+          throw new Error(`Deliberation aborted for conversation ${conversationId}.`);
+        }
         turnRes = await inferenceTurnFn(
           [
             { role: 'system', content: sysMsg },
             { role: 'user', content: usrMsg },
           ],
-          { temperature: Math.min(AGENT_DEFS[agentName].temperature ?? 0.3, 0.4), maxTokens: 450 }
+          {
+            agentName,
+            mode: 'COLLABORATION',
+            correlationId: speakerTrace.correlationId,
+            signal: effectiveSignal,
+            temperature: Math.min(AGENT_DEFS[agentName].temperature ?? 0.3, 0.4),
+            maxTokens: isLiveInference ? 220 : 450,
+          }
         );
-      } catch {
+        markTraceTimestamp(speakerTrace.correlationId, 'completedAt');
+        recordTraceMetrics(speakerTrace.correlationId, { status: 'COMPLETED' });
+      } catch (err: any) {
+        markTraceTimestamp(speakerTrace.correlationId, 'completedAt');
+        recordTraceMetrics(speakerTrace.correlationId, { status: 'FAILED', failureReason: err?.message || String(err) });
+        if (isAbortError(err, effectiveSignal) || isPipelineAborted(conversationId, effectiveSignal)) {
+          throw err;
+        }
         continue;
       }
 
@@ -604,22 +694,33 @@ export async function runContinuousDeliberativeConsensus(
         });
       }
 
-      if (typeof parsed?.newDisagreement === 'string' && parsed.newDisagreement.trim()) {
-        disagreements.push({
-          id: `D${disagreements.length + 1}`,
-          issue: parsed.newDisagreement.trim(),
-          parties: [agentName, directedTo],
-          assumptions: [epistemicType === 'ASSUMPTION' ? rawMessage.slice(0, 140) : 'Requires verification'],
-          resolved: false,
-        });
-      } else if (stance === 'CHALLENGE') {
-        disagreements.push({
-          id: `D${disagreements.length + 1}`,
-          issue: rawMessage.slice(0, 180),
-          parties: [agentName, directedTo],
-          assumptions: [epistemicType],
-          resolved: false,
-        });
+      const candidateIssue =
+        typeof parsed?.newDisagreement === 'string' && parsed.newDisagreement.trim()
+          ? parsed.newDisagreement.trim()
+          : stance === 'CHALLENGE'
+          ? rawMessage.slice(0, 180)
+          : '';
+      if (candidateIssue) {
+        const matchedExisting = findMatchingOpenDisagreement(candidateIssue, disagreements);
+        if (matchedExisting) {
+          if (!matchedExisting.parties.includes(agentName)) {
+            matchedExisting.parties.push(agentName);
+          }
+        } else {
+          disagreements.push({
+            id: `D${disagreements.length + 1}`,
+            issue: candidateIssue,
+            parties: [agentName, directedTo],
+            assumptions: [
+              typeof parsed?.newDisagreement === 'string' && parsed.newDisagreement.trim()
+                ? epistemicType === 'ASSUMPTION'
+                  ? rawMessage.slice(0, 140)
+                  : 'Requires verification'
+                : epistemicType,
+            ],
+            resolved: false,
+          });
+        }
       }
 
       if (typeof parsed?.resolvedDisagreementId === 'string') {
@@ -703,16 +804,44 @@ export async function runContinuousDeliberativeConsensus(
       .filter(Boolean)
       .join('\n\n');
 
+    const isLiveQueenInference = inferenceTurnFn === runInferenceTurn;
+    const queenTrace = startExecutionTrace({
+      agentName: 'Queen',
+      conversationId,
+      pipelineRunId: pipelineRunId || undefined,
+      threadId: thread.id,
+      mode: 'COLLABORATION',
+      stageName: 'Queen',
+      modelTier: AGENT_DEFS.Queen?.modelTier ?? null,
+    });
+
     let queenTurn: InferenceTurnResult;
     try {
+      if (isPipelineAborted(conversationId, effectiveSignal)) {
+        throw new Error(`Deliberation aborted for conversation ${conversationId}.`);
+      }
       queenTurn = await inferenceTurnFn(
         [
           { role: 'system', content: queenSys },
           { role: 'user', content: memoryForQueen },
         ],
-        { temperature: 0.2, maxTokens: 700 }
+        {
+          agentName: 'Queen',
+          mode: 'COLLABORATION',
+          correlationId: queenTrace.correlationId,
+          signal: effectiveSignal,
+          temperature: 0.2,
+          maxTokens: isLiveQueenInference ? 280 : 700,
+        }
       );
+      markTraceTimestamp(queenTrace.correlationId, 'completedAt');
+      recordTraceMetrics(queenTrace.correlationId, { status: 'COMPLETED' });
     } catch (err: any) {
+      markTraceTimestamp(queenTrace.correlationId, 'completedAt');
+      recordTraceMetrics(queenTrace.correlationId, { status: 'FAILED', failureReason: err?.message || String(err) });
+      if (isAbortError(err, effectiveSignal) || isPipelineAborted(conversationId, effectiveSignal)) {
+        throw err;
+      }
       return {
         roomId: room.id,
         threadId: thread.id,
@@ -983,8 +1112,13 @@ export interface ReviewDraftArtifactParams {
   importanceLevel: 'LEVEL_1_ROUTINE' | 'LEVEL_2_CROSS_FUNCTIONAL' | 'LEVEL_3_COLLECTIVE';
   recommendedAgents: string[];
   originalObjective: string;
-  reviseDraftFn?: (revisionDirectives: string, currentDraft: string) => Promise<string>;
+  reviseDraftFn?: (
+    revisionDirectives: string,
+    currentDraft: string,
+    reviewContext?: { trackedFindings: StructuredReviewFinding[]; cycle: number }
+  ) => Promise<string>;
   maxRevisionCycles?: number;
+  signal?: AbortSignal;
   inferenceTurnFn?: DeliberationInferenceFn;
 }
 
@@ -998,6 +1132,10 @@ export interface DraftReviewResult {
   blockingReason?: string;
   unresolvedConcerns: string[];
   participatingAgents: string[];
+  structuredFindings?: StructuredReviewFinding[];
+  rejectedFindings?: Array<{ agent: string; issue: string; reason: string }>;
+  reviewedBatchCount?: number;
+  coveredSectionIds?: string[];
 }
 
 const STAGE_SCOPE_GUIDANCE: Record<string, string> = {
@@ -1076,8 +1214,13 @@ export async function reviewDraftArtifactBeforeFinalization(
     originalObjective,
     reviseDraftFn,
     maxRevisionCycles = 2,
+    signal,
     inferenceTurnFn,
   } = params;
+  const effectiveSignal = signal || getPipelineAbortSignal(conversationId);
+  if (isPipelineAborted(conversationId, effectiveSignal)) {
+    throw new Error(`Draft review aborted for conversation ${conversationId}.`);
+  }
 
   if (!isMeetingRoomEnabled() || importanceLevel === 'LEVEL_1_ROUTINE') {
     return {
@@ -1160,131 +1303,423 @@ export async function reviewDraftArtifactBeforeFinalization(
   const significantChallenges: string[] = [];
   const revisionsSummary: string[] = [];
 
+  const refIndex = buildRequirementReferenceIndex({ upstreamArtifacts, originalObjective });
+  let trackedFindings: StructuredReviewFinding[] = [];
+  const rejectedFindings: Array<{ agent: string; issue: string; reason: string }> = [];
+  let totalBatchesReviewed = 0;
+  const coveredSectionIdSet = new Set<string>();
+
+  const REVIEWER_SPECIALTY_BOUNDARY: Record<string, string> = {
+    Security: 'Audit ONLY authentication, authorization, token/password handling, secrets hygiene, tenant isolation, and input validation.',
+    Architect: 'Audit ONLY module boundaries, canonical owned files, dependency directions, and tech-stack coherence.',
+    Coder: 'Audit ONLY missing endpoints, data types, exports/imports, or interfaces that would prevent building cleanly.',
+    System: 'Audit ONLY database models, relations, API request/response contracts, and server data consistency.',
+    Reviewer: 'Audit ONLY explicit requirement coverage, structural contract completeness, and cross-document consistency.',
+    Designer: 'Audit ONLY UI views, user flows, client state, and frontend-to-backend API binding completeness.',
+  };
+
   const upstreamContextExcerpt = Object.entries(upstreamArtifacts)
     .slice(0, 4)
-    .map(([k, v]) => `--- Upstream ${k} ---\n${v.slice(0, 1400)}`)
+    .map(([k, v]) => `--- Upstream ${k} ---\n${v.slice(0, 2200)}`)
     .join('\n\n');
 
   for (let cycle = 1; cycle <= maxRevisionCycles; cycle++) {
-    const cycleObjections: Array<{ agent: string; severity: 'CRITICAL' | 'ADVISORY'; issue: string }> = [];
+    const sections = parseDraftIntoSections(currentDraft);
+    const isLiveDraftTurn = turnFn === runInferenceTurn;
+    const batches = buildDraftReviewBatches(sections, isLiveDraftTurn ? 8500 : 12000);
+    const rawNewCycleFindings: StructuredReviewFinding[] = [];
     const downstreamHandoffs: Array<{ agent: string; targetOwner: string; issue: string }> = [];
+    const cycleParseFailures: string[] = [];
+    const cycleReviewerVerifications = new Map<string, { resolvedIds: Set<string>; reintroducedIds: Set<string>; evidence: string }>();
 
-    for (const reviewer of recommendedAgents) {
-      if (reviewer === stageName || reviewer === 'Queen' || !isRegisteredAgent(reviewer)) continue;
+    // Pass-2+ deterministic resolution & reintroduction check before specialist turns
+    if (cycle >= 2 && trackedFindings.length > 0) {
+      for (const f of trackedFindings) {
+        const det = detectDeterministicFindingViolation({ finding: f, draftContent: currentDraft });
+        if (f.status === 'RESOLVED' && det.deterministicChecked && det.stillViolated) {
+          f.status = 'REINTRODUCED';
+          f.reintroducedInCycle = cycle;
+          f.reintroductionEvidence = det.evidence;
+        } else if (f.status === 'OPEN' && det.deterministicChecked && !det.stillViolated) {
+          f.status = 'RESOLVED';
+          f.resolvedInCycle = cycle;
+        }
+      }
+    }
+
+    const priorFindingsBlock =
+      trackedFindings.length > 0
+        ? `=== PRIOR TRACKED FINDINGS (${trackedFindings.length}) ===\n` +
+          trackedFindings
+            .map(
+              (f) =>
+                `- [${f.id}] [${f.status}] [${f.severity}] (${f.targetSection} | ref:${f.requirementRef}): ${f.issue}`
+            )
+            .join('\n')
+        : '';
+
+    const eligibleReviewers = recommendedAgents.filter(
+      (r) => r !== stageName && r !== 'Queen' && isRegisteredAgent(r) && AGENT_DEFS[r]?.modelTier !== null
+    );
+
+    for (const reviewer of eligibleReviewers) {
       const meta = getRegisteredAgentMetadata(reviewer);
       if (!meta) continue;
 
       const scopeRule = STAGE_SCOPE_GUIDANCE[stageName] || '';
-      const sysMsg = [
-        `You are ${reviewer} (${meta.role}) inspecting draft foundational artifact "${artifactName}" created by ${stageName}.`,
-        `Specialization: ${meta.specialization}.`,
-        scopeRule ? `STAGE SCOPE BOUNDARY: ${scopeRule}` : '',
-        `Inspect the ACTUAL draft and upstream dependencies carefully.`,
-        `DO NOT demand work that belongs to a downstream stage (such as DB table schemas, API CRUD contracts, or code implementation inside architecture.md).`,
-        `DO NOT manufacture a message if you have no meaningful in-scope finding: set "hasContribution": false and "message": "NO_CONTRIBUTION".`,
-        `Only set "hasContribution": true if you found a real in-scope gap, contradiction, missing file/module, or feasibility blocker.`,
-        `Respond STRICTLY in JSON: { "hasContribution": boolean, "severity": "CRITICAL"|"ADVISORY", "message": string }`,
-        SECURITY_BOUNDARY_NOTICE,
-      ]
-        .filter(Boolean)
-        .join('\n\n');
+      const specialtyBoundary =
+        REVIEWER_SPECIALTY_BOUNDARY[reviewer] || `Stay strictly within your ${meta.role} specialization: ${meta.specialization}.`;
 
-      const usrMsg = [
-        `Original Objective: ${originalObjective}`,
-        upstreamContextExcerpt,
-        `=== DRAFT ARTIFACT: ${artifactName} (Revision ${revisionCount}) ===\n${currentDraft.slice(0, 5000)}`,
-      ]
-        .filter(Boolean)
-        .join('\n\n');
+      let reviewerObservedCleanPass = false;
+      let reviewerReportedAny = false;
+      let reviewerUsedLegacySingleMsg = false;
 
-      let res: InferenceTurnResult;
-      try {
-        res = await turnFn(
-          [
-            { role: 'system', content: sysMsg },
-            { role: 'user', content: usrMsg },
-          ],
-          { temperature: 0.2, maxTokens: 320 }
-        );
-      } catch {
-        continue;
-      }
+      for (const batch of batches) {
+        totalBatchesReviewed++;
+        for (const sid of batch.sectionIds) coveredSectionIdSet.add(sid);
 
-      const parsed = extractJsonObject(res.content);
-      const hasContrib = parsed ? Boolean(parsed.hasContribution) : !/NO_CONTRIBUTION/i.test(res.content);
-      const body = sanitizePublicDiscussionContent(parsed?.message || res.content);
+        const sysMsg = [
+          `You are ${reviewer} (${meta.role}) inspecting draft foundational artifact "${artifactName}" created by ${stageName}.`,
+          `SPECIALTY BOUNDARY: ${specialtyBoundary}`,
+          scopeRule ? `STAGE SCOPE BOUNDARY: ${scopeRule}` : '',
+          `SECURITY INVARIANTS VERSION: ${SECURITY_INVARIANTS_VERSION} (valid IDs: SEC-INV-01..SEC-INV-05).`,
+          cycle === 1
+            ? `EXHAUSTIVE PASS-1 RULE: Inspect every section in this batch (${batch.sectionIds.join(', ')}) and report ALL in-scope issues in "findings[]" at once. Every CRITICAL finding MUST cite a valid requirementRef (plan.md/requirements.md/architecture.md section, FR/REQ/MOD ID, or SEC-INV-01..05).`
+            : `PASS-${cycle} VERIFICATION & REGRESSION CHECK: Verify each prior OPEN/RESOLVED finding touching sections (${batch.sectionIds.join(', ')}) with explicit evidence in "resolvedFindingIds" / "reintroducedFindingIds". Report ONLY unresolved issues or newly introduced regressions in "findings[]".`,
+          `DO NOT demand work belonging strictly to downstream stages or invent unreferenced requirements. If there are zero findings in this batch, set "hasContribution": false and "findings": [].`,
+          `FORMAT CONSTRAINT: Keep each finding's "issue" and "proposedFix" concise (<= 120 chars each) so all findings fit cleanly inside compact JSON.`,
+          `Respond STRICTLY in JSON: { "hasContribution": boolean, "findings": [{ "severity": "CRITICAL"|"ADVISORY", "targetSection": string, "requirementRef": string, "issue": string, "proposedFix": string, "evidence": string }], "resolvedFindingIds": string[], "reintroducedFindingIds": string[], "verificationEvidence": string }`,
+          SECURITY_BOUNDARY_NOTICE,
+        ]
+          .filter(Boolean)
+          .join('\n\n');
 
-      if (!hasContrib || !body || /^NO_CONTRIBUTION$/i.test(body.trim())) {
-        // Section 4: Do NOT force empty messages into Meeting Room
-        continue;
-      }
+        const usrMsg = [
+          `Original Objective: ${originalObjective}`,
+          upstreamContextExcerpt,
+          priorFindingsBlock,
+          `=== DRAFT ARTIFACT: ${artifactName} (Revision ${revisionCount} | Batch ${batch.batchIndex}/${batch.totalBatches}: ${batch.headings.join(', ')}) ===\n${batch.formattedContent}`,
+        ]
+          .filter(Boolean)
+          .join('\n\n');
 
-      participatingSet.add(reviewer);
-      let severity: 'CRITICAL' | 'ADVISORY' = parsed?.severity === 'CRITICAL' ? 'CRITICAL' : 'ADVISORY';
-      const scopeCheck = classifyStageDraftObjectionScope(stageName, body);
-
-      // Priority 1: Suppress semantically duplicate objections in the same cycle
-      const existingCycleTexts = [
-        ...cycleObjections.map((o) => o.issue),
-        ...downstreamHandoffs.map((h) => h.issue),
-      ];
-      if (isSemanticallyDuplicateMessage(body, existingCycleTexts, 0.72)) {
-        continue;
-      }
-
-      // Priority 5: Flag ungrounded implementation/test claims in draft review
-      const existingVfsRows = await prisma.virtualFile
-        .findMany({ where: { conversationId }, select: { filePath: true } })
-        .catch(() => []);
-      const grounded = checkUnsupportedClaims({
-        text: body,
-        existingVfsFiles: existingVfsRows.map((r) => r.filePath),
-        testsExecuted: stageName === 'Tester',
-        phase: stageName,
-      });
-
-      if (scopeCheck.scope === 'DOWNSTREAM_HANDOFF') {
-        const targetOwner = scopeCheck.targetOwner || 'Downstream Stages';
-        downstreamHandoffs.push({ agent: reviewer, targetOwner, issue: body });
-        await postMeetingMessage({
-          roomId: room.id,
+        const revTrace = startExecutionTrace({
+          agentName: reviewer,
+          conversationId,
+          pipelineRunId: pipelineRunId || undefined,
           threadId: thread.id,
-          authorName: reviewer,
-          authorType: 'AGENT',
-          messageType: 'DISCUSSION',
-          content: `[DOWNSTREAM_HANDOFF -> ${targetOwner}] ${grounded.annotatedContent}`,
-          referencedFiles: [artifactName],
-          mentions: [targetOwner.split('/')[0].trim()].filter((m) => isRegisteredAgent(m)),
-          isImportant: false,
+          mode: 'COLLABORATION',
+          stageName,
+          modelTier: AGENT_DEFS[reviewer]?.modelTier ?? null,
         });
-        continue;
+
+        let res: InferenceTurnResult;
+        try {
+          if (isPipelineAborted(conversationId, effectiveSignal)) {
+            throw new Error(`Draft review aborted for conversation ${conversationId}.`);
+          }
+          res = await turnFn(
+            [
+              { role: 'system', content: sysMsg },
+              { role: 'user', content: usrMsg },
+            ],
+            {
+              agentName: reviewer,
+              mode: 'COLLABORATION',
+              correlationId: revTrace.correlationId,
+              signal: effectiveSignal,
+              temperature: 0.2,
+              maxTokens: isLiveDraftTurn ? (cycle === 1 ? 680 : 420) : 520,
+            }
+          );
+          markTraceTimestamp(revTrace.correlationId, 'completedAt');
+          recordTraceMetrics(revTrace.correlationId, { status: 'COMPLETED' });
+        } catch (err: any) {
+          markTraceTimestamp(revTrace.correlationId, 'completedAt');
+          recordTraceMetrics(revTrace.correlationId, { status: 'FAILED', failureReason: err?.message || String(err) });
+          if (isAbortError(err, effectiveSignal) || isPipelineAborted(conversationId, effectiveSignal)) {
+            throw err;
+          }
+          cycleParseFailures.push(`${reviewer} batch ${batch.batchIndex} inference failed: ${err?.message || err}`);
+          continue;
+        }
+
+        let parsed = extractJsonObject(res.content);
+        if (!parsed && !/NO_CONTRIBUTION/i.test(res.content)) {
+          // Bounded 1-shot strict JSON repair retry (never silently turn broken JSON into clean pass)
+          try {
+            if (isPipelineAborted(conversationId, effectiveSignal)) {
+              throw new Error(`Draft review aborted for conversation ${conversationId}.`);
+            }
+            const repairRes = await turnFn(
+              [
+                { role: 'system', content: 'Convert the review output strictly into valid JSON matching { "hasContribution": boolean, "findings": [], "resolvedFindingIds": [], "reintroducedFindingIds": [], "verificationEvidence": "" }. Return JSON only.' },
+                { role: 'user', content: res.content.slice(0, 1200) },
+              ],
+              {
+                agentName: reviewer,
+                mode: 'COLLABORATION',
+                correlationId: revTrace.correlationId,
+                signal: effectiveSignal,
+                temperature: 0.1,
+                maxTokens: 320,
+              }
+            );
+            parsed = extractJsonObject(repairRes.content);
+          } catch (repErr: any) {
+            if (isAbortError(repErr, effectiveSignal) || isPipelineAborted(conversationId, effectiveSignal)) {
+              throw repErr;
+            }
+            // Handled below via cycleParseFailures
+          }
+        }
+
+        if (!parsed && !/NO_CONTRIBUTION/i.test(res.content)) {
+          cycleParseFailures.push(`${reviewer} returned malformed/incomplete JSON in batch ${batch.batchIndex}/${batch.totalBatches}.`);
+          continue;
+        }
+
+        if (parsed && (Array.isArray(parsed.resolvedFindingIds) || Array.isArray(parsed.reintroducedFindingIds))) {
+          const prev = cycleReviewerVerifications.get(reviewer) || {
+            resolvedIds: new Set<string>(),
+            reintroducedIds: new Set<string>(),
+            evidence: '',
+          };
+          for (const id of Array.isArray(parsed.resolvedFindingIds) ? parsed.resolvedFindingIds : []) {
+            prev.resolvedIds.add(String(id));
+          }
+          for (const id of Array.isArray(parsed.reintroducedFindingIds) ? parsed.reintroducedFindingIds : []) {
+            prev.reintroducedIds.add(String(id));
+          }
+          if (typeof parsed.verificationEvidence === 'string' && parsed.verificationEvidence.trim()) {
+            prev.evidence = parsed.verificationEvidence.trim();
+          }
+          cycleReviewerVerifications.set(reviewer, prev);
+        }
+
+        const hasContrib = parsed ? Boolean(parsed.hasContribution) : !/NO_CONTRIBUTION/i.test(res.content);
+        const rawFindingsList: Array<Record<string, any>> = Array.isArray(parsed?.findings)
+          ? parsed.findings
+          : parsed?.message && typeof parsed.message === 'string' && !/^NO_CONTRIBUTION$/i.test(parsed.message.trim())
+          ? (() => {
+              reviewerUsedLegacySingleMsg = true;
+              return [
+                {
+                  severity: parsed.severity || 'ADVISORY',
+                  targetSection: parsed.targetSection || batch.headings[0] || artifactName,
+                  requirementRef: parsed.requirementRef || '',
+                  issue: parsed.message,
+                  proposedFix: parsed.proposedFix || parsed.message,
+                  evidence: parsed.evidence || '',
+                },
+              ];
+            })()
+          : [];
+
+        if (!hasContrib || rawFindingsList.length === 0) {
+          reviewerObservedCleanPass = true;
+          continue;
+        }
+
+        participatingSet.add(reviewer);
+        reviewerReportedAny = true;
+
+        const existingVfsRows = await prisma.virtualFile
+          .findMany({ where: { conversationId }, select: { filePath: true } })
+          .catch(() => []);
+        const existingVfsPaths = existingVfsRows.map((r) => r.filePath);
+
+        for (const rawItem of rawFindingsList) {
+          const rawIssue = sanitizePublicDiscussionContent(String(rawItem?.issue || rawItem?.message || ''));
+          if (!rawIssue || /^NO_CONTRIBUTION$/i.test(rawIssue.trim())) continue;
+
+          const severity: 'CRITICAL' | 'ADVISORY' =
+            String(rawItem?.severity || '').toUpperCase() === 'CRITICAL' ? 'CRITICAL' : 'ADVISORY';
+          const targetSection = String(rawItem?.targetSection || batch.headings[0] || artifactName).trim();
+          const proposedFix = sanitizePublicDiscussionContent(String(rawItem?.proposedFix || rawIssue));
+          const evidence = sanitizePublicDiscussionContent(String(rawItem?.evidence || ''));
+
+          const scopeCheck = classifyStageDraftObjectionScope(stageName, rawIssue);
+          const claimCheck = checkUnsupportedClaims({
+            text: rawIssue,
+            existingVfsFiles: existingVfsPaths,
+            testsExecuted: stageName === 'Tester',
+            phase: stageName,
+          });
+
+          if (scopeCheck.scope === 'DOWNSTREAM_HANDOFF') {
+            const targetOwner = scopeCheck.targetOwner || 'Downstream Stages';
+            if (!isSemanticallyDuplicateMessage(rawIssue, downstreamHandoffs.map((h) => h.issue), 0.72)) {
+              downstreamHandoffs.push({ agent: reviewer, targetOwner, issue: claimCheck.annotatedContent });
+              await postMeetingMessage({
+                roomId: room.id,
+                threadId: thread.id,
+                authorName: reviewer,
+                authorType: 'AGENT',
+                messageType: 'DISCUSSION',
+                content: `[DOWNSTREAM_HANDOFF -> ${targetOwner}] ${claimCheck.annotatedContent}`,
+                referencedFiles: [artifactName],
+                mentions: [targetOwner.split('/')[0].trim()].filter((m) => isRegisteredAgent(m)),
+                isImportant: false,
+              });
+            }
+            continue;
+          }
+
+          const rawReqRef = typeof rawItem?.requirementRef === 'string' ? rawItem.requirementRef : '';
+          let grounding = validateRequirementReference({
+            requirementRef: rawReqRef,
+            issue: rawIssue,
+            index: refIndex,
+            severity,
+          });
+
+          if (
+            !grounding.valid &&
+            reviewerUsedLegacySingleMsg &&
+            !rawReqRef &&
+            Object.keys(upstreamArtifacts).length === 0 &&
+            /\b(?:dependency cycle|owned files|missing file|orphan|contract|auth)\b/i.test(rawIssue)
+          ) {
+            grounding = {
+              valid: true,
+              normalizedRef: `${stageName}-CONTRACT`,
+              matchedSource: `Stage contract invariant (${stageName})`,
+            };
+          }
+
+          if (!grounding.valid) {
+            rejectedFindings.push({
+              agent: reviewer,
+              issue: rawIssue,
+              reason: grounding.rejectionReason || 'Invalid requirement reference.',
+            });
+            continue;
+          }
+
+          const draftTruth = verifyFindingAgainstDraft({
+            issue: rawIssue,
+            proposedFix,
+            targetSection,
+            requirementRef: grounding.normalizedRef,
+            draftContent: currentDraft,
+            upstreamArtifacts,
+          });
+          if (!draftTruth.verified) {
+            rejectedFindings.push({
+              agent: reviewer,
+              issue: rawIssue,
+              reason: draftTruth.rejectionReason || 'Finding contradicted by current draft.',
+            });
+            continue;
+          }
+
+          rawNewCycleFindings.push({
+            id: `FND-${cycle}-${rawNewCycleFindings.length + 1}`,
+            severity,
+            targetSection,
+            requirementRef: grounding.normalizedRef,
+            validatedSource: grounding.matchedSource || grounding.normalizedRef,
+            issue: claimCheck.annotatedContent,
+            proposedFix,
+            evidence,
+            reportedBy: [reviewer],
+            status: 'OPEN',
+            firstCycle: cycle,
+          });
+        }
       }
 
-      cycleObjections.push({ agent: reviewer, severity, issue: body });
-      if (severity === 'CRITICAL') {
-        significantChallenges.push(`${reviewer}: ${body}`);
+      // Apply Pass-2+ explicit reviewer resolution / reintroduction updates
+      if (cycle >= 2 && trackedFindings.length > 0) {
+        const revVerif = cycleReviewerVerifications.get(reviewer);
+        for (const f of trackedFindings) {
+          if (!f.reportedBy.includes(reviewer) && !revVerif) continue;
+          if (revVerif?.reintroducedIds.has(f.id)) {
+            f.status = 'REINTRODUCED';
+            f.reintroducedInCycle = cycle;
+            f.reintroductionEvidence = revVerif.evidence || `${reviewer} confirmed defect ${f.id} was reintroduced.`;
+            continue;
+          }
+          if (f.status === 'OPEN') {
+            const explicitlyResolved =
+              Boolean(revVerif?.resolvedIds.has(f.id) && revVerif.evidence.length > 0);
+            const det = detectDeterministicFindingViolation({ finding: f, draftContent: currentDraft });
+            const legacyCleanPass =
+              !revVerif &&
+              reviewerObservedCleanPass &&
+              !reviewerReportedAny &&
+              !reviewerUsedLegacySingleMsg &&
+              !det.stillViolated;
+            if (explicitlyResolved || (det.deterministicChecked && !det.stillViolated) || legacyCleanPass) {
+              f.status = 'RESOLVED';
+              f.resolvedInCycle = cycle;
+            }
+          }
+        }
       }
+    }
 
+    // Consolidate cycle findings and merge into trackedFindings (suppressing cross-agent dupes & preserving history)
+    const consolidatedNew = consolidateFindings(rawNewCycleFindings);
+    if (cycle === 1) {
+      trackedFindings = consolidatedNew.map((f, idx) => ({
+        ...f,
+        id: `FND-1-${idx + 1}`,
+      }));
+    } else {
+      for (const item of consolidatedNew) {
+        const existingMatch = trackedFindings.find((tf) =>
+          isSemanticallyDuplicateMessage(item.issue, [tf.issue], 0.72)
+        );
+        if (existingMatch) {
+          for (const a of item.reportedBy) {
+            if (!existingMatch.reportedBy.includes(a)) existingMatch.reportedBy.push(a);
+          }
+          if (existingMatch.status === 'RESOLVED') {
+            existingMatch.status = 'REINTRODUCED';
+            existingMatch.reintroducedInCycle = cycle;
+            existingMatch.reintroductionEvidence =
+              item.evidence || `Reintroduced in revision cycle ${cycle}: ${item.issue}`;
+          }
+        } else {
+          trackedFindings.push({
+            ...item,
+            id: `FND-${cycle}-${trackedFindings.length + 1}`,
+          });
+        }
+      }
+    }
+
+    // Post ONE consolidated message per unique finding (instead of duplicate cross-agent noise)
+    for (const f of trackedFindings.filter((item) => item.firstCycle === cycle || item.status === 'REINTRODUCED')) {
+      if (f.severity === 'CRITICAL') {
+        significantChallenges.push(`[${f.id}] (${f.reportedBy.join(', ')}) ${f.issue}`);
+      }
       await postMeetingMessage({
         roomId: room.id,
         threadId: thread.id,
-        authorName: reviewer,
+        authorName: f.reportedBy[0] || 'Reviewer',
         authorType: 'AGENT',
-        messageType: severity === 'CRITICAL' ? 'CHALLENGE' : 'DISCUSSION',
-        content: `[${severity}] ${grounded.annotatedContent}`,
+        messageType: f.severity === 'CRITICAL' ? 'CHALLENGE' : 'DISCUSSION',
+        content: `[${f.status === 'REINTRODUCED' ? `REINTRODUCED ${f.id}` : `${f.severity} ${f.id}`}] (${f.reportedBy.join(', ')} | ${f.targetSection} | ref:${f.requirementRef}) ${f.issue}${f.proposedFix ? `\nProposed fix: ${f.proposedFix}` : ''}`,
         referencedFiles: [artifactName],
         mentions: [stageName],
-        isImportant: severity === 'CRITICAL',
+        isImportant: f.severity === 'CRITICAL',
       });
     }
+
+    const activeCriticals = trackedFindings.filter(
+      (f) => f.severity === 'CRITICAL' && (f.status === 'OPEN' || f.status === 'REINTRODUCED')
+    );
 
     // Queen Decision Gate on Draft Finalization
     const queenSys = [
       `You are Queen evaluating whether draft "${artifactName}" is ready for FINALIZATION.`,
       STAGE_SCOPE_GUIDANCE[stageName] ? `STAGE SCOPE BOUNDARY: ${STAGE_SCOPE_GUIDANCE[stageName]}` : '',
       `Check all 5 Decision Gate criteria (objectiveAlignment, technicalCoherence, feasibility, qualityAndSafety, reasonedAgreement).`,
-      `CRITICAL: Do NOT reject ${stageName} for concerns that belong strictly to downstream stages (e.g. Prisma SQL schemas, API CRUD endpoint schemas, or secret env-var implementation belong to System/Coder, NOT Architect).`,
-      `If IN-SCOPE CRITICAL unresolved objections remain, set "approveFinalization": false and provide concrete "revisionDirectives" valid for ${stageName}. Otherwise set "approveFinalization": true.`,
+      `CRITICAL: Do NOT reject ${stageName} for concerns belonging strictly to downstream stages.`,
+      `If ANY active CRITICAL or REINTRODUCED findings remain (or review parse failed), set "approveFinalization": false and provide batched "revisionDirectives" covering ALL open findings at once. Otherwise set "approveFinalization": true.`,
       `Respond STRICTLY in JSON: { "approveFinalization": boolean, "rationale": string, "revisionDirectives": string, "unresolvedConcerns": string[] }`,
       SECURITY_BOUNDARY_NOTICE,
     ]
@@ -1294,11 +1729,19 @@ export async function reviewDraftArtifactBeforeFinalization(
     const queenUsr = [
       `Original Objective: ${originalObjective}`,
       `Cycle: ${cycle}/${maxRevisionCycles}`,
-      `In-Scope Reviewer Findings:\n${
-        cycleObjections.length > 0
-          ? cycleObjections.map((o) => `- [${o.severity}] ${o.agent}: ${o.issue}`).join('\n')
-          : '- No in-scope objections raised by inspecting specialists'
+      `Tracked Findings:\n${
+        trackedFindings.length > 0
+          ? trackedFindings
+              .map(
+                (f) =>
+                  `- [${f.id}] [${f.status}] [${f.severity}] (${f.reportedBy.join(', ')} | ${f.targetSection} | ref:${f.requirementRef}): ${f.issue}${f.reintroductionEvidence ? ` | Reintroduced: ${f.reintroductionEvidence}` : ''}`
+              )
+              .join('\n')
+          : '- No grounded in-scope findings raised'
       }`,
+      cycleParseFailures.length > 0
+        ? `Incomplete/Malformed Reviewer Outputs:\n${cycleParseFailures.map((e) => `- ${e}`).join('\n')}`
+        : '',
       downstreamHandoffs.length > 0
         ? `Routed to Downstream Stages (Do NOT block ${stageName} for these):\n${downstreamHandoffs
             .map((h) => `- [${h.agent} -> ${h.targetOwner}] ${h.issue}`)
@@ -1308,19 +1751,41 @@ export async function reviewDraftArtifactBeforeFinalization(
       .filter(Boolean)
       .join('\n\n');
 
-    let qApprove = cycleObjections.filter((o) => o.severity === 'CRITICAL').length === 0;
-    let qRationale = 'No critical objections remaining.';
+    let qApprove = activeCriticals.length === 0 && cycleParseFailures.length === 0;
+    let qRationale = 'All grounded critical findings resolved.';
     let qRevisionDirectives = '';
     let qUnresolved: string[] = [];
 
+    const qDraftTrace = startExecutionTrace({
+      agentName: 'Queen',
+      conversationId,
+      pipelineRunId: pipelineRunId || undefined,
+      threadId: thread.id,
+      mode: 'COLLABORATION',
+      stageName,
+      modelTier: AGENT_DEFS.Queen?.modelTier ?? null,
+    });
+
     try {
+      if (isPipelineAborted(conversationId, effectiveSignal)) {
+        throw new Error(`Draft review aborted for conversation ${conversationId}.`);
+      }
       const qRes = await turnFn(
         [
           { role: 'system', content: queenSys },
           { role: 'user', content: queenUsr },
         ],
-        { temperature: 0.2, maxTokens: 450 }
+        {
+          agentName: 'Queen',
+          mode: 'COLLABORATION',
+          correlationId: qDraftTrace.correlationId,
+          signal: effectiveSignal,
+          temperature: 0.2,
+          maxTokens: isLiveDraftTurn ? 320 : 500,
+        }
       );
+      markTraceTimestamp(qDraftTrace.correlationId, 'completedAt');
+      recordTraceMetrics(qDraftTrace.correlationId, { status: 'COMPLETED' });
       const qJson = extractJsonObject(qRes.content);
       if (qJson) {
         qApprove = Boolean(qJson.approveFinalization);
@@ -1328,25 +1793,56 @@ export async function reviewDraftArtifactBeforeFinalization(
         qRevisionDirectives = String(qJson.revisionDirectives || '');
         qUnresolved = Array.isArray(qJson.unresolvedConcerns) ? qJson.unresolvedConcerns.map(String) : [];
       }
-    } catch {
-      // Fallback safely to deterministic critical-objection check
+    } catch (qErr: any) {
+      markTraceTimestamp(qDraftTrace.correlationId, 'completedAt');
+      recordTraceMetrics(qDraftTrace.correlationId, { status: 'FAILED', failureReason: qErr?.message || String(qErr) });
+      if (isAbortError(qErr, effectiveSignal) || isPipelineAborted(conversationId, effectiveSignal)) {
+        throw qErr;
+      }
     }
 
-    // Fail-closed invariant ONLY when in-scope CRITICAL objections exist;
-    // when zero in-scope objections remain (any downstream concerns were handed off), do NOT block finalization.
-    const inScopeCritical = cycleObjections.filter((o) => o.severity === 'CRITICAL');
-    if (inScopeCritical.length > 0 && qApprove) {
+    // Fail closed if OPEN/REINTRODUCED critical findings or incomplete parses exist
+    if ((activeCriticals.length > 0 || cycleParseFailures.length > 0) && qApprove) {
       qApprove = false;
-      if (!qRevisionDirectives) {
-        qRevisionDirectives = inScopeCritical.map((o) => `- ${o.agent}: ${o.issue}`).join('\n');
-      }
-    } else if (inScopeCritical.length === 0 && !qApprove && cycleObjections.length === 0) {
+    }
+    if (!qApprove && (activeCriticals.length > 0 || cycleParseFailures.length > 0)) {
+      const formattedAll = [
+        ...activeCriticals.map(
+          (f) =>
+            `- [${f.id}]${f.status === 'REINTRODUCED' ? ' [REINTRODUCED]' : ''} [${f.targetSection}] (ref: ${f.requirementRef}): ${f.issue}${f.proposedFix ? ` -> Fix: ${f.proposedFix}` : ''}${f.reintroductionEvidence ? ` (${f.reintroductionEvidence})` : ''}`
+        ),
+        ...cycleParseFailures.map((p) => `- [REVIEW_PARSE_INCOMPLETE] ${p}`),
+      ].join('\n');
+      qRevisionDirectives = qRevisionDirectives ? `${qRevisionDirectives}\n${formattedAll}` : formattedAll;
+    } else if (activeCriticals.length === 0 && cycleParseFailures.length === 0 && !qApprove && trackedFindings.filter((f) => f.status !== 'RESOLVED').length === 0) {
       qApprove = true;
       qRationale =
         downstreamHandoffs.length > 0
-          ? `Approved ${artifactName}: all in-scope objections resolved; ${downstreamHandoffs.length} downstream concern(s) handed off to System/Coder.`
-          : 'Approved: zero in-scope critical objections.';
+          ? `Approved ${artifactName}: all in-scope objections resolved; ${downstreamHandoffs.length} downstream concern(s) handed off.`
+          : 'Approved: zero unresolved critical findings.';
     }
+
+    // Persist tracked findings inside DeliberationState
+    await prisma.deliberationState.update({
+      where: { id: delib.id },
+      data: {
+        disagreementsJson: JSON.stringify(
+          trackedFindings.map((f) => ({
+            id: f.id,
+            issue: `[${f.targetSection} | ref:${f.requirementRef}] ${f.issue}`,
+            parties: f.reportedBy,
+            assumptions: [f.validatedSource],
+            resolved: f.status === 'RESOLVED',
+            resolutionNote:
+              f.status === 'REINTRODUCED'
+                ? `REINTRODUCED cycle ${f.reintroducedInCycle}: ${f.reintroductionEvidence || ''}`
+                : f.status === 'RESOLVED'
+                ? `Resolved in cycle ${f.resolvedInCycle}`
+                : undefined,
+          }))
+        ),
+      },
+    }).catch(() => {});
 
     if (qApprove) {
       const decisionRec = await prisma.meetingDecisionRecord.create({
@@ -1354,7 +1850,7 @@ export async function reviewDraftArtifactBeforeFinalization(
           roomId: room.id,
           threadId: thread.id,
           title: `Finalize ${artifactName}`,
-          context: `Collective Draft Review (${importanceLevel}) across ${cycle} cycle(s)`,
+          context: `Collective Draft Review (${importanceLevel}) across ${cycle} cycle(s), ${totalBatchesReviewed} batch(es)`,
           problem: `Validate ${artifactName} against upstream contracts, feasibility, security, and objective`,
           alternatives: JSON.stringify(revisionsSummary),
           participatingAgents: JSON.stringify(Array.from(participatingSet)),
@@ -1390,7 +1886,7 @@ export async function reviewDraftArtifactBeforeFinalization(
         authorName: 'Queen',
         authorType: 'AGENT',
         messageType: 'STATUS_UPDATE',
-        content: `[ARTIFACT FINALIZED] \`${artifactName}\` approved after ${cycle} review cycle(s) and ${revisionCount} revision(s). Rationale: ${qRationale}`,
+        content: `[ARTIFACT FINALIZED] \`${artifactName}\` approved after ${cycle} review cycle(s) and ${revisionCount} revision(s). Covered ${coveredSectionIdSet.size} section(s). Rationale: ${qRationale}`,
         referencedFiles: [artifactName],
         isImportant: true,
       });
@@ -1404,6 +1900,10 @@ export async function reviewDraftArtifactBeforeFinalization(
         decisionId: decisionRec.id,
         unresolvedConcerns: qUnresolved,
         participatingAgents: Array.from(participatingSet),
+        structuredFindings: trackedFindings,
+        rejectedFindings,
+        reviewedBatchCount: totalBatchesReviewed,
+        coveredSectionIds: Array.from(coveredSectionIdSet),
       };
     }
 
@@ -1412,7 +1912,7 @@ export async function reviewDraftArtifactBeforeFinalization(
       revisionCount++;
       const combinedDirectives =
         qRevisionDirectives ||
-        cycleObjections.map((o) => `- [${o.severity}] ${o.agent}: ${o.issue}`).join('\n');
+        activeCriticals.map((f) => `- [${f.id}] (${f.targetSection}): ${f.issue} -> Fix: ${f.proposedFix}`).join('\n');
 
       revisionsSummary.push(`Revision ${revisionCount}: ${combinedDirectives.slice(0, 180)}`);
 
@@ -1432,20 +1932,26 @@ export async function reviewDraftArtifactBeforeFinalization(
         authorName: 'Queen',
         authorType: 'AGENT',
         messageType: 'CHALLENGE',
-        content: `[REVISION REQUESTED] @${stageName} must revise \`${artifactName}\` before finalization:\n${combinedDirectives}`,
+        content: `[REVISION REQUESTED] @${stageName} must resolve ALL ${activeCriticals.length} finding(s) in \`${artifactName}\` before finalization:\n${combinedDirectives}`,
         referencedFiles: [artifactName],
         mentions: isRegisteredAgent(stageName) ? [stageName] : [],
         isImportant: true,
       });
 
-      currentDraft = await reviseDraftFn(combinedDirectives, currentDraft);
+      currentDraft = await reviseDraftFn(combinedDirectives, currentDraft, {
+        trackedFindings,
+        cycle,
+      });
       continue;
     }
 
-    // Exhausted cycles with unresolved critical concerns -> Fail closed!
+    // Exhausted cycles with unresolved critical / reintroduced concerns -> Fail closed!
     const blockingReason =
       qRevisionDirectives ||
-      cycleObjections.map((o) => `${o.agent}: ${o.issue}`).join('; ') ||
+      activeCriticals
+        .map((f) => `[${f.id}]${f.status === 'REINTRODUCED' ? ' [REINTRODUCED]' : ''} ${f.issue}`)
+        .join('; ') ||
+      cycleParseFailures.join('; ') ||
       qRationale;
 
     await prisma.deliberationState.update({
@@ -1465,8 +1971,18 @@ export async function reviewDraftArtifactBeforeFinalization(
       revisionCount,
       deliberationId: delib.id,
       blockingReason,
-      unresolvedConcerns: qUnresolved.length > 0 ? qUnresolved : cycleObjections.map((o) => o.issue),
+      unresolvedConcerns:
+        qUnresolved.length > 0
+          ? qUnresolved
+          : [
+              ...activeCriticals.map((f) => `[${f.id}] ${f.issue}${f.reintroductionEvidence ? ` (${f.reintroductionEvidence})` : ''}`),
+              ...cycleParseFailures,
+            ],
       participatingAgents: Array.from(participatingSet),
+      structuredFindings: trackedFindings,
+      rejectedFindings,
+      reviewedBatchCount: totalBatchesReviewed,
+      coveredSectionIds: Array.from(coveredSectionIdSet),
     };
   }
 
@@ -1477,7 +1993,14 @@ export async function reviewDraftArtifactBeforeFinalization(
     revisionCount,
     deliberationId: delib.id,
     blockingReason: 'Max revision cycles exhausted without Queen finalization approval.',
-    unresolvedConcerns: significantChallenges,
+    unresolvedConcerns:
+      trackedFindings.filter((f) => f.status !== 'RESOLVED').map((f) => `[${f.id}] ${f.issue}`).length > 0
+        ? trackedFindings.filter((f) => f.status !== 'RESOLVED').map((f) => `[${f.id}] ${f.issue}`)
+        : significantChallenges,
     participatingAgents: Array.from(participatingSet),
+    structuredFindings: trackedFindings,
+    rejectedFindings,
+    reviewedBatchCount: totalBatchesReviewed,
+    coveredSectionIds: Array.from(coveredSectionIdSet),
   };
 }

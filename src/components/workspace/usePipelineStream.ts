@@ -5,10 +5,16 @@ import type { LogMessage } from '@/context/AppContext';
 import {
   CoderFileProgress,
   extractLiveStreamingCode,
+  type InflowToolActivity,
+  type ModelResidencyStatus,
   safeParseJson,
   STAGE_FILE_TO_AGENT,
   STAGE_OUTPUT_FILES,
 } from './workspace-helpers';
+import {
+  hasIncrementalPatchTags,
+  renderLiveIncrementalPreview,
+} from '@/lib/agents/ruflo/contracts/incremental-patcher-core';
 
 export interface UsePipelineStreamDeps {
   conversationId: string | null;
@@ -36,6 +42,9 @@ export interface UsePipelineStreamDeps {
   setStreamProgress: React.Dispatch<React.SetStateAction<any>>;
   setStreamingFileContent: React.Dispatch<React.SetStateAction<string>>;
   setInflowDetail: React.Dispatch<React.SetStateAction<string>>;
+  setInflowFiles: React.Dispatch<React.SetStateAction<string[]>>;
+  setInflowTools: React.Dispatch<React.SetStateAction<InflowToolActivity[]>>;
+  setModelResidencyStatus: React.Dispatch<React.SetStateAction<ModelResidencyStatus | null>>;
   setAgentOutputs: React.Dispatch<React.SetStateAction<Record<string, any>>>;
   setNeedsClarification: React.Dispatch<React.SetStateAction<boolean>>;
   setClarificationQuestions: React.Dispatch<React.SetStateAction<string[]>>;
@@ -72,6 +81,9 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
     setStreamProgress,
     setStreamingFileContent,
     setInflowDetail,
+    setInflowFiles,
+    setInflowTools,
+    setModelResidencyStatus,
     setAgentOutputs,
     setNeedsClarification,
     setClarificationQuestions,
@@ -112,6 +124,31 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
     const url = `/api/pipeline/stream?conversationId=${conversationId}${promptQuery}${lastIdQuery}${isResume ? '&resume=true' : ''}`;
     const eventSource = new EventSource(url);
     eventSourceRef.current = eventSource;
+
+    const baseSnapshotByFile: Record<string, string> = {};
+    const latestPatchStreamByFile: Record<string, string> = {};
+    const pendingBaselineFetch = new Set<string>();
+    const loadBaselineIfMissing = (targetPath: string, onLoaded?: (content: string) => void) => {
+      if (!targetPath) return;
+      if (baseSnapshotByFile[targetPath]) {
+        onLoaded?.(baseSnapshotByFile[targetPath]);
+        return;
+      }
+      if (pendingBaselineFetch.has(targetPath)) return;
+      pendingBaselineFetch.add(targetPath);
+      fetch(`/api/conversations/${conversationId}/files/read?file=${encodeURIComponent(targetPath)}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((fd) => {
+          if (fd?.content && fd.content.trim().length > 0 && !hasIncrementalPatchTags(fd.content)) {
+            baseSnapshotByFile[targetPath] = fd.content;
+            onLoaded?.(fd.content);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          pendingBaselineFetch.delete(targetPath);
+        });
+    };
 
     eventSource.onmessage = (event) => {
       if (event.lastEventId) {
@@ -204,6 +241,28 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
         return;
       }
 
+      if (data.type === 'MODEL_RESIDENCY_EVENT') {
+        const mEvt = data.data as ModelResidencyStatus | undefined;
+        if (mEvt?.model && mEvt?.phase) {
+          setModelResidencyStatus(mEvt);
+          if (
+            mEvt.phase === 'unloading' ||
+            mEvt.phase === 'unloaded' ||
+            mEvt.phase === 'evict_failed' ||
+            mEvt.phase === 'loading' ||
+            (mEvt.phase === 'loaded' && (mEvt.durationMs ?? 0) >= 200)
+          ) {
+            addLog({
+              type: 'SYSTEM',
+              agent: mEvt.agentName || data.agent,
+              message: data.message || `[Model] ${mEvt.phase} ${mEvt.model}`,
+              data: mEvt,
+            });
+          }
+        }
+        return;
+      }
+
       if (data.type === 'AGENT_INFLOW_READING') {
         setAgentActivityState('reading_inflow');
         setStreamProgress(null);
@@ -212,6 +271,26 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
         if (agentName) setCurrentStage(agentName);
         if (data.data?.inflow) {
           setInflowDetail(data.data.inflow);
+        }
+        const incomingInflowFiles: string[] = Array.isArray(data.data?.inflowFiles)
+          ? data.data.inflowFiles
+          : Array.isArray(data.data?.inflowArtifacts)
+          ? data.data.inflowArtifacts.filter((x: string) => /\.[a-z0-9]+$/i.test(x))
+          : [];
+        setInflowFiles(incomingInflowFiles);
+        const availTools: string[] = Array.isArray(data.data?.availableTools) ? data.data.availableTools : [];
+        if (availTools.length > 0) {
+          setInflowTools(
+            availTools
+              .filter((t) => /^(?:read_|list_|memory_|check_|typecheck|run_tests|search)/i.test(t))
+              .map((t) => ({
+                toolName: t,
+                status: 'completed' as const,
+                isInflow: true,
+              }))
+          );
+        } else {
+          setInflowTools([]);
         }
         const target =
           data.data?.targetFile ||
@@ -236,9 +315,21 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
           const isPriorStageFile =
             !selectedFileRef.current || (selectedFileRef.current in STAGE_FILE_TO_AGENT && selectedFileRef.current !== target);
           if (isPriorStageFile || agentName === 'Coder') {
+            const prevSelected = selectedFileRef.current;
             selectedFileRef.current = target;
             setSelectedFile(target);
-            setFileContent(`// [${agentName}] Reading inflow context for ${target}:\n// ${data.data?.inflow || 'Upstream specifications'}`);
+            if (baseSnapshotByFile[target]) {
+              setFileContent(baseSnapshotByFile[target]);
+            } else {
+              loadBaselineIfMissing(target, (loaded) => {
+                if (selectedFileRef.current === target) {
+                  setFileContent(loaded);
+                }
+              });
+              if (prevSelected !== target) {
+                setFileContent(`// [${agentName}] Reading inflow context for ${target}:\n// ${data.data?.inflow || 'Upstream specifications'}`);
+              }
+            }
           }
         }
         addLog({
@@ -334,10 +425,43 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
         if (currentTarget) {
           setActiveStreamingFile(currentTarget);
           const rawFullText = progressData?.fullText || progressData?.latestText || '';
-          const liveCode =
+          const isMarkdownFile = /\.(?:md|markdown)$/i.test(currentTarget);
+          const extractedFromFull = extractLiveStreamingCode(rawFullText, currentTarget);
+          const serverLiveCode =
             progressData?.liveCode !== undefined && progressData.liveCode.trim().length > 0
               ? progressData.liveCode
-              : extractLiveStreamingCode(rawFullText);
+              : '';
+          const rawCandidate =
+            isMarkdownFile &&
+            !hasIncrementalPatchTags(rawFullText) &&
+            extractedFromFull.trim().length > serverLiveCode.trim().length
+              ? extractedFromFull
+              : serverLiveCode || extractedFromFull;
+
+          let liveCode = rawCandidate;
+          if (hasIncrementalPatchTags(rawCandidate) || hasIncrementalPatchTags(rawFullText)) {
+            const rawPatchText = hasIncrementalPatchTags(rawFullText) ? rawFullText : rawCandidate;
+            latestPatchStreamByFile[currentTarget] = rawPatchText;
+            const baseline = baseSnapshotByFile[currentTarget];
+            if (baseline) {
+              liveCode = renderLiveIncrementalPreview({
+                baseContent: baseline,
+                rawStreamingText: rawPatchText,
+              });
+            } else {
+              loadBaselineIfMissing(currentTarget, (loaded) => {
+                const pendingPatch = latestPatchStreamByFile[currentTarget];
+                const merged = pendingPatch
+                  ? renderLiveIncrementalPreview({ baseContent: loaded, rawStreamingText: pendingPatch })
+                  : loaded;
+                setStreamingFileContent(merged);
+                if (selectedFileRef.current === currentTarget) {
+                  setFileContent(merged);
+                }
+              });
+              liveCode = '';
+            }
+          }
 
           setFiles((prev) => (prev.includes(currentTarget) ? prev : [...prev, currentTarget]));
 
@@ -351,22 +475,22 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
             }
           }
 
-          if (liveCode && liveCode.trim().length > 0) {
+          if (liveCode && liveCode.trim().length > 0 && !hasIncrementalPatchTags(liveCode)) {
             setStreamingFileContent(liveCode);
             if (selectedFileRef.current === currentTarget) {
               setFileContent(liveCode);
             }
           } else {
-            if (!fileContent || fileContent.startsWith('//') || fileContent.trim().length === 0) {
-              fetch(`/api/conversations/${conversationId}/files/read?file=${encodeURIComponent(currentTarget)}`)
-                .then((r) => (r.ok ? r.json() : null))
-                .then((fd) => {
-                  if (fd && fd.content && fd.content.trim().length > 0) {
-                    setFileContent(fd.content);
-                  }
-                })
-                .catch(() => {});
-            }
+            loadBaselineIfMissing(currentTarget, (loaded) => {
+              const pendingPatch = latestPatchStreamByFile[currentTarget];
+              const merged = pendingPatch
+                ? renderLiveIncrementalPreview({ baseContent: loaded, rawStreamingText: pendingPatch })
+                : loaded;
+              setStreamingFileContent(merged);
+              if (selectedFileRef.current === currentTarget) {
+                setFileContent(merged);
+              }
+            });
           }
         }
         return;
@@ -383,6 +507,8 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
           data.targetFile ||
           (agentName === 'Coder' ? coderFileProgress.currentFile || 'index.html' : agentName && STAGE_OUTPUT_FILES[agentName]) ||
           `${agentName}.md`;
+
+        delete latestPatchStreamByFile[target];
 
         if (agentName === 'Coder') {
           const tf = data.data?.targetFile || data.targetFile;
@@ -404,9 +530,26 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
           !selectedFileRef.current || (selectedFileRef.current in STAGE_FILE_TO_AGENT && selectedFileRef.current !== target);
 
         if (isPriorStageFile || agentName === 'Coder') {
+          const prevSelected = selectedFileRef.current;
           selectedFileRef.current = target;
           setSelectedFile(target);
-          setFileContent(`// [${agentName}] Agent started targeting ${target}...`);
+          if (baseSnapshotByFile[target]) {
+            setFileContent(baseSnapshotByFile[target]);
+          } else {
+            loadBaselineIfMissing(target, (loaded) => {
+              if (selectedFileRef.current === target) {
+                const pendingPatch = latestPatchStreamByFile[target];
+                setFileContent(
+                  pendingPatch
+                    ? renderLiveIncrementalPreview({ baseContent: loaded, rawStreamingText: pendingPatch })
+                    : loaded
+                );
+              }
+            });
+            if (prevSelected !== target) {
+              setFileContent(`// [${agentName}] Agent started targeting ${target}...`);
+            }
+          }
         }
       }
 
@@ -422,13 +565,32 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
       }
 
       if (data.type === 'AGENT_COMPLETE' || data.type === 'AGENT_LOG') {
+        const toolAct = data.data?.toolActivity as InflowToolActivity | undefined;
+        if (toolAct?.toolName) {
+          setInflowTools((prev) => {
+            const next = prev.filter(
+              (item) => !(item.toolName === toolAct.toolName && (item.targetPath || '') === (toolAct.targetPath || ''))
+            );
+            next.push(toolAct);
+            return next.slice(-10);
+          });
+          if (toolAct.isInflow && toolAct.targetPath && /\.[a-z0-9]+$/i.test(toolAct.targetPath)) {
+            const readTarget = toolAct.targetPath;
+            setInflowFiles((prev) => (prev.includes(readTarget) ? prev : [...prev, readTarget]));
+          }
+        }
         if (data.type === 'AGENT_COMPLETE') {
           setStreamProgress(null);
           setStreamingFileContent('');
           setActiveStreamingFile(null);
           setAgentActivityState('idle');
+          setInflowFiles([]);
+          setInflowTools([]);
           const agentName = data.agent || data.stage;
           const target = agentName && STAGE_OUTPUT_FILES[agentName];
+          if (target) {
+            delete baseSnapshotByFile[target];
+          }
           if (agentName && data.data) {
             setAgentOutputs((prev) => ({
               ...prev,
@@ -436,7 +598,7 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
             }));
             const parsed = safeParseJson(data.data);
             const finalTxt = parsed?.content || (typeof data.data === 'string' ? data.data : '');
-            if (finalTxt && target && selectedFileRef.current === target) {
+            if (finalTxt && target && selectedFileRef.current === target && !hasIncrementalPatchTags(finalTxt)) {
               setFileContent(finalTxt);
             }
           }
@@ -467,6 +629,9 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
 
       if (data.type === 'PIPELINE_COMPLETE' || data.type === 'PIPELINE_SUCCESS') {
         setPipelineStatus('Completed');
+        setInflowFiles([]);
+        setInflowTools([]);
+        setModelResidencyStatus(null);
         fetchConversationDetails(conversationId);
         eventSource.close();
       }

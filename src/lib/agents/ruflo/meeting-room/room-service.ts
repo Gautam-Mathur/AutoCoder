@@ -17,6 +17,7 @@ export type DecisionStatus =
   | 'PROPOSED'
   | 'UNDER_DISCUSSION'
   | 'ACCEPTED'
+  | 'COMMITTED'
   | 'REJECTED'
   | 'DEFERRED';
 
@@ -512,6 +513,7 @@ export async function updateDecisionStatus(params: {
   actor: string;
   supportingEvidence?: string;
   finalDecisionText?: string;
+  formalRevision?: boolean;
 }) {
   const existing = await prisma.meetingDecisionRecord.findUnique({
     where: { id: params.decisionId },
@@ -519,12 +521,46 @@ export async function updateDecisionStatus(params: {
   });
   if (!existing) throw new Error(`DecisionRecord "${params.decisionId}" not found.`);
 
+  // Section 8.2: Decision Consistency / Anti-Oscillation Guard
+  if (
+    existing.status === 'ACCEPTED' &&
+    params.finalDecisionText &&
+    computeTextSimilarity(existing.decision, params.finalDecisionText) < 0.72 &&
+    !params.formalRevision
+  ) {
+    throw new Error(
+      `Decision Consistency Error: Decision "${existing.title}" (v${(existing as any).version || 1}) is already ACCEPTED and cannot alternate without formalRevision: true and supportingEvidence.`
+    );
+  }
+
+  let revisionHistory: any[] = [];
+  try {
+    revisionHistory = JSON.parse((existing as any).revisionHistoryJson || '[]');
+  } catch {}
+  const currentVersion = (existing as any).version || 1;
+  const shouldIncrementVersion = Boolean(params.formalRevision || (params.finalDecisionText && params.finalDecisionText !== existing.decision));
+  if (shouldIncrementVersion) {
+    revisionHistory.push({
+      version: currentVersion,
+      previousDecision: existing.decision,
+      previousStatus: existing.status,
+      revisedBy: params.actor,
+      revisedAt: new Date().toISOString(),
+    });
+  }
+
   const updated = await prisma.meetingDecisionRecord.update({
     where: { id: params.decisionId },
     data: {
       status: params.status,
       ...(params.supportingEvidence !== undefined ? { supportingEvidence: params.supportingEvidence } : {}),
       ...(params.finalDecisionText !== undefined ? { decision: params.finalDecisionText } : {}),
+      ...(shouldIncrementVersion
+        ? {
+            version: currentVersion + 1,
+            revisionHistoryJson: JSON.stringify(revisionHistory),
+          }
+        : {}),
     },
   });
 
@@ -685,10 +721,10 @@ export async function getRelevantMeetingContext(params: {
     prisma.meetingDecisionRecord.findMany({
       where: {
         roomId: room.id,
-        status: { in: ['ACCEPTED', 'UNDER_DISCUSSION', 'PROPOSED'] },
+        status: { in: ['COMMITTED', 'ACCEPTED', 'UNDER_DISCUSSION', 'PROPOSED'] },
       },
       orderBy: { updatedAt: 'desc' },
-      take: 6,
+      take: 8,
     }),
     prisma.meetingThread.findMany({
       where: { roomId: room.id, status: { in: ['OPEN', 'BLOCKED'] } },
@@ -771,15 +807,32 @@ export async function getRelevantMeetingContext(params: {
   }
 
   if (decisions.length > 0) {
-    sections.push(
-      `Technical Decisions:\n` +
-        decisions
-          .map((d) => {
-            const files = safeParseJsonArray<string>(d.associatedFiles);
-            return `- [${d.status}] ${d.title}: ${d.decision}${files.length ? ` (Files: ${files.join(', ')})` : ''}`;
-          })
-          .join('\n')
-    );
+    const committed = decisions.filter((d) => d.status === 'COMMITTED');
+    const acceptedUncommitted = decisions.filter((d) => d.status === 'ACCEPTED');
+    const proposed = decisions.filter((d) => d.status === 'PROPOSED' || d.status === 'UNDER_DISCUSSION');
+    const decLines: string[] = [];
+    if (committed.length > 0) {
+      decLines.push(
+        ...committed.map((d) => {
+          const files = safeParseJsonArray<string>(d.associatedFiles);
+          return `- [COMMITTED — BINDING EXECUTION AUTHORITY] ${d.title}: ${d.decision}${files.length ? ` (Files: ${files.join(', ')})` : ''}`;
+        })
+      );
+    }
+    if (acceptedUncommitted.length > 0) {
+      decLines.push(
+        ...acceptedUncommitted.map((d) => {
+          const files = safeParseJsonArray<string>(d.associatedFiles);
+          return `- [ACCEPTED — COLLABORATION AGREEMENT ONLY (NOT YET COMMITTED)] ${d.title}: ${d.decision}${files.length ? ` (Files: ${files.join(', ')})` : ''}`;
+        })
+      );
+    }
+    if (proposed.length > 0) {
+      decLines.push(
+        ...proposed.map((d) => `- [${d.status} — ADVISORY DISCUSSION ONLY] ${d.title}: ${d.decision}`)
+      );
+    }
+    sections.push(`Technical Decisions:\n${decLines.join('\n')}`);
   }
 
   if (openThreads.length > 0) {

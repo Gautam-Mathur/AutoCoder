@@ -10,6 +10,7 @@ import { assertInputCompatibility, assertOutputCompatibility } from './contracts
 import { resolveAcceptedStageInputs, commitAcceptedArtifact, invalidateDescendants } from './artifact-store';
 import { validateStageCandidate } from './stage-acceptance';
 import { assertPipelineLease } from './pipeline-lease';
+import { isAbortError, isPipelineAborted } from './pipeline-lifecycle';
 import { appendPipelineEvent } from './pipeline-events';
 import { runAgent, RunAgentRuntimeOptions, sanitizeCoderOutputForFile } from './orchestrator';
 import { computeCoderExecutionOrder } from './blueprint-graph';
@@ -20,7 +21,14 @@ import {
   loadAuthorizedFileSet,
   readVirtualFile,
   writeAuthorizedProjectFile,
+  writeVirtualFile,
 } from './vfs';
+import {
+  applyIncrementalDocumentPatch,
+  createDocumentSnapshot,
+  formatIncrementalRevisionPacket,
+  parsePatchResponse,
+} from './contracts/incremental-patcher';
 import { validateImportExportIntegrity } from './import-export-validator';
 import {
   computeWorkspaceFingerprint,
@@ -51,8 +59,12 @@ import {
   reportAgentBlunderInMeetingRoom,
   reviewDraftArtifactBeforeFinalization,
   runChallengeResolutionCycle,
+  runFourLayerPreFlightValidation,
   runInflowAuditAndDiscussion,
+  runStageSelfCheck,
+  syncManifestFromArchitecture,
   synthesizeResolutionBrief,
+  updateManifestFileState,
 } from './meeting-room';
 
 export interface ExecuteContractStageParams {
@@ -61,13 +73,238 @@ export interface ExecuteContractStageParams {
   stageName: StageName;
   attempt?: number;
   userPromptText: string;
-  onEvent: (event: any) => void;
+  onEvent: (event: Record<string, unknown>) => void;
   ledger: StageLedger;
   leaseOwnerId: string;
   signal?: AbortSignal;
   customUserContent?: string;
   targetFile?: string;
   runtimeToolOptions?: Partial<RunAgentRuntimeOptions>;
+}
+
+const DOC_PATCHABLE_STAGES = new Set<StageName>([
+  'Queen',
+  'Planner',
+  'Architect',
+  'System',
+  'Designer',
+  'Blueprinter',
+]);
+
+export function isValidBaselineDraft(content: string | null | undefined): content is string {
+  if (!content || !content.trim()) return false;
+  return !/^<!--\s*Stage:[\s\S]*?in progress/i.test(content.trim());
+}
+
+export function shouldAttemptIncrementalBaselinePatch(params: {
+  stageName: StageName;
+  artifactName?: string | null;
+  genAttempt: number;
+  stageAttempt: number;
+  retryFeedback?: string;
+  customUserContent?: string;
+}): boolean {
+  const { stageName, artifactName, genAttempt, stageAttempt, retryFeedback, customUserContent } = params;
+  if (!DOC_PATCHABLE_STAGES.has(stageName) || !artifactName) return false;
+  return (
+    genAttempt > 1 ||
+    stageAttempt > 1 ||
+    Boolean(retryFeedback?.trim()) ||
+    Boolean(customUserContent?.trim())
+  );
+}
+
+/**
+ * Generates and applies an incremental in-place patch against an existing
+ * baseline markdown artifact (with a single conflict-repair retry before rollback),
+ * optionally validating the merged draft before atomically persisting it to VFS.
+ */
+async function runIncrementalDocumentPatch(params: {
+  conversationId: string;
+  pipelineRunId: string;
+  stageExecutionId: string;
+  stageName: StageName;
+  artifactName: string;
+  attempt: number;
+  baselineDraft: string;
+  directives: string;
+  upstreamInputs: Record<string, string>;
+  userPromptText: string;
+  onEvent: (event: Record<string, unknown>) => void;
+  ledger: StageLedger;
+  signal?: AbortSignal;
+  targetFile?: string;
+  runtimeToolOptions?: Partial<RunAgentRuntimeOptions>;
+  currentWorkspaceHash: string;
+  authorizedForEvidence?: Awaited<ReturnType<typeof loadAuthorizedFileSet>>;
+  workspaceFilesForEvidence?: Record<string, string>;
+  validateMerged?: boolean;
+}): Promise<{ content: string; patched: boolean }> {
+  const {
+    conversationId,
+    pipelineRunId,
+    stageExecutionId,
+    stageName,
+    artifactName,
+    attempt,
+    baselineDraft,
+    directives,
+    upstreamInputs,
+    userPromptText,
+    onEvent,
+    ledger,
+    signal,
+    targetFile,
+    runtimeToolOptions,
+    currentWorkspaceHash,
+    authorizedForEvidence,
+    workspaceFilesForEvidence,
+    validateMerged = true,
+  } = params;
+
+  const snapshot = createDocumentSnapshot(baselineDraft);
+  const upstreamHints = Object.entries(upstreamInputs || {})
+    .slice(0, 3)
+    .map(([name, body]) => {
+      const relevantLines = String(body || '')
+        .split('\n')
+        .filter((l) => /\b(?:FR-\d+|REQ-\d+|Authentication|Database|Tech Stack|Owned Files|File:)\b/i.test(l))
+        .slice(0, 12)
+        .join('\n');
+      return relevantLines ? `--- ${name} (key lines) ---\n${relevantLines}` : '';
+    })
+    .filter(Boolean)
+    .join('\n\n')
+    .slice(0, 1400);
+
+  let patchFeedback = '';
+  const MAX_PATCH_TRIES = 2;
+
+  for (let patchTry = 1; patchTry <= MAX_PATCH_TRIES; patchTry++) {
+    const effectiveDirectives = patchFeedback
+      ? `${patchFeedback}\n\n${directives}`
+      : directives;
+
+    const { packet: revisionPacket } = formatIncrementalRevisionPacket({
+      snapshot,
+      directives: effectiveDirectives,
+      artifactName,
+    });
+
+    const revisedResult = await runAgent(
+      conversationId,
+      stageName,
+      userPromptText,
+      onEvent,
+      ledger,
+      attempt,
+      '',
+      signal,
+      undefined,
+      targetFile,
+      false,
+      {
+        ...runtimeToolOptions,
+        bufferVfsWrites: true,
+        incrementalPatchMode: {
+          artifactName,
+          baselineContent: baselineDraft,
+          revisionPacket,
+          directives: effectiveDirectives,
+          upstreamHints,
+          maxOutputTokens: 2048,
+        },
+      }
+    );
+
+    const rawPatchText = revisedResult?.content || '';
+    if (!rawPatchText.trim()) {
+      patchFeedback = `[PATCH RETRY ${patchTry}/${MAX_PATCH_TRIES}] Previous response was empty. Output valid <<<<<<< SEARCH / ======= / >>>>>>> REPLACE blocks.`;
+      continue;
+    }
+
+    const parsedPatch = parsePatchResponse({
+      rawResponse: rawPatchText,
+      snapshot,
+      allowHeadingFallback: false,
+    });
+
+    const patchAttempt = applyIncrementalDocumentPatch({
+      baseContent: baselineDraft,
+      patch: parsedPatch,
+      allowRebaseIfUniqueAndUnchanged: false,
+    });
+
+    if (!patchAttempt.applied) {
+      const conflictSummary = patchAttempt.conflicts.map((c) => `${c.code}:${c.message}`).join('; ');
+      onEvent({
+        type: 'AGENT_LOG',
+        agent: stageName,
+        message: `⚠️ Incremental patch rejected for ${artifactName} (try ${patchTry}/${MAX_PATCH_TRIES}): ${conflictSummary}`,
+      });
+      patchFeedback = `[PATCH CONFLICT RETRY — DO NOT REPEAT]: Prior patch failed (${conflictSummary}). Copy lines VERBATIM into <<<<<<< SEARCH / ======= / >>>>>>> REPLACE without duplicating headings.`;
+      continue;
+    }
+
+    const repairedRevised = attemptDeterministicDocumentRepair({
+      stageName,
+      candidateContent: patchAttempt.mergedContent,
+      errors: [],
+    });
+    const finalMergedDraft = repairedRevised.repaired
+      ? repairedRevised.content
+      : patchAttempt.mergedContent;
+
+    if (validateMerged) {
+      // Validate the COMPLETE merged document before mutating VFS (atomic commit/rollback boundary)
+      const mergedValidation = await validateStageCandidate({
+        conversationId,
+        pipelineRunId,
+        candidate: {
+          stage: stageName,
+          executionId: stageExecutionId,
+          attempt,
+          content: finalMergedDraft,
+          contentHash: createContentHash(finalMergedDraft),
+          generatedAt: new Date(),
+        },
+        upstreamContext: upstreamInputs,
+        evidence: {
+          currentWorkspaceHash,
+          authorized: authorizedForEvidence,
+          ...(workspaceFilesForEvidence ? { workspaceFiles: workspaceFilesForEvidence } : {}),
+        },
+      });
+
+      if (!mergedValidation.accepted) {
+        const errSummary = mergedValidation.errors.join('; ');
+        onEvent({
+          type: 'AGENT_LOG',
+          agent: stageName,
+          message: `⚠️ Merged patch failed full-document validation for ${artifactName} (try ${patchTry}/${MAX_PATCH_TRIES}): ${errSummary}`,
+        });
+        patchFeedback = `[VALIDATION RETRY ON PATCH]: Merged document failed validation (${errSummary}). Fix using <<<<<<< SEARCH / ======= / >>>>>>> REPLACE without dropping required sections.`;
+        continue;
+      }
+    }
+
+    // Persist merged artifact cleanly to VFS once accepted (or before outer validation when validateMerged=false)
+    if (artifactName) {
+      await writeVirtualFile(conversationId, artifactName, finalMergedDraft, {
+        pipelineRunId,
+        allowControlPlane: true,
+      }).catch(() => {});
+    }
+
+    return { content: finalMergedDraft, patched: true };
+  }
+
+  onEvent({
+    type: 'AGENT_LOG',
+    agent: stageName,
+    message: `⚠️ Incremental patch exhausted ${MAX_PATCH_TRIES} tries for ${artifactName}; retaining previous valid draft.`,
+  });
+  return { content: baselineDraft, patched: false };
 }
 
 export async function executeContractStage(params: ExecuteContractStageParams) {
@@ -143,7 +380,14 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
       pipelineRunId,
       stageName,
       inflowArtifacts: resolvedInputs.inputs,
-    }).catch(() => {});
+    }).catch((err) => {
+      if (isAbortError(err, signal) || isPipelineAborted(conversationId, signal)) {
+        throw err;
+      }
+    });
+  }
+  if (isPipelineAborted(conversationId, signal)) {
+    throw new Error(`Stage execution for ${stageName} was aborted by signal.`);
   }
 
   const inputNames = Object.keys(resolvedInputs.inputs);
@@ -431,6 +675,15 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
             });
           }
 
+          await updateManifestFileState({
+            conversationId,
+            pipelineRunId,
+            filePath: tf,
+            creationStatus: 'CREATED',
+            responsibleAgent: 'Coder',
+            validationStatus: 'VALID',
+          }).catch(() => {});
+
           onEvent({
             type: 'CODER_FILE_COMPLETE',
             agent: 'Coder',
@@ -588,20 +841,73 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
         );
         candidateContent = agentResult?.content || '';
       } else {
-        const agentResult = await runAgent(
-          conversationId,
+        const artifactName = contract.outputArtifact.name;
+        const canAttemptOuterPatch = shouldAttemptIncrementalBaselinePatch({
           stageName,
-          userPromptText,
-          onEvent,
-          ledger,
+          artifactName,
           genAttempt,
-          rawCustomUserContent || undefined,
-          signal,
-          retryFeedback || undefined,
-          targetFile,
-          true
-        );
-        candidateContent = agentResult?.content || '';
+          stageAttempt: attempt,
+          retryFeedback,
+          customUserContent,
+        });
+        let outerPatched = false;
+
+        if (canAttemptOuterPatch && artifactName) {
+          const existingBaseline = isValidBaselineDraft(previousCandidateContent)
+            ? previousCandidateContent
+            : await readVirtualFile(conversationId, artifactName).catch(() => null);
+          if (isValidBaselineDraft(existingBaseline)) {
+            const patchDirectives =
+              retryFeedback?.trim() ||
+              customUserContent?.trim() ||
+              'Revise only the sections that had contract or validation failures; preserve all already-valid sections intact.';
+            onEvent({
+              type: 'AGENT_LOG',
+              agent: stageName,
+              message: `🔧 Reusing existing ${artifactName} (${existingBaseline.length} chars) via targeted incremental patch on attempt ${genAttempt}...`,
+            });
+            const patchRes = await runIncrementalDocumentPatch({
+              conversationId,
+              pipelineRunId,
+              stageExecutionId: stageExecution.id,
+              stageName,
+              artifactName,
+              attempt: genAttempt,
+              baselineDraft: existingBaseline,
+              directives: patchDirectives,
+              upstreamInputs: resolvedInputs.inputs,
+              userPromptText,
+              onEvent,
+              ledger,
+              signal,
+              targetFile,
+              runtimeToolOptions,
+              currentWorkspaceHash,
+              validateMerged: false,
+            });
+            if (patchRes.patched) {
+              candidateContent = patchRes.content;
+              outerPatched = true;
+            }
+          }
+        }
+
+        if (!outerPatched) {
+          const agentResult = await runAgent(
+            conversationId,
+            stageName,
+            userPromptText,
+            onEvent,
+            ledger,
+            genAttempt,
+            rawCustomUserContent || undefined,
+            signal,
+            retryFeedback || undefined,
+            targetFile,
+            true
+          );
+          candidateContent = agentResult?.content || '';
+        }
       }
 
       contentHash = createContentHash(candidateContent);
@@ -624,7 +930,7 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
       });
 
       // Load authorized set and non-control-plane workspace files for deterministic evidence checks
-      let authorizedForEvidence;
+      let authorizedForEvidence: Awaited<ReturnType<typeof loadAuthorizedFileSet>> | undefined;
       try {
         authorizedForEvidence = await loadAuthorizedFileSet(conversationId, pipelineRunId);
       } catch {
@@ -648,7 +954,29 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
         } catch {}
       }
 
-      // Step 8.7 — Run stage-specific validators
+      // Step 8.7 — Self-check & 4-Layer Pre-Flight Validation before collective review
+      const selfCheck = runStageSelfCheck({
+        stageName,
+        content: candidateContent,
+        availableArtifacts: resolvedInputs.inputs,
+      });
+
+      const preFlight = await runFourLayerPreFlightValidation({
+        conversationId,
+        pipelineRunId,
+        stageName,
+        artifactName: contract.outputArtifact.name,
+        artifactVersion: attempt,
+        candidateContent,
+        contentHash,
+        upstreamContext: resolvedInputs.inputs,
+        evidence: {
+          currentWorkspaceHash,
+          authorized: authorizedForEvidence,
+          ...(workspaceFilesForEvidence ? { workspaceFiles: workspaceFilesForEvidence } : {}),
+        },
+      }).catch(() => null);
+
       validationResult = await validateStageCandidate({
         conversationId,
         pipelineRunId,
@@ -667,6 +995,9 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
           ...(workspaceFilesForEvidence ? { workspaceFiles: workspaceFilesForEvidence } : {}),
         },
       });
+      if (!selfCheck.complete && !validationResult.accepted && preFlight && preFlight.allErrors.length > 0) {
+        validationResult.errors = Array.from(new Set([...validationResult.errors]));
+      }
 
       const changedSections = previousCandidateContent
         ? computeChangedSections(previousCandidateContent, candidateContent)
@@ -692,27 +1023,31 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
             recommendedAgents: artifactImportance.recommendedAgents,
             originalObjective: userPromptText,
             maxRevisionCycles: 3,
+            signal,
             reviseDraftFn: async (revisionDirectives, latestDraft) => {
-              const revisedResult = await runAgent(
+              const baselineDraft = latestDraft || candidateContent;
+              const patchRes = await runIncrementalDocumentPatch({
                 conversationId,
+                pipelineRunId,
+                stageExecutionId: stageExecution.id,
                 stageName,
+                artifactName: contract.outputArtifact.name,
+                attempt,
+                baselineDraft,
+                directives: revisionDirectives,
+                upstreamInputs: resolvedInputs.inputs,
                 userPromptText,
                 onEvent,
                 ledger,
-                attempt,
-                `${customUserContent ? customUserContent + '\n\n' : ''}[FOUNDATIONAL ARTIFACT REVISION DIRECTIVE]:\n${revisionDirectives}`,
                 signal,
-                revisionDirectives,
                 targetFile,
-                true
-              );
-              const rawRevised = revisedResult?.content || latestDraft || candidateContent;
-              const repairedRevised = attemptDeterministicDocumentRepair({
-                stageName,
-                candidateContent: rawRevised,
-                errors: [],
+                runtimeToolOptions,
+                currentWorkspaceHash,
+                authorizedForEvidence,
+                workspaceFilesForEvidence,
+                validateMerged: true,
               });
-              return repairedRevised.repaired ? repairedRevised.content : rawRevised;
+              return patchRes.content;
             },
           });
 
@@ -1101,6 +1436,26 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
 
     // Invalidate descendant artifacts since a new version was accepted
     await invalidateDescendants(conversationId, stageName, pipelineRunId);
+
+    // Sync Canonical Project Artifact Manifest (Section 5: planned files stay PLANNED until created)
+    if (stageName === 'Architect') {
+      await syncManifestFromArchitecture({
+        conversationId,
+        pipelineRunId,
+        architectureContent: candidateContent,
+      }).catch(() => []);
+    } else if (stageName !== 'Coder') {
+      await updateManifestFileState({
+        conversationId,
+        pipelineRunId,
+        filePath: acceptedArtifact.filePath,
+        creationStatus: 'VERIFIED',
+        responsibleAgent: stageName,
+        responsibleModule: `${stageName} Control-Plane Spec`,
+        validationStatus: 'VALID',
+        contentHash,
+      }).catch(() => {});
+    }
 
     // Section 5 & 6: Persist Queen's Resolution Brief & Expert-Authored Deliverable Outflow
     const activeBrief =

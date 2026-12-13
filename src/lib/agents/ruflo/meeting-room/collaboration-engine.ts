@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { prisma } from '../../../db';
 import {
   InferenceOptions,
@@ -35,6 +36,9 @@ import {
 import { evaluateTaskImportance } from './importance-classifier';
 import { ROLE_SOLUTION_MANDATES, selectOrganicSpecialists } from './organic-collaboration';
 import { checkUnsupportedClaims } from './validation-integrity';
+import { buildAgentContext, invalidateContextLayers } from '../context';
+import { startExecutionTrace, markTraceTimestamp, recordTraceMetrics } from '../runtime/telemetry';
+import { getPipelineAbortSignal, isAbortError, isPipelineAborted } from '../pipeline-lifecycle';
 
 export type CollaborationInferenceFn = (
   messages: Message[],
@@ -151,13 +155,16 @@ export async function triggerAgentCollaborationTurn(params: {
     promptFocus,
     referencedFiles = [],
     maxThreadTurns = 18,
-    maxTokens = 280,
+    maxTokens = 200,
     skipDuplicateCheck = false,
     inferenceTurnFn = runInferenceTurn,
   } = params;
 
   const room = await prisma.meetingRoom.findUnique({ where: { id: roomId } });
   if (!room) return { responded: false, skippedReason: 'ROOM_NOT_FOUND' };
+  if (isPipelineAborted(room.conversationId)) {
+    throw new Error(`Collaboration aborted for conversation ${room.conversationId}.`);
+  }
   if (room.status !== 'ACTIVE') {
     return { responded: false, skippedReason: 'ROOM_ARCHIVED' };
   }
@@ -184,14 +191,38 @@ export async function triggerAgentCollaborationTurn(params: {
     currentAssignment: promptFocus.slice(0, 120),
   });
 
-  // Selective, scoped context (NEVER injects entire room history)
-  const relevantContext = await getRelevantMeetingContext({
-    roomId,
+  const collabTrace = startExecutionTrace({
+    agentName,
     conversationId: room.conversationId,
-    targetFiles: referencedFiles,
-    threadId,
-    limitMessages: 8,
+    pipelineRunId: room.pipelineRunId || undefined,
+    threadId: threadId || undefined,
+    mode: 'COLLABORATION',
+    stageName: room.phase,
+    modelTier: agentDef.modelTier ?? null,
   });
+
+  // Selective, scoped context via Shared Context Builder + Room Service
+  const [relevantContext, builtCollab] = await Promise.all([
+    getRelevantMeetingContext({
+      roomId,
+      conversationId: room.conversationId,
+      targetFiles: referencedFiles,
+      threadId,
+      limitMessages: 8,
+    }),
+    buildAgentContext({
+      conversationId: room.conversationId,
+      pipelineRunId: room.pipelineRunId || 'meeting-room',
+      agentName,
+      mode: 'COLLABORATION',
+      stageName: room.phase,
+      threadId: threadId || undefined,
+      assignment: promptFocus,
+      maxInputTokens: 6144,
+      referencedFiles,
+      correlationId: collabTrace.correlationId,
+    }).catch(() => null),
+  ]);
 
   // Inspect up to 2 referenced repository/VFS files for technical grounding + gather actual VFS inventory
   const allVfsRows = await prisma.virtualFile
@@ -253,6 +284,11 @@ export async function triggerAgentCollaborationTurn(params: {
   const userContent = [
     workspaceGroundTruth,
     relevantContext,
+    builtCollab?.integrityReport?.status === 'PASS' || builtCollab?.integrityReport?.status === 'PASS_WITH_WARNINGS'
+      ? builtCollab.sourceRefs.length > 0
+        ? `=== CONTEXT CONTINUITY PROVENANCE ===\nSources: ${builtCollab.sourceRefs.map((s) => `${s.kind}:${s.id}`).join(', ')} (hash:${builtCollab.contextHash.slice(0, 8)})`
+        : ''
+      : '',
     priorThreadPointsBlock,
     fileExcerpts.length > 0 ? `=== REFERENCED WORKSPACE FILES ===\n${fileExcerpts.join('\n\n')}` : '',
     `=== CURRENT DISCUSSION PROMPT ===\n${promptFocus}`,
@@ -260,17 +296,35 @@ export async function triggerAgentCollaborationTurn(params: {
     .filter(Boolean)
     .join('\n\n');
 
+  const effectiveSignal = getPipelineAbortSignal(room.conversationId);
   let rawResponse = '';
   try {
+    if (isPipelineAborted(room.conversationId, effectiveSignal)) {
+      throw new Error(`Collaboration aborted for conversation ${room.conversationId}.`);
+    }
     const result = await inferenceTurnFn(
       [
         { role: 'system', content: systemContent },
         { role: 'user', content: userContent },
       ],
-      { temperature: Math.min(agentDef.temperature ?? 0.3, 0.4), maxTokens }
+      {
+        agentName,
+        mode: 'COLLABORATION',
+        correlationId: collabTrace.correlationId,
+        signal: effectiveSignal,
+        temperature: Math.min(agentDef.temperature ?? 0.3, 0.4),
+        maxTokens,
+      }
     );
     rawResponse = result.content || '';
+    markTraceTimestamp(collabTrace.correlationId, 'completedAt');
+    recordTraceMetrics(collabTrace.correlationId, { status: 'COMPLETED' });
   } catch (err: any) {
+    markTraceTimestamp(collabTrace.correlationId, 'completedAt');
+    recordTraceMetrics(collabTrace.correlationId, { status: 'FAILED', failureReason: err?.message || String(err) });
+    if (isAbortError(err, effectiveSignal) || isPipelineAborted(room.conversationId, effectiveSignal)) {
+      throw err;
+    }
     return { responded: false, skippedReason: `INFERENCE_UNAVAILABLE: ${err?.message || err}` };
   }
 
@@ -334,6 +388,10 @@ export async function triggerAgentCollaborationTurn(params: {
     referencedFiles,
     isImportant: messageType === 'CHALLENGE' || Boolean(decisionMatch),
   });
+
+  if (threadId) {
+    invalidateContextLayers({ conversationId: room.conversationId, changedThreadId: threadId });
+  }
 
   return { responded: true, messageId: posted.id };
 }
@@ -690,6 +748,7 @@ export async function runAllAgentRoundtableDecision(params: {
         threadId: thread.id,
         triggerMessageId: leadPost.id,
         maxThreadTurns: directory.length + 4,
+        maxTokens: inferenceTurnFn ? undefined : 180,
         promptFocus: `${stageName} just completed its artifact. Review for compatibility with your ${agent} responsibilities, highlight any conflicts or improvements, or confirm agreement.`,
         referencedFiles,
         inferenceTurnFn,
@@ -787,6 +846,38 @@ export async function runInflowAuditAndDiscussion(params: {
     stageName,
   });
 
+  const inflowHash = crypto
+    .createHash('sha256')
+    .update(
+      Object.entries(inflowArtifacts)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([k, v]) => `${k}:${v}`)
+        .join('\n')
+    )
+    .digest('hex')
+    .slice(0, 12);
+
+  if (!forceAllAgents) {
+    const existingInflowMsg = await prisma.meetingMessage
+      .findFirst({
+        where: {
+          roomId: room.id,
+          content: { contains: `[inflow-hash:${inflowHash}]` },
+        },
+        select: { id: true, threadId: true },
+      })
+      .catch(() => null);
+    if (existingInflowMsg) {
+      return {
+        skipped: true,
+        reason: 'INFLOW_ALREADY_AUDITED',
+        roomId: room.id,
+        threadId: existingInflowMsg.threadId,
+        messageId: existingInflowMsg.id,
+      };
+    }
+  }
+
   const directory = getRegisteredAgentDirectory();
   for (const meta of directory) {
     await joinMeetingRoom({
@@ -814,7 +905,7 @@ export async function runInflowAuditAndDiscussion(params: {
     authorName: isRegisteredAgent(stageName) ? stageName : 'System',
     authorType: isRegisteredAgent(stageName) ? 'AGENT' : 'SYSTEM',
     messageType: 'ASSISTANCE_REQUEST',
-    content: `Inspecting inflow artifacts [${inflowNames.join(', ')}] before generating ${stageName} output. Opening Q&A with ${upstreamAgents.map((a) => `@${a}`).join(' ')} to clarify gaps or call out upstream mistakes early.`,
+    content: `Inspecting inflow artifacts [${inflowNames.join(', ')}] before generating ${stageName} output. Opening Q&A with ${upstreamAgents.map((a) => `@${a}`).join(' ')} to clarify gaps or call out upstream mistakes early. [inflow-hash:${inflowHash}]`,
     referencedFiles: inflowNames,
     mentions: upstreamAgents,
     isImportant: true,
@@ -1097,7 +1188,7 @@ export async function syncMeetingRoomForPipelineEvent(params: {
         initialProposalContext: detail,
         seedAgents: ['Planner', 'Architect', 'Security'],
         referencedFiles: ['plan.md'],
-        maxRounds: 5,
+        maxRounds: inferenceTurnFn ? 5 : 2,
         inferenceTurnFn,
       });
     }

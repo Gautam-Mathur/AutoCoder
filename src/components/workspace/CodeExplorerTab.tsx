@@ -8,6 +8,7 @@ import {
   CoderFileProgress,
   FileNode,
   getEditorLanguage,
+  type InflowToolActivity,
   normalizeFilePath,
   STAGE_INFLOW_FILES,
 } from './workspace-helpers';
@@ -27,6 +28,8 @@ interface CodeExplorerTabProps {
   currentStage: string;
   coderFileProgress: CoderFileProgress;
   inflowDetail: string;
+  inflowFiles: string[];
+  inflowTools: InflowToolActivity[];
 }
 
 function getFileIcon(fileName: string) {
@@ -64,6 +67,8 @@ export function CodeExplorerTab({
   currentStage,
   coderFileProgress,
   inflowDetail,
+  inflowFiles,
+  inflowTools,
 }: CodeExplorerTabProps) {
   const renderFileNode = (node: FileNode, depth = 0): React.ReactNode => {
     if (node.isDirectory) {
@@ -98,8 +103,9 @@ export function CodeExplorerTab({
     const isOutflow = activeStreamingFile === node.path && agentActivityState === 'synthesizing_outflow';
     const isInflow =
       pipelineStatus === 'Active' &&
-      agentActivityState === 'reading_inflow' &&
-      (STAGE_INFLOW_FILES[currentStage] || []).includes(node.path);
+      (agentActivityState === 'reading_inflow' || agentActivityState === 'synthesizing_outflow') &&
+      !isOutflow &&
+      (inflowFiles.includes(node.path) || (STAGE_INFLOW_FILES[currentStage] || []).includes(node.path));
     const isTargetPreparing = activeStreamingFile === node.path && agentActivityState === 'reading_inflow';
     const isCoderDone = (coderFileProgress.completedFiles || []).some(
       (cf) => cf === node.path || normalizeFilePath(cf) === node.path
@@ -111,7 +117,11 @@ export function CodeExplorerTab({
         onClick={() => onSelectFile(node.path)}
         style={{ paddingLeft: `${depth * 12 + 20}px` }}
         className={`w-full py-1 pr-3 flex items-center justify-between text-[11px] font-mono hover:bg-slate-800/60 transition-colors text-left group cursor-pointer ${
-          isSelected ? 'bg-slate-800 text-electric-indigo font-semibold border-r-2 border-electric-indigo' : 'text-slate-400'
+          isSelected
+            ? 'bg-slate-800 text-electric-indigo font-semibold border-r-2 border-electric-indigo'
+            : isInflow
+            ? 'bg-sky-500/12 border-l-2 border-sky-400/75 text-sky-100'
+            : 'text-slate-400'
         }`}
       >
         <div className="flex items-center gap-1.5 truncate">
@@ -177,6 +187,31 @@ export function CodeExplorerTab({
               <span className="truncate">{activeTitle || 'project-root'}</span>
             </div>
             {buildFileTree(files).children?.map((child) => renderFileNode(child, 0))}
+            {pipelineStatus === 'Active' && inflowTools.some((t) => t.isInflow) && (
+              <div className="mt-2 mx-2 p-2 rounded bg-sky-950/40 border border-sky-500/25 flex flex-col gap-1">
+                <span className="text-[9px] font-mono font-bold text-sky-300 uppercase tracking-wide flex items-center gap-1">
+                  <span className="w-1.5 h-1.5 rounded-full bg-sky-400 animate-pulse" />
+                  Inflow Tools
+                </span>
+                <div className="flex flex-wrap gap-1">
+                  {inflowTools
+                    .filter((t) => t.isInflow)
+                    .map((t, idx) => (
+                      <span
+                        key={`${t.toolName}-${idx}`}
+                        className={`text-[9px] font-mono px-1.5 py-0.5 rounded border ${
+                          t.status === 'running'
+                            ? 'bg-sky-400/20 border-sky-300/60 text-sky-100 animate-pulse'
+                            : 'bg-sky-500/12 border-sky-400/30 text-sky-200'
+                        }`}
+                        title={t.targetPath ? `${t.toolName}(${t.targetPath})` : t.toolName}
+                      >
+                        {t.toolName}
+                      </span>
+                    ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>

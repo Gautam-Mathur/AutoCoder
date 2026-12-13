@@ -9,3 +9,6 @@ export * from './incident-response';
 export * from './challenge-resolution';
 export * from './validation-integrity';
 export * from './organic-collaboration';
+export * from './requirement-registry';
+export * from './artifact-manifest';
+export * from './evidence-validator';

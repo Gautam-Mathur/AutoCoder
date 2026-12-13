@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useSearchParams, useRouter } from 'next/navigation';
 import { useApp, LogMessage } from '@/context/AppContext';
+import { AgentModelBadge } from '@/components/AgentModelBadge';
 import {
   Play,
   Compass,
@@ -18,6 +19,8 @@ import {
   safeParseJson,
   getFileBasename,
   normalizeFilePath,
+  type InflowToolActivity,
+  type ModelResidencyStatus,
 } from '@/components/workspace/workspace-helpers';
 import { usePipelineStream } from '@/components/workspace/usePipelineStream';
 import { AgentOutputCard } from '@/components/workspace/AgentOutputCard';
@@ -48,7 +51,8 @@ export default function WorkspaceContent() {
     currentStage,
     setCurrentStage,
     pipelineStatus,
-    setPipelineStatus
+    setPipelineStatus,
+    agentModels
   } = useApp();
 
   const [activeTab, setActiveTab] = useState<'flowchart' | 'code' | 'preview'>('flowchart');
@@ -67,6 +71,9 @@ export default function WorkspaceContent() {
   const [streamingFileContent, setStreamingFileContent] = useState<string>('');
   const [agentActivityState, setAgentActivityState] = useState<'idle' | 'reading_inflow' | 'synthesizing_outflow'>('idle');
   const [inflowDetail, setInflowDetail] = useState<string>('');
+  const [inflowFiles, setInflowFiles] = useState<string[]>([]);
+  const [inflowTools, setInflowTools] = useState<InflowToolActivity[]>([]);
+  const [modelResidencyStatus, setModelResidencyStatus] = useState<ModelResidencyStatus | null>(null);
   const [agentOutputs, setAgentOutputs] = useState<Record<string, any>>({});
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
 
@@ -615,6 +622,9 @@ export default function WorkspaceContent() {
     setStreamProgress,
     setStreamingFileContent,
     setInflowDetail,
+    setInflowFiles,
+    setInflowTools,
+    setModelResidencyStatus,
     setAgentOutputs,
     setNeedsClarification,
     setClarificationQuestions,
@@ -882,9 +892,34 @@ export default function WorkspaceContent() {
                 📤 Synthesizing Outflow
               </span>
             )}
-            <span className={`px-2 py-0.5 bg-slate-800 border border-slate-600 rounded text-[10px] font-mono font-bold text-slate-300`}>
-              Pass: {currentStage}
+            <span className={`px-2 py-0.5 bg-slate-800 border border-slate-600 rounded text-[10px] font-mono font-bold text-slate-300 flex items-center gap-1.5`}>
+              <span>Pass: {currentStage}</span>
+              <AgentModelBadge assignment={agentModels[currentStage]} compact />
             </span>
+            {pipelineStatus === 'Active' && modelResidencyStatus && (
+              <span
+                className={`px-2 py-0.5 rounded text-[10px] font-mono font-semibold border flex items-center gap-1 ${
+                  modelResidencyStatus.phase === 'unloading' || modelResidencyStatus.phase === 'evict_failed'
+                    ? 'bg-rose-500/10 border-rose-500/40 text-rose-300 animate-pulse'
+                    : modelResidencyStatus.phase === 'loading'
+                    ? 'bg-sky-500/10 border-sky-500/40 text-sky-300 animate-pulse'
+                    : modelResidencyStatus.phase === 'unloaded'
+                    ? 'bg-amber-500/10 border-amber-500/40 text-amber-300'
+                    : 'bg-emerald-500/10 border-emerald-500/40 text-emerald-300'
+                }`}
+                title={modelResidencyStatus.reason || modelResidencyStatus.model}
+              >
+                {modelResidencyStatus.phase === 'unloading'
+                  ? `Unloading ${modelResidencyStatus.model}`
+                  : modelResidencyStatus.phase === 'unloaded'
+                  ? `Unloaded ${modelResidencyStatus.model}`
+                  : modelResidencyStatus.phase === 'evict_failed'
+                  ? `Unload failed: ${modelResidencyStatus.model}`
+                  : modelResidencyStatus.phase === 'loading'
+                  ? `Loading ${modelResidencyStatus.model}...`
+                  : `Loaded ${modelResidencyStatus.model}`}
+              </span>
+            )}
           </div>
         </div>
 
@@ -895,6 +930,9 @@ export default function WorkspaceContent() {
           coderFileProgress={coderFileProgress}
           activeStreamingFile={activeStreamingFile}
           inflowDetail={inflowDetail}
+          inflowFiles={inflowFiles}
+          inflowTools={inflowTools}
+          modelResidencyStatus={modelResidencyStatus}
           streamingFileContent={streamingFileContent}
           streamProgress={streamProgress}
         />
@@ -930,9 +968,12 @@ export default function WorkspaceContent() {
                   isComplete ? 'bg-emerald-950/20 border-emerald-500/30 text-emerald-300' :
                   'bg-slate-950 border-slate-800 text-slate-300'
                 }`}>
-                  <span className="text-electric-indigo font-bold">
-                    {log.agent ? `${log.agent} Agent` : 'System'}
-                  </span>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-electric-indigo font-bold">
+                      {log.agent ? `${log.agent} Agent` : 'System'}
+                    </span>
+                    {log.agent && <AgentModelBadge assignment={agentModels[log.agent]} compact />}
+                  </div>
                   <div className="text-[11px] mt-1 whitespace-pre-line">{log.message}</div>
                   {log.agent && log.type === 'AGENT_COMPLETE' && (log.data || agentOutputs[log.agent]) && (
                     <AgentOutputCard agentName={log.agent} rawData={log.data || agentOutputs[log.agent]} />
@@ -1019,6 +1060,7 @@ export default function WorkspaceContent() {
           
           {activeTab === 'flowchart' && (
             <FlowchartTab
+              conversationId={conversationId}
               agentOutputs={agentOutputs}
               logs={logs}
               currentStage={currentStage}
@@ -1028,6 +1070,12 @@ export default function WorkspaceContent() {
               modules={modules}
               entities={entities}
               streamProgress={streamProgress}
+              coderFileProgress={coderFileProgress}
+              activeStreamingFile={activeStreamingFile}
+              onOpenFileInCodeExplorer={(filePath) => {
+                handleSelectFile(filePath);
+                setActiveTab('code');
+              }}
             />
           )}
 
@@ -1047,6 +1095,8 @@ export default function WorkspaceContent() {
               currentStage={currentStage}
               coderFileProgress={coderFileProgress}
               inflowDetail={inflowDetail}
+              inflowFiles={inflowFiles}
+              inflowTools={inflowTools}
             />
           )}
 

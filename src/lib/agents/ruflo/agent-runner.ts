@@ -13,10 +13,18 @@ import { writeAgentOutput } from "../sml";
 import { AGENT_DEFS } from "./agents";
 import { StageLedger, writeExecutiveMemoryRecord, OWNERSHIP } from "./memory";
 import { calculateTokenBudget } from "./token-budgeter";
-import { writeVirtualFile, readVirtualFile, listVirtualFiles } from "./vfs";
+import { writeVirtualFile, readVirtualFile, readVirtualFilesBatch, listVirtualFiles } from "./vfs";
 import { getStageContract } from "./contracts/registry";
 import { normalizeProjectPath } from "./workspace-policy";
 import { resolveModule, parseTsConfigOptions } from "./module-resolver";
+import {
+  getPrecompiledSystemPrompt,
+  markTraceTimestamp,
+  recordTraceMetrics,
+  resolveAgentModelRoute,
+  startExecutionTrace,
+} from "./runtime";
+import { buildAgentContext } from "./context";
 import {
   pipelineEvents,
   writeHistoryLog,
@@ -39,6 +47,7 @@ import {
   sanitizeCoderOutputForFile,
   extractLiveStreamingCode,
 } from "./code-sanitizer";
+import { renderLiveIncrementalPreview } from "./contracts/incremental-patcher";
 import { getRelevantMeetingContext, isMeetingRoomEnabled } from "./meeting-room";
 
 export interface RunAgentRuntimeOptions {
@@ -52,6 +61,17 @@ export interface RunAgentRuntimeOptions {
   fileIndex?: number;
   totalFiles?: number;
   allFiles?: string[];
+  /** When true, keeps candidate output buffered in memory instead of writing VFS mid-stream or before validation. */
+  bufferVfsWrites?: boolean;
+  /** Compact surgical patch mode: avoids reloading full upstream docs/meeting history and caps output budget. */
+  incrementalPatchMode?: {
+    artifactName: string;
+    revisionPacket: string;
+    directives: string;
+    baselineContent?: string;
+    upstreamHints?: string;
+    maxOutputTokens?: number;
+  };
 }
 
 export async function runAgent(
@@ -91,8 +111,58 @@ export async function runAgent(
   });
 
   const startTime = Date.now();
-  const config = await getLLMConfig();
-  const upstreamContext = await buildArtifactContext(conversationId, agentName);
+  const trace = startExecutionTrace({
+    agentName,
+    conversationId,
+    targetFile: canonicalTargetFile,
+    mode: 'EXECUTION',
+    pipelineRunId: runtimeOptions?.pipelineRunId,
+    stageName: agentName,
+    modelTier: agentDef.modelTier ?? null,
+  });
+
+  const patchMode = runtimeOptions?.incrementalPatchMode;
+
+  // Concurrent bootstrap: fetch cached LLM config, batched upstream artifacts & Meeting Room context in parallel
+  const [config, upstreamContext, prefetchedMeetingContext] = await Promise.all([
+    getLLMConfig(),
+    patchMode || (agentName === 'Coder' && targetFile)
+      ? Promise.resolve('')
+      : buildArtifactContext(conversationId, agentName),
+    !patchMode && isMeetingRoomEnabled()
+      ? getRelevantMeetingContext({
+          conversationId,
+          targetFiles: canonicalTargetFile ? [canonicalTargetFile] : [],
+          limitMessages: 6,
+        }).catch(() => '')
+      : Promise.resolve(''),
+  ]);
+
+  const tierRoutingEnabled = config.provider === 'ollama' && config.tierRoutingEnabled !== false;
+  const tierModels = tierRoutingEnabled
+    ? {
+        '7B': config.ollamaModel7b,
+        '14B': config.ollamaModel14b,
+        '30B': config.ollamaModel30b,
+      }
+    : undefined;
+  const route = resolveAgentModelRoute({
+    agentName,
+    provider: config.provider,
+    configuredModel:
+      config.provider === 'ollama'
+        ? config.ollamaModel
+        : config.provider === 'openai'
+        ? config.openaiModel
+        : config.anthropicModel,
+    tierModels,
+    enableTierRouting: tierRoutingEnabled,
+  });
+  const resolvedModelTag = route.deterministicOnly ? 'deterministic' : route.modelTag;
+  recordTraceMetrics(trace.correlationId, {
+    model: resolvedModelTag,
+    modelTier: route.modelTier,
+  });
 
   const permittedTools =
     agentDef.tools.length > 0 &&
@@ -102,18 +172,14 @@ export async function runAgent(
       ? getToolsForAgent(agentDef.tools)
       : [];
 
-  const constraintsBlock = `\n\nActive System Constraints:
+  const constraintsBlock = `Active System Constraints:
 - Output MUST be valid structured markdown matching the exact header specifications.
 - Do NOT wrap your entire response in markdown code blocks (\`\`\`markdown). Return raw text directly.`;
 
-  let systemInstructions =
-    agentName === 'Coder'
-      ? agentDef.systemPrompt
-      : agentDef.systemPrompt + constraintsBlock;
-
+  let toolsGuidance = '';
   if (permittedTools.length > 0) {
     if (agentName === 'Coder' && targetFile) {
-      systemInstructions += `\n\n=== WORKSPACE TOOLS ENABLED (SCOPED TO ${targetFile}) ===
+      toolsGuidance = `=== WORKSPACE TOOLS ENABLED (SCOPED TO ${targetFile}) ===
 You have interactive workspace tools to verify dependencies and check syntax before finishing:
 - list_files(): list existing workspace files.
 - read_file({ file_path }): inspect exact exports, types, or DOM IDs in dependency files (returns contentHash required for apply_diff).
@@ -121,21 +187,49 @@ You have interactive workspace tools to verify dependencies and check syntax bef
 - apply_diff({ file_path, start_line, end_line, new_content, expected_content_hash }): surgically patch "${targetFile}" after reading it.
 - check_syntax({ file_path }): run TypeScript/JavaScript compiler syntax & type diagnostics on "${targetFile}".
 - typecheck(): run workspace-wide tsc --noEmit if tsconfig.json exists.
+- memory_search/memory_grep/memory_query/memory_read/memory_list: inspect persistent SSD project memory (accepted specs, decisions, findings).
 Mutation scope is strictly restricted to "${targetFile}". If you write or patch "${targetFile}" using tools, always call check_syntax on "${targetFile}" and fix any reported errors before finishing, then return a brief summary or final code. If you do not call write_file or apply_diff, output ONLY the raw complete source code for "${targetFile}".`;
     } else if (agentName === 'Debugger') {
-      systemInstructions += `\n\n=== WORKSPACE TOOLS DIAGNOSTIC & REPAIR GUIDANCE ===
+      toolsGuidance = `=== WORKSPACE TOOLS DIAGNOSTIC & REPAIR GUIDANCE ===
 You have access to authorized workspace tools (${permittedTools.map((t) => t.name).join(', ')}).
 - Use read_file({ file_path }) before apply_diff to inspect exact lines and obtain expected_content_hash (= contentHash).
+- Use memory_search/memory_grep/memory_query/memory_read/memory_list to retrieve relevant specs, decisions, or project findings without reloading full docs.
 - Use check_syntax, typecheck, or build_project to verify fixes against the actual workspace.
 - Only describe modifications in ### Patches Applied and verification results in ### Verification that reflect real edits and actual checks.`;
     }
   }
 
+  const systemInstructions = patchMode
+    ? [
+        `You are ${agentName} making DIRECT IN-PLACE TARGETED EDITS inside existing artifact "${patchMode.artifactName}".`,
+        `RULES:`,
+        `- Output ONLY exact \`<<<<<<< SEARCH / ======= / >>>>>>> REPLACE\` blocks targeting the specific lines that need to change.`,
+        `- Keep all untouched lines and [LOCKED] sections completely intact — NEVER regenerate the full document.`,
+        `- Copy lines in SEARCH verbatim (exact wording and bullets) so edits apply cleanly in place.`,
+        `- Address EVERY finding in the revision directives while preserving all previously valid items.`,
+      ].join('\n')
+    : getPrecompiledSystemPrompt({
+        agentName,
+        basePrompt: agentDef.systemPrompt,
+        constraintsBlock: agentName === 'Coder' ? '' : constraintsBlock,
+        toolsSignature: permittedTools.map((t) => t.name).join(','),
+        toolsGuidance,
+      });
+
   const isInProgressPlaceholder = (content: string | null | undefined): boolean =>
     !content || /^<!--\s*Stage:\s*[\s\S]*?in progress\.\.\.\s*-->$/i.test(content.trim());
 
   let userContent: string;
-  if (agentName === 'Coder' && targetFile) {
+  if (patchMode) {
+    userContent = [
+      patchMode.revisionPacket,
+      patchMode.upstreamHints ? `=== REFERENCED UPSTREAM CONSTRAINTS ===\n${patchMode.upstreamHints}` : '',
+      `=== REVISION DIRECTIVES TO RESOLVE ===\n${patchMode.directives}`,
+      `=== ORIGINAL REQUEST SUMMARY ===\n${userPromptText.slice(0, 800)}`,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+  } else if (agentName === 'Coder' && targetFile) {
     const blueprintText = await readVirtualFile(conversationId, 'blueprint.md');
     let targetSection = '';
     let dependencyInterfaces = '';
@@ -280,27 +374,97 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
       `${coderContext}${partialInflowBlock}\n\n` +
       `=== ORIGINAL USER REQUEST ===\nOriginal Request:\n"${userPromptText}"` +
       `${customUserContent ? `\n\n=== ADDITIONAL DIRECTIVES ===\n${customUserContent}` : ''}`;
+
+    const coderBuiltContext = await buildAgentContext({
+      conversationId,
+      pipelineRunId: runtimeOptions?.pipelineRunId || conversationId,
+      agentName,
+      mode: 'EXECUTION',
+      stageName: agentName,
+      assignment: `Implement ${targetFile}`,
+      maxInputTokens: 2000,
+      targetFile,
+      modelTag: resolvedModelTag,
+      correlationId: trace.correlationId,
+    }).catch(() => null);
+
+    if (coderBuiltContext?.integrityReport.status === 'BLOCKED') {
+      throw new Error(
+        `Context Integrity Gate BLOCKED ${agentName}: ${coderBuiltContext.integrityReport.blockers.join('; ')}`
+      );
+    }
+    if (coderBuiltContext?.userContext) {
+      const committedMatch = coderBuiltContext.userContext.match(
+        /(=== COMMITTED DECISIONS \(BINDING EXECUTION AUTHORITY\) ===[\s\S]*?)(?=\n\n===|\n*$)/
+      );
+      const ssdMatch = coderBuiltContext.userContext.match(
+        /(=== PERSISTENT AGENT MEMORY \(SSD INDEX\) ===[\s\S]*?)(?=\n\n===|\n*$)/
+      );
+      const extraBlocks = [committedMatch?.[1], ssdMatch?.[1]].filter(Boolean).join('\n\n');
+      if (extraBlocks) {
+        userContent = `${userContent}\n\n${extraBlocks}`;
+      }
+    }
   } else {
-    userContent = composeAgentUserContent({
+    const { budget: earlyBudget } = calculateTokenBudget(agentName, ledger);
+    const builtContext = await buildAgentContext({
+      conversationId,
+      pipelineRunId: runtimeOptions?.pipelineRunId || conversationId,
+      agentName,
+      mode: 'EXECUTION',
+      stageName: agentName,
+      assignment: canonicalTargetFile
+        ? `Target: ${canonicalTargetFile}\nOriginal Request:\n${userPromptText}`
+        : `Original Request:\n${userPromptText}`,
+      maxInputTokens: Math.min(earlyBudget, 12000),
+      targetFile: canonicalTargetFile,
+      modelTag: resolvedModelTag,
+      correlationId: trace.correlationId,
+      customDirectives: customUserContent,
+    }).catch(() => null);
+
+    if (builtContext?.integrityReport.status === 'BLOCKED') {
+      throw new Error(
+        `Context Integrity Gate BLOCKED ${agentName}: ${builtContext.integrityReport.blockers.join('; ')}`
+      );
+    }
+
+    const legacyComposed = composeAgentUserContent({
       upstreamContext,
       customUserContent,
       userPromptText,
       attempt,
       validationError,
     });
-  }
 
-  // Selective Meeting Room context injection (only decisions/threads relevant to current files/objective; untrusted contextual info)
-  if (isMeetingRoomEnabled()) {
-    const meetingContext = await getRelevantMeetingContext({
-      conversationId,
-      targetFiles: canonicalTargetFile ? [canonicalTargetFile] : [],
-      limitMessages: 6,
-    }).catch(() => '');
-    if (meetingContext && meetingContext.includes('\n\n')) {
-      userContent = `${userContent}\n\n${meetingContext}`;
+    if (builtContext && !upstreamContext.trim() && attempt === 1 && !validationError) {
+      userContent = builtContext.userContext.includes('Original Request:')
+        ? builtContext.userContext
+        : `${builtContext.userContext}\n\nOriginal Request:\n${userPromptText}`;
+    } else if (builtContext?.userContext) {
+      const committedMatch = builtContext.userContext.match(
+        /(=== COMMITTED DECISIONS \(BINDING EXECUTION AUTHORITY\) ===[\s\S]*?)(?=\n\n===|\n*$)/
+      );
+      const ssdMatch = builtContext.userContext.match(
+        /(=== PERSISTENT AGENT MEMORY \(SSD INDEX\) ===[\s\S]*?)(?=\n\n===|\n*$)/
+      );
+      const extras = [
+        committedMatch?.[1] && !legacyComposed.includes('COMMITTED DECISIONS') ? committedMatch[1] : '',
+        ssdMatch?.[1] && !legacyComposed.includes('PERSISTENT AGENT MEMORY') ? ssdMatch[1] : '',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+      userContent = extras ? `${legacyComposed}\n\n${extras}` : legacyComposed;
+    } else {
+      userContent = legacyComposed;
     }
   }
+
+  // Selective Meeting Room context injection (pre-fetched concurrently above)
+  if (prefetchedMeetingContext && prefetchedMeetingContext.includes('\n\n')) {
+    userContent = `${userContent}\n\n${prefetchedMeetingContext}`;
+  }
+  markTraceTimestamp(trace.correlationId, 'promptConstructionEndAt');
 
   let requiredArtifactNames: string[] = [];
   try {
@@ -321,7 +485,7 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
     })),
   };
 
-  if (agentName === 'Architect') {
+  if (agentName === 'Architect' && !patchMode) {
     const missingRequiredContext = contextTelemetry.requiredArtifactsPresent
       .filter((item) => !item.included)
       .map((item) => item.artifact);
@@ -333,7 +497,11 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
     }
   }
 
-  const { budget, timeoutMs } = calculateTokenBudget(agentName, ledger);
+  const budgetInfo = calculateTokenBudget(agentName, ledger);
+  const budget = patchMode
+    ? Math.min(budgetInfo.budget, patchMode.maxOutputTokens ?? 2048)
+    : budgetInfo.budget;
+  const timeoutMs = budgetInfo.timeoutMs;
 
   await writeHistoryLog(
     conversationId,
@@ -344,7 +512,7 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
       : `Agent ${agentName} started (Attempt ${attempt}/3)... Estimated tokens: ${budget}`
   );
 
-  if (canonicalTargetFile && (persistOutput || agentName === 'Coder')) {
+  if (canonicalTargetFile && !runtimeOptions?.bufferVfsWrites && (persistOutput || agentName === 'Coder')) {
     const runId =
       runtimeOptions?.pipelineRunId ||
       (await prisma.pipelineRun.findUnique({ where: { conversationId } }))?.id ||
@@ -382,6 +550,9 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
     ? `User Prompt (${userPromptText.length.toLocaleString()} chars)`
     : 'System Directives';
 
+  const resolvedInflowFiles = resolvedInflowArtifacts.filter((a) => a.included).map((a) => a.name);
+  const availableToolNames = permittedTools.map((t) => t.name);
+
   const evtReadingInflow = {
     type: 'AGENT_INFLOW_READING',
     agent: agentName,
@@ -393,11 +564,13 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
     data: {
       inflow: inflowDesc,
       inflowArtifacts: inflowItemsList,
+      inflowFiles: resolvedInflowFiles,
+      availableTools: availableToolNames,
       targetFile: canonicalTargetFile,
       fileIndex: runtimeOptions?.fileIndex,
       totalFiles: runtimeOptions?.totalFiles,
       allFiles: runtimeOptions?.allFiles,
-      model: config.ollamaModel,
+      model: resolvedModelTag,
     },
   };
   onEvent(evtReadingInflow);
@@ -406,7 +579,7 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
   onEvent({
     type: 'AGENT_LOG',
     agent: agentName,
-    message: `Running inference on model ${config.ollamaModel} (Budget: ${budget} tokens, Timeout: ${Math.round(timeoutMs / 1000)}s)...`,
+    message: `Running inference on model ${resolvedModelTag} (tier ${route.modelTier || 'none'}, Budget: ${budget} tokens, Timeout: ${Math.round(timeoutMs / 1000)}s)...`,
   });
 
   let tokenCount = 0;
@@ -443,10 +616,15 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
       pipelineEvents.emit(`event:${conversationId}`, evtOutflow);
     }
 
-    const liveCode = extractLiveStreamingCode(fullAccumulatedText);
+    const liveCode = patchMode?.baselineContent
+      ? renderLiveIncrementalPreview({
+          baseContent: patchMode.baselineContent,
+          rawStreamingText: fullAccumulatedText,
+        })
+      : extractLiveStreamingCode(fullAccumulatedText, canonicalTargetFile || targetFile);
 
     const now = Date.now();
-    if (canonicalTargetFile && (persistOutput || agentName === 'Coder') && now - lastVfsFlushTime > 2500) {
+    if (canonicalTargetFile && !runtimeOptions?.bufferVfsWrites && (persistOutput || agentName === 'Coder') && now - lastVfsFlushTime > 2500) {
       lastVfsFlushTime = now;
       const runId =
         runtimeOptions?.pipelineRunId ||
@@ -528,6 +706,9 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
         timeoutMs,
         signal,
         onChunk: onChunkHandler,
+        correlationId: trace.correlationId,
+        agentName,
+        priority: 'HIGH',
       },
       maxIterations: runtimeOptions?.maxToolIterations ?? (agentName === 'Debugger' ? 10 : 8),
       onEvent,
@@ -551,6 +732,9 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
         timeoutMs,
         signal,
         onChunk: onChunkHandler,
+        correlationId: trace.correlationId,
+        agentName,
+        priority: 'HIGH',
       }
     );
   }
@@ -575,12 +759,12 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
       finalContent = sanitizeCoderOutputForFile(rawResponse, targetFile);
     }
   } else {
-    finalContent = sanitizeStageOutput(rawResponse, EXPECTED_FIRST_HEADERS[agentName]);
+    finalContent = sanitizeStageOutput(rawResponse, patchMode ? undefined : EXPECTED_FIRST_HEADERS[agentName]);
   }
 
   // If agent specifies an output filename in VFS_OUTPUT_MAP, write to VFS
   const outputFilename = VFS_OUTPUT_MAP[agentName];
-  if (outputFilename && persistOutput) {
+  if (outputFilename && persistOutput && !runtimeOptions?.bufferVfsWrites) {
     const runId =
       runtimeOptions?.pipelineRunId ||
       (await prisma.pipelineRun.findUnique({ where: { conversationId } }))?.id ||
@@ -595,54 +779,67 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
   const estimatedTokens = Math.round((systemInstructions.length + userContent.length + finalContent.length) / 4);
 
   const STAGE_TELEMETRY_STATUS = 'Completed';
-  await writeRichTelemetryLog({
-    conversationId,
-    agentName,
-    status: STAGE_TELEMETRY_STATUS,
-    richLog: {
-      telemetryType: 'rich_step_log',
-      executionMemory: { stage: agentName },
-      orchestration: {
-        durationMs,
-        toolIterations,
-        toolCallCount: toolExecutions.length,
-        mutatedFiles,
+  // Run independent post-inference telemetry & history persistence concurrently
+  const [, , inferenceId] = await Promise.all([
+    writeRichTelemetryLog({
+      conversationId,
+      agentName,
+      status: STAGE_TELEMETRY_STATUS,
+      richLog: {
+        telemetryType: 'rich_step_log',
+        correlationId: trace.correlationId,
+        executionMemory: { stage: agentName },
+        orchestration: {
+          durationMs,
+          toolIterations,
+          toolCallCount: toolExecutions.length,
+          mutatedFiles,
+        },
+        inflow: { systemInstructions, userContent, context: contextTelemetry },
+        thought: finalContent,
+        ...(toolExecutions.length > 0 ? { toolExecutions } : {}),
+        model: resolvedModelTag,
+        budget,
+        timeoutMs,
       },
-      inflow: { systemInstructions, userContent, context: contextTelemetry },
-      thought: finalContent,
-      ...(toolExecutions.length > 0 ? { toolExecutions } : {}),
-      model: config.ollamaModel,
-      budget,
-      timeoutMs,
-    },
-  });
+    }),
+    writeAgentOutput({
+      conversationId,
+      agentName,
+      stage: agentName,
+      schemaVersion: '2.0.0',
+      model: resolvedModelTag,
+      validatedJson: { content: finalContent },
+      executionTime: durationMs,
+      tokenUsage: estimatedTokens,
+      attempt,
+    }),
+    writeExecutiveMemoryRecord({
+      conversationId,
+      agentName,
+      contentMd: finalContent,
+      filePath: targetFile,
+      tokenCount: estimatedTokens,
+      durationMs,
+      consumedInferenceIds: [],
+    }),
+    writeHistoryLog(
+      conversationId,
+      agentName,
+      'Completed',
+      canonicalTargetFile
+        ? `Agent ${agentName} completed file "${canonicalTargetFile}"${runtimeOptions?.fileIndex && runtimeOptions?.totalFiles ? ` (${runtimeOptions.fileIndex} of ${runtimeOptions.totalFiles})` : ''} in ${durationMs}ms (${finalContent.length} bytes generated${toolExecutions.length > 0 ? `, ${toolExecutions.length} tool call(s)` : ''}). Estimated tokens: ${estimatedTokens}`
+        : `Agent ${agentName} completed in ${durationMs}ms (${finalContent.length} bytes generated${toolExecutions.length > 0 ? `, ${toolExecutions.length} tool call(s)` : ''}). Estimated tokens: ${estimatedTokens}`
+    ),
+  ]);
 
-  await writeAgentOutput({
-    conversationId,
-    agentName,
-    stage: agentName,
-    schemaVersion: '2.0.0',
-    model: config.ollamaModel,
-    validatedJson: { content: finalContent },
-    executionTime: durationMs,
-    tokenUsage: estimatedTokens,
-    attempt,
-  });
-
-  // 1. Write to ExecutiveMemory ledger (historical record — not used for context)
-  const inferenceId = await writeExecutiveMemoryRecord({
-    conversationId,
-    agentName,
-    contentMd: finalContent,
-    filePath: targetFile,
-    tokenCount: estimatedTokens,
-    durationMs,
-    consumedInferenceIds: [],
-  });
+  markTraceTimestamp(trace.correlationId, 'artifactPersistedAt');
+  markTraceTimestamp(trace.correlationId, 'completedAt');
+  recordTraceMetrics(trace.correlationId, { status: 'COMPLETED' });
 
   // 2. Synchronize in-flight ledger so subsequent stages in this run see fresh data
   const fieldName = (OWNERSHIP as any)[agentName]?.[0];
-  if (fieldName && ledger) {
+  if (fieldName && ledger && !runtimeOptions?.bufferVfsWrites) {
     if (agentName === 'Coder' && targetFile) {
       const currentCoder = ledger.read('coder') || {};
       currentCoder[targetFile] = { content: finalContent };
@@ -651,15 +848,6 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
       (ledger.getState() as any)[fieldName] = { content: finalContent };
     }
   }
-
-  await writeHistoryLog(
-    conversationId,
-    agentName,
-    'Completed',
-    canonicalTargetFile
-      ? `Agent ${agentName} completed file "${canonicalTargetFile}"${runtimeOptions?.fileIndex && runtimeOptions?.totalFiles ? ` (${runtimeOptions.fileIndex} of ${runtimeOptions.totalFiles})` : ''} in ${durationMs}ms (${finalContent.length} bytes generated${toolExecutions.length > 0 ? `, ${toolExecutions.length} tool call(s)` : ''}). Estimated tokens: ${estimatedTokens}`
-      : `Agent ${agentName} completed in ${durationMs}ms (${finalContent.length} bytes generated${toolExecutions.length > 0 ? `, ${toolExecutions.length} tool call(s)` : ''}). Estimated tokens: ${estimatedTokens}`
-  );
 
   onEvent({
     type: 'AGENT_LOG',

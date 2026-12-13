@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect } from 'react';
 import { useApp } from '@/context/AppContext';
+import { AgentModelRoutingTable } from '@/components/AgentModelBadge';
 import {
   Settings as SettingsIcon,
   Save,
@@ -14,11 +15,15 @@ import {
 } from 'lucide-react';
 
 export default function SettingsPage() {
-  const { checkProviderHealth, provider: activeProvider, providerConnected, availableModels } = useApp();
+  const { checkProviderHealth, provider: activeProvider, providerConnected, availableModels, agentModels } = useApp();
 
   const [provider, setProvider] = useState('ollama');
   const [ollamaHost, setOllamaHost] = useState('http://127.0.0.1:11434');
-  const [ollamaModel, setOllamaModel] = useState('llama3:8b-instruct');
+  const [ollamaModel, setOllamaModel] = useState('gemma3:12b');
+  const [ollamaModel7b, setOllamaModel7b] = useState('qwen2.5:7b');
+  const [ollamaModel14b, setOllamaModel14b] = useState('qwen2.5-coder:14b');
+  const [ollamaModel30b, setOllamaModel30b] = useState('qwen3-coder:30b');
+  const [tierRoutingEnabled, setTierRoutingEnabled] = useState(true);
   const [openaiApiKey, setOpenaiApiKey] = useState('');
   const [openaiApiKeyConfigured, setOpenaiApiKeyConfigured] = useState(false);
   const [openaiModel, setOpenaiModel] = useState('gpt-4o-mini');
@@ -29,6 +34,8 @@ export default function SettingsPage() {
 
   const [testStatus, setTestStatus] = useState<'idle' | 'testing' | 'success' | 'failed'>('idle');
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'success' | 'failed'>('idle');
+  const [pullingModel, setPullingModel] = useState<string | null>(null);
+  const [pullStatus, setPullStatus] = useState<string>('');
 
   // Load existing settings
   useEffect(() => {
@@ -41,6 +48,10 @@ export default function SettingsPage() {
         if (data.provider) setProvider(data.provider);
         if (data.ollamaHost) setOllamaHost(data.ollamaHost);
         if (data.ollamaModel) setOllamaModel(data.ollamaModel);
+        if (data.ollamaModel7b) setOllamaModel7b(data.ollamaModel7b);
+        if (data.ollamaModel14b) setOllamaModel14b(data.ollamaModel14b);
+        if (data.ollamaModel30b) setOllamaModel30b(data.ollamaModel30b);
+        if (typeof data.tierRoutingEnabled === 'boolean') setTierRoutingEnabled(data.tierRoutingEnabled);
         if (data.openaiModel) setOpenaiModel(data.openaiModel);
         if (data.anthropicModel) setAnthropicModel(data.anthropicModel);
         setOpenaiApiKeyConfigured(Boolean(data.openaiApiKeyConfigured));
@@ -61,6 +72,10 @@ export default function SettingsPage() {
           provider,
           ollamaHost,
           ollamaModel,
+          ollamaModel7b,
+          ollamaModel14b,
+          ollamaModel30b,
+          tierRoutingEnabled,
           openaiApiKey,
           openaiModel,
           anthropicApiKey,
@@ -92,6 +107,49 @@ export default function SettingsPage() {
     const isConnected = await checkProviderHealth(true);
     setTestStatus(isConnected ? 'success' : 'failed');
     setTimeout(() => setTestStatus('idle'), 4000);
+  };
+
+  const handlePullModel = async (modelTag: string) => {
+    if (!modelTag || pullingModel) return;
+    setPullingModel(modelTag);
+    setPullStatus(`Downloading ${modelTag}...`);
+    try {
+      const res = await fetch('/api/models/pull', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ modelName: modelTag }),
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        setPullStatus(errData.error || `Failed to pull ${modelTag}`);
+        return;
+      }
+      if (res.body) {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() ?? '';
+          for (const line of lines) {
+            if (!line.trim()) continue;
+            try {
+              const evt = JSON.parse(line);
+              if (evt.error) setPullStatus(`Error: ${evt.error}`);
+              else if (evt.status) setPullStatus(evt.status);
+            } catch {}
+          }
+        }
+      }
+      await checkProviderHealth(true);
+    } catch (err: unknown) {
+      setPullStatus(err instanceof Error ? err.message : `Error pulling ${modelTag}`);
+    } finally {
+      setPullingModel(null);
+    }
   };
 
   return (
@@ -184,6 +242,78 @@ export default function SettingsPage() {
                     />
                   )}
                 </div>
+              </div>
+
+              {/* Tier-Based Per-Agent Ollama Routing */}
+              <div className="border-t border-slate-800 pt-3 flex flex-col gap-3">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <div className="text-[11px] font-bold text-slate-300">Tier-Based Agent Model Routing</div>
+                    <div className="text-[10px] text-slate-500 font-mono">
+                      Assigns 7B, 14B, or 30B Ollama tags per agent role; missing models auto-download on run.
+                    </div>
+                  </div>
+                  <label className="flex items-center gap-2 cursor-pointer text-[11px] font-mono text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={tierRoutingEnabled}
+                      onChange={(e) => setTierRoutingEnabled(e.target.checked)}
+                      className="accent-electric-indigo"
+                    />
+                    <span>Enabled</span>
+                  </label>
+                </div>
+
+                {tierRoutingEnabled && (
+                  <>
+                    <datalist id="ollama-installed-tags">
+                      {availableModels.map((m) => (
+                        <option key={m} value={m} />
+                      ))}
+                    </datalist>
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                      <div className="flex flex-col gap-1">
+                        <label className="text-[10px] font-bold text-indigo-300 font-mono">
+                          7B Tier (Queen, Planner, Security, Reviewer)
+                        </label>
+                        <input
+                          type="text"
+                          list="ollama-installed-tags"
+                          value={ollamaModel7b}
+                          onChange={(e) => setOllamaModel7b(e.target.value)}
+                          className="bg-slate-950 border border-slate-700 rounded p-2 text-xs font-mono text-on-surface focus:border-electric-indigo outline-none"
+                          placeholder="qwen2.5:7b"
+                        />
+                      </div>
+                      <div className="flex flex-col gap-1">
+                        <label className="text-[10px] font-bold text-cyan-300 font-mono">
+                          14B Tier (Architect, System, Designer, Blueprinter, Debugger)
+                        </label>
+                        <input
+                          type="text"
+                          list="ollama-installed-tags"
+                          value={ollamaModel14b}
+                          onChange={(e) => setOllamaModel14b(e.target.value)}
+                          className="bg-slate-950 border border-slate-700 rounded p-2 text-xs font-mono text-on-surface focus:border-electric-indigo outline-none"
+                          placeholder="qwen2.5-coder:14b"
+                        />
+                      </div>
+                      <div className="flex flex-col gap-1">
+                        <label className="text-[10px] font-bold text-amber-300 font-mono">
+                          30B Tier (Coder)
+                        </label>
+                        <input
+                          type="text"
+                          list="ollama-installed-tags"
+                          value={ollamaModel30b}
+                          onChange={(e) => setOllamaModel30b(e.target.value)}
+                          className="bg-slate-950 border border-slate-700 rounded p-2 text-xs font-mono text-on-surface focus:border-electric-indigo outline-none"
+                          placeholder="qwen3-coder:30b"
+                        />
+                      </div>
+                    </div>
+                  </>
+                )}
               </div>
             </div>
           )}
@@ -328,6 +458,15 @@ export default function SettingsPage() {
           </div>
 
         </form>
+      </div>
+
+      <div className="max-w-2xl">
+        <AgentModelRoutingTable
+          agentModels={agentModels}
+          onPullModel={handlePullModel}
+          pullingModel={pullingModel}
+          pullStatus={pullStatus}
+        />
       </div>
     </main>
   );

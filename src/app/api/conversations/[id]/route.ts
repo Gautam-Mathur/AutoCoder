@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getAuthenticatedSession, verifyConversationOwnership } from '@/lib/auth';
+import { abortPipelineExecution, recoverStalledActivePipelines } from '@/lib/agents/ruflo/orchestrator';
 import fs from 'fs';
 import path from 'path';
 
@@ -33,6 +34,10 @@ export async function GET(
 
     if (!conversation) {
       return NextResponse.json({ error: 'Conversation not found' }, { status: 404 });
+    }
+
+    if (conversation.status === 'Active') {
+      void recoverStalledActivePipelines({ targetConversationId: id }).catch(() => {});
     }
 
     return NextResponse.json(conversation);
@@ -88,16 +93,21 @@ export async function DELETE(
       return NextResponse.json({ error: access.error }, { status: access.status });
     }
 
+    // 0. Abort any active pipeline/Ollama inference for this project before deleting
+    await abortPipelineExecution(id).catch(() => {});
+
     // 1. Delete from database scoped to owner
     await prisma.conversation.deleteMany({
       where: { id, ownerId: session!.user.id },
     });
 
-    // 2. Clean up compiled projects directory on disk if it exists
+    // 2. Clean up compiled projects directory & SSD agent memory on disk if they exist
     const projectDir = path.join(process.cwd(), 'projects', id);
     if (fs.existsSync(projectDir)) {
       fs.rmSync(projectDir, { recursive: true, force: true });
     }
+    const { deleteConversationMemoryDir } = await import('@/lib/agents/ruflo/memory-storage');
+    deleteConversationMemoryDir(id);
 
     return NextResponse.json({ success: true });
   } catch (err: any) {

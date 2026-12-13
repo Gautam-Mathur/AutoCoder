@@ -592,6 +592,47 @@ export async function submitStructuredContribution(params: {
       new Set([...safeJsonParse<string[]>(matched.participatingAgentsJson, []), authorName])
     );
     const contribs = safeJsonParse<any[]>(matched.contributionsJson, []);
+
+    // Section 3.3: Check if contribution adds new value vs pure repetition / simple agreement
+    const addsNewEvidence =
+      evidence.trim().length > 0 &&
+      !contribs.some((c) => computeTextSimilarity(evidence, c.evidence || '') >= 0.72);
+    const addsNewSolution =
+      proposedSolution.trim().length > 0 &&
+      !contribs.some((c) => computeTextSimilarity(proposedSolution, c.proposedSolution || '') >= 0.72);
+    const addsNewAlternative = alternatives.some(
+      (alt) => !safeJsonParse<string[]>(matched.alternativesJson, []).includes(alt)
+    );
+    const addsNewDep = dependencies.some(
+      (dep) => !safeJsonParse<string[]>(matched.dependenciesJson, []).includes(dep)
+    );
+    const isMeaningfulAddition =
+      addsNewEvidence || addsNewSolution || addsNewAlternative || addsNewDep;
+
+    if (!isMeaningfulAddition) {
+      const acks = safeJsonParse<Array<{ author: string; acknowledgedAt: string }>>(
+        (matched as any).acknowledgementsJson,
+        []
+      );
+      if (!acks.some((a) => a.author === authorName)) {
+        acks.push({ author: authorName, acknowledgedAt: new Date().toISOString() });
+      }
+      const updated = await prisma.collaborationIssue.update({
+        where: { id: matched.id },
+        data: {
+          participatingAgentsJson: JSON.stringify(participants),
+          acknowledgementsJson: JSON.stringify(acks),
+          suppressedRepeats: ((matched as any).suppressedRepeats || 0) + 1,
+        },
+      });
+      return {
+        issue: updated,
+        consolidated: true,
+        duplicateSuppressed: true,
+        specialistsSuggested: participants,
+      };
+    }
+
     contribs.push(contributionEntry);
     const mergedAlts = Array.from(
       new Set([...safeJsonParse<string[]>(matched.alternativesJson, []), ...alternatives])
@@ -625,7 +666,12 @@ export async function submitStructuredContribution(params: {
       }).catch(() => {});
     }
 
-    return { issue: updated, consolidated: true, specialistsSuggested: participants };
+    return {
+      issue: updated,
+      consolidated: true,
+      duplicateSuppressed: false,
+      specialistsSuggested: participants,
+    };
   }
 
   const nextCode = `ISSUE-${String(existingIssues.length + 1).padStart(3, '0')}`;
@@ -862,6 +908,8 @@ export async function resolveIssueByQueen(params: {
   decisionRationale: string;
   responsibleOwner: string;
   acceptanceCriteria?: string;
+  formalRevision?: boolean;
+  newEvidence?: string;
 }) {
   const {
     conversationId,
@@ -872,6 +920,8 @@ export async function resolveIssueByQueen(params: {
     decisionRationale,
     responsibleOwner,
     acceptanceCriteria,
+    formalRevision = false,
+    newEvidence,
   } = params;
 
   if (actingAgent !== 'Queen') {
@@ -884,6 +934,18 @@ export async function resolveIssueByQueen(params: {
     where: { conversationId_issueCode: { conversationId, issueCode } },
   });
   if (!issue) throw new Error(`CollaborationIssue ${issueCode} not found.`);
+
+  // Section 8.2: Prevent Decision Oscillation once an issue decision is ACCEPTED
+  if (
+    issue.status === 'ACCEPTED' &&
+    issue.decisionSummary &&
+    computeTextSimilarity(issue.decisionSummary, decisionSummary) < 0.72 &&
+    !(formalRevision && newEvidence && newEvidence.trim().length > 0)
+  ) {
+    throw new Error(
+      `Decision Oscillation Guard: Issue ${issueCode} already has an ACCEPTED decision ("${issue.decisionSummary}"). To alter an accepted decision, pass formalRevision: true with verified newEvidence.`
+    );
+  }
 
   const effectiveCriteria = (acceptanceCriteria || issue.acceptanceCriteria || '').trim();
   if (targetStatus === 'ACCEPTED') {

@@ -27,7 +27,19 @@ export async function GET(
       return NextResponse.json({ error: access.error }, { status: access.status });
     }
 
-    const [conversation, workspaceCollab, vfsFiles, issues, requirements, resolutionBriefs, expertOutflows] = await Promise.all([
+    const [
+      conversation,
+      workspaceCollab,
+      vfsFiles,
+      issues,
+      requirements,
+      resolutionBriefs,
+      expertOutflows,
+      repairs,
+      manifestEntries,
+      findings,
+      reqChanges,
+    ] = await Promise.all([
       prisma.conversation.findUnique({
         where: { id: room.conversationId },
         select: {
@@ -64,7 +76,52 @@ export async function GET(
         where: { conversationId: room.conversationId },
         orderBy: { createdAt: 'desc' },
       }),
+      prisma.repairPacketRecord.findMany({
+        where: { conversationId: room.conversationId },
+        orderBy: { createdAt: 'desc' },
+        take: 25,
+      }),
+      prisma.canonicalArtifactEntry.findMany({
+        where: { conversationId: room.conversationId },
+        orderBy: { filePath: 'asc' },
+      }),
+      prisma.validationFindingRecord.findMany({
+        where: { conversationId: room.conversationId },
+        orderBy: { createdAt: 'desc' },
+        take: 40,
+      }),
+      prisma.requirementChangeRecord.findMany({
+        where: { conversationId: room.conversationId },
+        orderBy: { createdAt: 'desc' },
+        take: 20,
+      }),
     ]);
+
+    const suppressedRepeats = issues.reduce((sum, i: any) => sum + (i.suppressedRepeats || 0), 0);
+    const totalEvidenceContributions = issues.reduce((sum, i) => {
+      try {
+        const contribs = JSON.parse(i.contributionsJson || '[]');
+        return sum + (Array.isArray(contribs) ? contribs.filter((c: any) => c.evidence).length : 0);
+      } catch {
+        return sum;
+      }
+    }, 0);
+    const totalSolutionsCount = issues.filter((i) => i.proposedSolution && i.proposedSolution.trim().length > 0).length;
+    const unresolvedDisagreements = issues.filter((i) =>
+      ['OPEN', 'DISCUSSING', 'CHALLENGED', 'BLOCKED'].includes(i.status)
+    ).length;
+    const decisionsReached =
+      (room.decisions || []).filter((d: any) => ['ACCEPTED', 'REJECTED', 'DEFERRED'].includes(d.status)).length +
+      issues.filter((i) => i.status === 'ACCEPTED').length;
+
+    const qualityIndicators = {
+      newIssues: issues.length,
+      newEvidence: totalEvidenceContributions,
+      newSolutions: totalSolutionsCount,
+      unresolvedDisagreements,
+      repeatedContributionsSuppressed: suppressedRepeats,
+      decisionsReached,
+    };
 
     return NextResponse.json({
       room,
@@ -77,6 +134,11 @@ export async function GET(
         requirements,
         resolutionBriefs,
         expertOutflows,
+        repairs,
+        manifestEntries,
+        findings,
+        reqChanges,
+        qualityIndicators,
       },
     });
   } catch (err: any) {
