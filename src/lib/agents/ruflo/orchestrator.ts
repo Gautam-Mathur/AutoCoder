@@ -38,7 +38,20 @@ import { validateFrameworkBoundaries } from './framework-validator';
 import { probeGeneratedProjectRoutes } from './runtime-validator';
 import { validateSecurityGate } from './security-gate';
 import { evaluateQualityGate } from './quality-gate';
-import { acquirePipelineLease, releasePipelineLease, renewPipelineLease, assertPipelineLease, startLeaseHeartbeat } from './pipeline-lease';
+import {
+  acquirePipelineLease,
+  isDeadProcessLeaseOwner,
+  releasePipelineLease,
+  renewPipelineLease,
+  assertPipelineLease,
+  startLeaseHeartbeat,
+} from './pipeline-lease';
+import {
+  isOllamaModelInstalled,
+  prewarmSharedModel,
+  resolveAgentModelRoute,
+  subscribeModelResidencyEvents,
+} from './runtime';
 import { getStageContract, StageName } from './contracts/registry';
 import { getCanonicalStageOrder } from './contracts/stage-graph';
 import { CONTRACT_VERSIONS } from './contracts/versions';
@@ -157,7 +170,22 @@ export { runAgent } from "./agent-runner";
 export type { RunAgentRuntimeOptions } from "./agent-runner";
 import { runAgent } from "./agent-runner";
 
-export const localActivePipelines = new Map<string, string>();
+const globalOrchState = global as unknown as {
+  __autocoderLocalActivePipelines?: Map<string, string>;
+  __autocoderRecoveryState?: {
+    inFlight?: Promise<string[]>;
+    lastScanAt: number;
+  };
+};
+
+if (!globalOrchState.__autocoderLocalActivePipelines) {
+  globalOrchState.__autocoderLocalActivePipelines = new Map<string, string>();
+}
+if (!globalOrchState.__autocoderRecoveryState) {
+  globalOrchState.__autocoderRecoveryState = { lastScanAt: 0 };
+}
+
+export const localActivePipelines = globalOrchState.__autocoderLocalActivePipelines;
 
 export interface StageCandidate {
   stage: string;
@@ -187,7 +215,7 @@ export async function generateStageCandidate(params: {
       { role: 'system', content: AGENT_DEFS[params.agentName as keyof typeof AGENT_DEFS]?.systemPrompt || '' },
       { role: 'user', content: `${params.userPromptText}\n\n[CONTEXT]\n${contextStr}` },
     ],
-    { signal: params.executionSignal }
+    { agentName: params.agentName, mode: 'EXECUTION', signal: params.executionSignal }
   );
 
   const content = sanitizeStageOutput(result, EXPECTED_FIRST_HEADERS[params.agentName]);
@@ -209,13 +237,21 @@ export async function startPipelineIfUnowned(
   conversationId: string,
   userPrompt: string,
   onEvent?: PipelineEventCallback,
-  startStage?: string
+  startStage?: string,
+  options?: { reclaimIfUnownedInProcess?: boolean }
 ): Promise<{ started: boolean }> {
-  if (activePipelines.has(conversationId) || localActivePipelines.has(conversationId)) {
+  if (
+    abortedBeforeRegistration.has(conversationId) ||
+    activePipelines.has(conversationId) ||
+    localActivePipelines.has(conversationId)
+  ) {
     return { started: false };
   }
 
-  const lease = await acquirePipelineLease(conversationId);
+  // Because activePipelines + localActivePipelines are both globalThis-backed singletons,
+  // if neither tracks conversationId, any leftover DB leaseOwner belongs to a dead/restarted server process.
+  const forceReclaim = options?.reclaimIfUnownedInProcess ?? true;
+  const lease = await acquirePipelineLease(conversationId, { forceReclaim });
   if (!lease.acquired) {
     return { started: false };
   }
@@ -227,11 +263,86 @@ export async function startPipelineIfUnowned(
     undefined,
     startStage,
     lease.ownerId
-  ).catch(async (error) => {
+  ).catch(async () => {
     await releasePipelineLease(conversationId, lease.ownerId, 'FAILED');
   });
 
   return { started: true };
+}
+
+/**
+ * Automatically resumes any `Active` conversation whose background pipeline worker died
+ * (e.g. after a server restart or crash), preventing pipelines from stalling silently.
+ */
+export async function recoverStalledActivePipelines(options?: {
+  targetConversationId?: string;
+}): Promise<string[]> {
+  if (process.env.MOCK_INFERENCE === 'true') {
+    return [];
+  }
+
+  const recState = globalOrchState.__autocoderRecoveryState!;
+  const targetId = options?.targetConversationId;
+
+  if (!targetId) {
+    if (recState.inFlight) return recState.inFlight;
+    if (Date.now() - recState.lastScanAt < 10_000) return [];
+  }
+
+  const runScan = async (): Promise<string[]> => {
+    recState.lastScanAt = Date.now();
+    const resumed: string[] = [];
+    try {
+      const candidates = await prisma.conversation.findMany({
+        where: {
+          status: 'Active',
+          ...(targetId ? { id: targetId } : {}),
+        },
+        include: { pipelineRun: true },
+        orderBy: { updatedAt: 'desc' },
+        take: targetId ? 1 : 5,
+      });
+
+      for (const conv of candidates) {
+        if (
+          abortedBeforeRegistration.has(conv.id) ||
+          activePipelines.has(conv.id) ||
+          localActivePipelines.has(conv.id)
+        ) {
+          continue;
+        }
+        const run = conv.pipelineRun;
+        // Skip only if explicitly cancelled or completed at PipelineRun level while Conversation wasn't updated yet
+        if (run && (run.state === 'CANCELLED' || run.state === 'COMPLETED')) {
+          continue;
+        }
+
+        const promptText = conv.originalPrompt || conv.title || 'Software development request';
+        const resumeStage = conv.currentStage && conv.currentStage !== 'Queen' ? conv.currentStage : undefined;
+        const launch = await startPipelineIfUnowned(conv.id, promptText, undefined, resumeStage, {
+          reclaimIfUnownedInProcess: true,
+        });
+        if (launch.started) {
+          resumed.push(conv.id);
+          console.log(
+            `[Recovery] Auto-resumed stalled Active pipeline "${conv.id}" at stage ${conv.currentStage || 'Queen'}.`
+          );
+        }
+      }
+    } catch (err) {
+      console.error('[Recovery] Stalled pipeline scan failed:', err);
+    }
+    return resumed;
+  };
+
+  if (targetId) {
+    return runScan();
+  }
+
+  recState.inFlight = runScan().finally(() => {
+    recState.inFlight = undefined;
+  });
+  return recState.inFlight;
 }
 
 // ─── Main Pipeline Orchestrator Loop (11 Stages) ───────────────────────────
@@ -277,6 +388,8 @@ export async function runOrchestrator(
 
   let finalPipelineState = 'COMPLETED';
   let stopHeartbeat: (() => void) | undefined;
+  let activeRunStage: string = startStage || 'Queen';
+  let unsubscribeModelEvents: (() => void) | undefined;
 
   // Single Event Emission: Emits to global EventEmitter for browser SSE streams & persists to DB
   let lastProgressDbSaveTime = 0;
@@ -304,6 +417,26 @@ export async function runOrchestrator(
       }
     }).catch(() => {});
   };
+
+  unsubscribeModelEvents = subscribeModelResidencyEvents((mEvt) => {
+    const actor = mEvt.agentName || activeRunStage;
+    const label =
+      mEvt.phase === 'unloading'
+        ? `🔄 Unloading idle model "${mEvt.model}"${mEvt.targetModel ? ` before "${mEvt.targetModel}"` : ''}...`
+        : mEvt.phase === 'unloaded'
+        ? `💤 Unloaded "${mEvt.model}" from RAM`
+        : mEvt.phase === 'evict_failed'
+        ? `⚠️ Failed unloading "${mEvt.model}"`
+        : mEvt.phase === 'loading'
+        ? `⏳ Loading model "${mEvt.model}" for ${actor}...`
+        : `✅ Model "${mEvt.model}" loaded${mEvt.durationMs && mEvt.durationMs >= 200 ? ` (${(mEvt.durationMs / 1000).toFixed(1)}s)` : ' (resident)'}`;
+    pipelineEvents.emit(`event:${conversationId}`, {
+      type: 'MODEL_RESIDENCY_EVENT',
+      agent: actor,
+      message: label,
+      data: mEvt,
+    });
+  });
 
   try {
     const conversation = await prisma.conversation.findUnique({
@@ -343,8 +476,27 @@ export async function runOrchestrator(
       message: startStage ? `Resuming AutoCoder Hybrid v2 Pipeline at stage ${startStage}...` : 'Starting AutoCoder Hybrid v2 11-Stage Pipeline...',
     });
 
-    // Start active background Keep-Alive daemon (pings Ollama every 10s to keep sockets & VRAM alive)
+    // Start active background Keep-Alive daemon + single-flight background model prewarm
     startOllamaKeepAlive();
+    if (process.env.MOCK_INFERENCE !== 'true') {
+      getLLMConfig()
+        .then((cfg) => {
+          if (cfg.provider === 'ollama') {
+            const startupModel =
+              cfg.tierRoutingEnabled !== false && cfg.ollamaModel7b
+                ? cfg.ollamaModel7b
+                : cfg.ollamaModel;
+            return prewarmSharedModel({
+              modelName: startupModel,
+              host: cfg.ollamaHost,
+              installedModels: cfg.installedModels,
+              autoDownload: true,
+            });
+          }
+          return false;
+        })
+        .catch(() => {});
+    }
 
     stopHeartbeat = startLeaseHeartbeat(conversationId, leaseOwnerId, () => {
       internalController.abort();
@@ -375,6 +527,7 @@ export async function runOrchestrator(
       await prisma.pipelineRun.updateMany({ where: { conversationId }, data: { currentStage: stageName } }).catch(() => {});
 
       // Update currentStage in database so state and UI remain 100% in sync
+      activeRunStage = stageName;
       await prisma.conversation.update({
         where: { id: conversationId },
         data: { currentStage: stageName },
@@ -527,6 +680,40 @@ export async function runOrchestrator(
         event: 'STAGE_COMPLETE',
         detail: contractResult.content,
       });
+
+      // Overlap next-stage model switch/prewarm inside 20GB RAM budget while VFS flush & deterministic validation run
+      if (process.env.MOCK_INFERENCE !== 'true') {
+        const curIdx = executionStages.indexOf(stageName);
+        const nextLlmStage = executionStages
+          .slice(curIdx + 1)
+          .find((s) => AGENT_DEFS[s]?.modelTier !== null);
+        if (nextLlmStage) {
+          getLLMConfig()
+            .then((cfg) => {
+              if (cfg.provider !== 'ollama') return false;
+              const nextRoute = resolveAgentModelRoute({
+                agentName: nextLlmStage,
+                provider: cfg.provider,
+                configuredModel: cfg.ollamaModel,
+                tierModels:
+                  cfg.tierRoutingEnabled !== false
+                    ? { '7B': cfg.ollamaModel7b, '14B': cfg.ollamaModel14b, '30B': cfg.ollamaModel30b }
+                    : undefined,
+                enableTierRouting: cfg.tierRoutingEnabled !== false,
+              });
+              if (nextRoute.deterministicOnly) return false;
+              const installed = isOllamaModelInstalled(nextRoute.modelTag, cfg.installedModels);
+              if (!installed) return false;
+              return prewarmSharedModel({
+                modelName: nextRoute.modelTag,
+                host: cfg.ollamaHost,
+                installedModels: cfg.installedModels,
+                autoDownload: false,
+              });
+            })
+            .catch(() => {});
+        }
+      }
 
       // Auto-flush VFS to physical disk after each stage completes
       await flushVfsToDisk(conversationId);
@@ -888,10 +1075,13 @@ export async function runOrchestrator(
     }).catch(() => {});
     finalPipelineState = 'FAILED';
   } finally {
+    if (unsubscribeModelEvents) unsubscribeModelEvents();
     if (stopHeartbeat) stopHeartbeat();
     stopOllamaKeepAlive();
     pipelineAbortControllers.delete(conversationId);
-    await flushVfsToDisk(conversationId).catch(() => {});
+    if (finalPipelineState !== 'CANCELLED') {
+      await flushVfsToDisk(conversationId).catch(() => {});
+    }
     localActivePipelines.delete(conversationId);
     activePipelines.delete(conversationId);
     if (leaseOwnerId) {

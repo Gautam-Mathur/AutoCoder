@@ -15,6 +15,17 @@ import {
   isControlPlaneArtifact,
   normalizeProjectPath,
 } from './workspace-policy';
+import {
+  grepMemoryRecords,
+  listMemoryRecords,
+  loadProjectMemoryIndex,
+  queryMemoryRecords,
+  readMemoryRecord,
+  searchMemoryRecords,
+  syncProjectMemoryFromAuthoritative,
+  type MemoryAuthorityLevel,
+  type MemoryNamespace,
+} from './memory-storage';
 import { createContentHash } from './contracts/fingerprints';
 import { AGENT_DEFS } from './agents';
 import { prisma } from '../../db';
@@ -771,7 +782,277 @@ export const TOOL_REGISTRY: ToolDefinition[] = [
       return { success: true, decisionId: updated.id, status: updated.status };
     },
   },
+  {
+    name: 'memory_list',
+    description:
+      'Lists persistent SSD-backed project memory entries (accepted artifacts, workspace files, canonical requirements, committed decisions, and findings) with version and freshness status.',
+    parameters: {
+      namespace: {
+        type: 'string',
+        description: 'Optional filter: artifact | workspace | decision | continuity | knowledge | finding.',
+        required: false,
+      },
+      include_stale: {
+        type: 'string',
+        description: 'Set to "true" to include stale records.',
+        required: false,
+      },
+      limit: {
+        type: 'integer',
+        description: 'Maximum entries to return (1-300, default 100).',
+        required: false,
+      },
+    },
+    execute: async (args, contextOrConversationId) => {
+      const ctx = typeof contextOrConversationId === 'string'
+        ? ({ conversationId: contextOrConversationId, pipelineRunId: '' } as ToolExecutionContext)
+        : contextOrConversationId;
+      const idx = loadProjectMemoryIndex(ctx.conversationId);
+      if (idx.entries.length === 0) {
+        await syncProjectMemoryFromAuthoritative({
+          conversationId: ctx.conversationId,
+          pipelineRunId: ctx.pipelineRunId || undefined,
+        }).catch(() => {});
+      }
+      const res = listMemoryRecords({
+        conversationId: ctx.conversationId,
+        namespace: args.namespace as MemoryNamespace | undefined,
+        includeStale: args.include_stale === 'true',
+        limit: args.limit,
+      });
+      return {
+        indexRevision: res.manifest.indexRevision,
+        count: res.entries.length,
+        entries: res.entries.map((e) => ({
+          id: e.id,
+          key: e.key,
+          namespace: e.namespace,
+          title: e.title,
+          version: e.version,
+          authorityLevel: e.authorityLevel,
+          sourceHash: e.sourceHash,
+          stale: e.stale,
+          staleReason: e.staleReason,
+          tags: e.tags,
+        })),
+      };
+    },
+  },
+  {
+    name: 'memory_read',
+    description:
+      'Reads a specific persistent SSD memory record by exact key or id and checks live VFS freshness.',
+    parameters: {
+      key: {
+        type: 'string',
+        description: 'Exact memory key (e.g. "requirements.md", "canonical-requirements", "src/app.ts").',
+        required: false,
+      },
+      id: {
+        type: 'string',
+        description: 'Exact memory record ID.',
+        required: false,
+      },
+      offset_line: {
+        type: 'integer',
+        description: 'Optional 1-based start line for slicing long records.',
+        required: false,
+      },
+      max_lines: {
+        type: 'integer',
+        description: 'Optional maximum number of lines to return.',
+        required: false,
+      },
+    },
+    execute: async (args, contextOrConversationId) => {
+      const ctx = typeof contextOrConversationId === 'string'
+        ? ({ conversationId: contextOrConversationId, pipelineRunId: '' } as ToolExecutionContext)
+        : contextOrConversationId;
+      if (!args.key && !args.id) {
+        return { error: true, message: 'Either "key" or "id" is required for memory_read.' };
+      }
+      const rec = await readMemoryRecord({
+        conversationId: ctx.conversationId,
+        key: args.key,
+        id: args.id,
+      });
+      if (!rec) {
+        return { found: false, message: `Memory record "${args.key || args.id}" not found.` };
+      }
+      let content = rec.content;
+      const lines = content.split('\n');
+      const totalLines = lines.length;
+      if (args.offset_line || args.max_lines) {
+        const start = Math.max(0, (args.offset_line ?? 1) - 1);
+        const end = args.max_lines ? start + Math.max(1, args.max_lines) : lines.length;
+        content = lines.slice(start, end).join('\n');
+      }
+      return {
+        found: true,
+        id: rec.id,
+        key: rec.key,
+        namespace: rec.namespace,
+        title: rec.title,
+        version: rec.version,
+        authorityLevel: rec.authorityLevel,
+        sourceHash: rec.sourceHash,
+        contentHash: rec.contentHash,
+        stale: rec.stale,
+        staleReason: rec.staleReason,
+        totalLines,
+        content,
+      };
+    },
+  },
+  {
+    name: 'memory_search',
+    description:
+      'Performs ranked keyword search across SSD project memory (specs, decisions, requirements, findings, code) with snippet previews.',
+    parameters: {
+      query: {
+        type: 'string',
+        description: 'Search keywords or topic phrase.',
+        required: true,
+      },
+      namespace: {
+        type: 'string',
+        description: 'Optional namespace filter.',
+        required: false,
+      },
+      limit: {
+        type: 'integer',
+        description: 'Maximum ranked hits (1-50, default 10).',
+        required: false,
+      },
+    },
+    execute: async (args, contextOrConversationId) => {
+      const ctx = typeof contextOrConversationId === 'string'
+        ? ({ conversationId: contextOrConversationId, pipelineRunId: '' } as ToolExecutionContext)
+        : contextOrConversationId;
+      const idx = loadProjectMemoryIndex(ctx.conversationId);
+      if (idx.entries.length === 0) {
+        await syncProjectMemoryFromAuthoritative({
+          conversationId: ctx.conversationId,
+          pipelineRunId: ctx.pipelineRunId || undefined,
+        }).catch(() => {});
+      }
+      const hits = await searchMemoryRecords({
+        conversationId: ctx.conversationId,
+        query: args.query,
+        namespace: args.namespace as MemoryNamespace | undefined,
+        limit: args.limit,
+      });
+      return {
+        count: hits.length,
+        hits: hits.map((h) => ({
+          key: h.entry.key,
+          namespace: h.entry.namespace,
+          title: h.entry.title,
+          authorityLevel: h.entry.authorityLevel,
+          version: h.entry.version,
+          sourceHash: h.entry.sourceHash,
+          score: h.score,
+          snippet: h.snippet,
+        })),
+      };
+    },
+  },
+  {
+    name: 'memory_grep',
+    description:
+      'Runs an exact substring/regex line-level match across persistent SSD project memory and returns matching line numbers and lines.',
+    parameters: {
+      pattern: {
+        type: 'string',
+        description: 'Pattern or regex (max 200 chars) to match line-by-line.',
+        required: true,
+      },
+      namespace: {
+        type: 'string',
+        description: 'Optional namespace filter.',
+        required: false,
+      },
+      case_sensitive: {
+        type: 'string',
+        description: 'Set "true" for case-sensitive matching.',
+        required: false,
+      },
+      limit: {
+        type: 'integer',
+        description: 'Maximum matching lines (1-100, default 30).',
+        required: false,
+      },
+    },
+    execute: async (args, contextOrConversationId) => {
+      const ctx = typeof contextOrConversationId === 'string'
+        ? ({ conversationId: contextOrConversationId, pipelineRunId: '' } as ToolExecutionContext)
+        : contextOrConversationId;
+      const matches = await grepMemoryRecords({
+        conversationId: ctx.conversationId,
+        pattern: args.pattern,
+        namespace: args.namespace as MemoryNamespace | undefined,
+        caseSensitive: args.case_sensitive === 'true',
+        limit: args.limit,
+      });
+      return { count: matches.length, matches };
+    },
+  },
+  {
+    name: 'memory_query',
+    description:
+      'Structured metadata query across persistent SSD memory filtered by namespace, stage, authority level, tag, or freshness.',
+    parameters: {
+      namespace: { type: 'string', description: 'Namespace filter.', required: false },
+      stage_name: { type: 'string', description: 'Producing stage filter (e.g. Architect, System, Coder).', required: false },
+      authority_level: {
+        type: 'string',
+        description: 'Filter: AUTHORITATIVE_REF | COMMITTED_DECISION | DERIVED_NOTE | UNTRUSTED_DISCUSSION.',
+        required: false,
+      },
+      tag: { type: 'string', description: 'Tag filter (e.g. requirements, prisma, api).', required: false },
+      include_stale: { type: 'string', description: 'Set "true" to include stale entries.', required: false },
+      limit: { type: 'integer', description: 'Maximum entries (1-200, default 50).', required: false },
+    },
+    execute: async (args, contextOrConversationId) => {
+      const ctx = typeof contextOrConversationId === 'string'
+        ? ({ conversationId: contextOrConversationId, pipelineRunId: '' } as ToolExecutionContext)
+        : contextOrConversationId;
+      const results = queryMemoryRecords({
+        conversationId: ctx.conversationId,
+        namespace: args.namespace as MemoryNamespace | undefined,
+        stageName: args.stage_name,
+        authorityLevel: args.authority_level as MemoryAuthorityLevel | undefined,
+        tag: args.tag,
+        includeStale: args.include_stale === 'true',
+        limit: args.limit,
+      });
+      return {
+        count: results.length,
+        entries: results.map((e) => ({
+          id: e.id,
+          key: e.key,
+          namespace: e.namespace,
+          title: e.title,
+          stageName: e.stageName,
+          authorityLevel: e.authorityLevel,
+          version: e.version,
+          sourceHash: e.sourceHash,
+          stale: e.stale,
+          tags: e.tags,
+        })),
+      };
+    },
+  },
 ];
+
+export const MEMORY_READ_TOOLS = [
+  'memory_search',
+  'memory_grep',
+  'memory_query',
+  'memory_read',
+  'memory_list',
+] as const;
+const MEMORY_READ_TOOL_SET = new Set<string>(MEMORY_READ_TOOLS);
 
 export function getToolsForAgent(toolNames: string[]): ToolDefinition[] {
   return TOOL_REGISTRY.filter((tool) => toolNames.includes(tool.name));
@@ -818,7 +1099,9 @@ export async function executeTool(
       throw new Error('Authorization Exception: stageName is required for tool execution.');
     }
     const agentDef = AGENT_DEFS[context.stageName];
-    if (!agentDef || !agentDef.tools.includes(toolName)) {
+    const isPermittedMemoryRead =
+      agentDef && agentDef.modelTier !== null && MEMORY_READ_TOOL_SET.has(toolName);
+    if (!agentDef || (!agentDef.tools.includes(toolName) && !isPermittedMemoryRead)) {
       throw new Error(
         `Authorization Exception: Tool "${toolName}" is not permitted for stage "${context.stageName}".`
       );

@@ -54,6 +54,7 @@ prisma/*.db*
 /projects/
 /generated projects/
 /autocoder-project-*/
+/agent-memory/
 /scratch/
 
 

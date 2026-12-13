@@ -8,6 +8,8 @@ export interface DirectoryAgentMetadata {
   maxTokens: number;
   tools: string[];
   model?: string;
+  modelTier?: string | null;
+  deterministicOnly?: boolean;
 }
 
 const AGENT_ROLE_METADATA: Record<string, { role: string; specialization: string }> = {
@@ -75,6 +77,8 @@ export function getRegisteredAgentDirectory(): DirectoryAgentMetadata[] {
       maxTokens: def.maxTokens,
       tools: [...def.tools],
       model: def.model,
+      modelTier: def.modelTier ?? null,
+      deterministicOnly: def.modelTier === null,
     };
   });
 }

@@ -12,6 +12,7 @@ import {
   toolToOllamaFormat,
 } from './toolbox';
 import { normalizeProjectPath } from './workspace-policy';
+import { invalidateContextLayers } from './context/context-cache';
 
 export interface ToolCallLogEntry {
   iteration: number;
@@ -290,6 +291,31 @@ function buildToolResultSummary(toolName: string, result: any): string {
   return JSON.stringify(result).slice(0, 200);
 }
 
+function compactStaleToolHistory(
+  workingMessages: Message[],
+  immutableBoundary: number,
+  recentPreserveCount: number = 4
+): Message[] {
+  const cutoff = workingMessages.length - recentPreserveCount;
+  if (cutoff <= immutableBoundary) return workingMessages;
+
+  return workingMessages.map((msg, idx) => {
+    if (idx < immutableBoundary || idx >= cutoff || msg.role !== 'tool') {
+      return msg;
+    }
+    const text = msg.content || '';
+    if (text.length <= 600) return msg;
+    // Never compact failed tool outputs or syntax/test/build errors
+    if (/"error"\s*:\s*true/i.test(text) || /"success"\s*:\s*false/i.test(text) || /\b(?:error|failed|exception)\b/i.test(text.slice(0, 400))) {
+      return msg;
+    }
+    return {
+      ...msg,
+      content: `[COMPACTED_PRIOR_TOOL_RESULT tool=${msg.name || 'tool'} originalChars=${text.length}]: ${text.slice(0, 260)}...`,
+    };
+  });
+}
+
 export async function executeToolLoop(params: RunToolLoopParams): Promise<RunToolLoopResult> {
   const {
     messages,
@@ -303,6 +329,7 @@ export async function executeToolLoop(params: RunToolLoopParams): Promise<RunToo
   } = params;
 
   const workingMessages: Message[] = [...messages];
+  const immutableBoundary = messages.length;
   const toolExecutions: ToolCallLogEntry[] = [];
   const mutatedFilesSet = new Set<string>();
   const stageLabel = toolContext.stageName || 'Agent';
@@ -332,7 +359,8 @@ export async function executeToolLoop(params: RunToolLoopParams): Promise<RunToo
       throw new Error(`Stage ${stageLabel} aborted during tool execution.`);
     }
 
-    const turn = await inferenceTurnFn(workingMessages, {
+    const requestMessages = compactStaleToolHistory(workingMessages, immutableBoundary);
+    const turn = await inferenceTurnFn(requestMessages, {
       ...inferenceOptions,
       tools: formattedTools,
     });
@@ -407,10 +435,26 @@ export async function executeToolLoop(params: RunToolLoopParams): Promise<RunToo
         };
       } else {
         allBlockedInIteration = false;
+        const toolTarget =
+          typeof tc.arguments?.file_path === 'string'
+            ? normalizeProjectPath(tc.arguments.file_path)
+            : typeof tc.arguments?.query === 'string'
+            ? tc.arguments.query
+            : typeof tc.arguments?.path === 'string'
+            ? tc.arguments.path
+            : undefined;
         onEvent?.({
           type: 'AGENT_LOG',
           agent: stageLabel,
           message: `🔧 [${stageLabel}] Calling tool ${tc.name}(${JSON.stringify(argsPreview)})`,
+          data: {
+            toolActivity: {
+              toolName: tc.name,
+              targetPath: toolTarget,
+              status: 'running',
+              isInflow: !MUTATING_TOOLS.has(tc.name),
+            },
+          },
         });
 
         result = await executeTool(tc.name, tc.arguments, toolContext);
@@ -436,6 +480,13 @@ export async function executeToolLoop(params: RunToolLoopParams): Promise<RunToo
           mutatedFilesSet.delete(mutatedFile);
         }
         mutationEpoch++;
+        if (toolContext.conversationId) {
+          invalidateContextLayers({
+            conversationId: toolContext.conversationId,
+            changedVfsPath: mutatedFile,
+            changedToolResultOnly: true,
+          });
+        }
       }
 
       toolExecutions.push({
@@ -449,10 +500,29 @@ export async function executeToolLoop(params: RunToolLoopParams): Promise<RunToo
         ...(isFailure ? { error: summary } : {}),
       });
 
+      const resolvedTarget =
+        mutatedFile ||
+        (typeof tc.arguments?.file_path === 'string'
+          ? normalizeProjectPath(tc.arguments.file_path)
+          : typeof tc.arguments?.query === 'string'
+          ? tc.arguments.query
+          : typeof tc.arguments?.path === 'string'
+          ? tc.arguments.path
+          : undefined);
+
       onEvent?.({
         type: 'AGENT_LOG',
         agent: stageLabel,
         message: `${isFailure ? '⚠️' : '✅'} [${stageLabel}] Tool ${tc.name} -> ${summary} (${durationMs}ms)`,
+        data: {
+          toolActivity: {
+            toolName: tc.name,
+            targetPath: resolvedTarget,
+            status: isFailure ? 'failed' : 'completed',
+            isInflow: !MUTATING_TOOLS.has(tc.name),
+            durationMs,
+          },
+        },
       });
 
       workingMessages.push({

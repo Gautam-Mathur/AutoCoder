@@ -15,6 +15,7 @@ import {
 } from './vfs';
 import { extractEmbeddedWorkspaceHash } from './workspace-policy';
 import { StageName, CONTRACT_VERSIONS } from './contracts/versions';
+import { extractAndPersistStageFindings } from './memory-storage';
 
 export function getExpectedContractName(stageName: string): string {
   const stage = stageName as StageName;
@@ -131,10 +132,22 @@ export async function commitAcceptedArtifact(params: CommitArtifactParams) {
       throw new Error(`VFS projection hash mismatch for "${params.filePath}".`);
     }
 
-    return await prisma.artifactVersion.update({
+    const updatedArtifact = await prisma.artifactVersion.update({
       where: { id: created.id },
       data: { projectionStatus: 'SYNCED' },
     });
+
+    try {
+      extractAndPersistStageFindings({
+        conversationId: params.conversationId,
+        pipelineRunId: params.pipelineRunId,
+        stageName: params.stage,
+        sourceId: params.filePath,
+        content: params.content,
+      });
+    } catch {}
+
+    return updatedArtifact;
   } catch (err: any) {
     await prisma.artifactVersion
       .update({

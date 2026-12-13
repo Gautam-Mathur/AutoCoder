@@ -1,4 +1,20 @@
+import crypto from 'crypto';
 import { prisma } from '../db';
+import {
+  computeHardwareInferenceEnvelope,
+  emitModelResidencyEvent,
+  ensureOllamaModelInstalled,
+  evictOtherModelsIfLowRam,
+  getPerformanceConfig,
+  isOllamaModelInstalled,
+  markTraceTimestamp,
+  recordTraceMetrics,
+  resolveAgentModelRoute,
+  sampleHostResources,
+  scheduleModelExecution,
+  TaskPriority,
+} from './ruflo/runtime';
+import { getSsdCacheEntry, putSsdCacheEntry } from './ruflo/cache/ssd-cache-manager';
 
 // Ensure localhost bypasses any system proxies so Ollama connections aren't intercepted by environment proxies
 delete process.env.HTTP_PROXY;
@@ -58,10 +74,16 @@ export interface LLMConfig {
   provider: string;
   ollamaHost: string;
   ollamaModel: string;
+  ollamaModel7b?: string;
+  ollamaModel14b?: string;
+  ollamaModel30b?: string;
+  ollamaCollabModel?: string;
+  tierRoutingEnabled?: boolean;
   openaiApiKey: string;
   openaiModel: string;
   anthropicApiKey: string;
   anthropicModel: string;
+  installedModels?: string[];
 }
 
 export interface InferenceOptions {
@@ -75,6 +97,13 @@ export interface InferenceOptions {
   tools?: any[];
   fetchImpl?: (input: any, init?: any) => Promise<any>;
   configOverride?: Partial<LLMConfig>;
+  correlationId?: string;
+  agentName?: string;
+  mode?: 'EXECUTION' | 'COLLABORATION';
+  priority?: TaskPriority;
+  skipModelQueue?: boolean;
+  autoPull?: boolean;
+  bypassCache?: boolean;
 }
 
 export interface InferenceTurnResult {
@@ -84,17 +113,41 @@ export interface InferenceTurnResult {
   model: string;
   durationMs: number;
   finishReason?: string;
+  telemetry?: {
+    ttftMs?: number;
+    promptEvalCount?: number;
+    promptEvalDurationMs?: number;
+    evalCount?: number;
+    evalDurationMs?: number;
+    loadDurationMs?: number;
+    tokensPerSec?: number;
+    fromSsdCache?: boolean;
+  };
 }
 
 import fs from 'fs';
 import path from 'path';
 
-// Settings helper
-export async function getLLMConfig() {
+const globalInferenceCaches = global as unknown as {
+  __cachedLLMConfig?: { config: LLMConfig; cachedAt: number; settingsMtimeMs: number; envSig: string };
+  __cachedOllamaHealth?: { host: string; ok: boolean; cachedAt: number };
+};
+
+export function invalidateLLMConfigCache(): void {
+  globalInferenceCaches.__cachedLLMConfig = undefined;
+  globalInferenceCaches.__cachedOllamaHealth = undefined;
+}
+
+// Settings helper (cached with settings.json mtime + discoveryCacheTtlMs to eliminate repeated /api/tags HTTP calls)
+export async function getLLMConfig(forceRefresh: boolean = false): Promise<LLMConfig> {
   const defaults = {
     provider: process.env.LLM_PROVIDER || 'ollama', // 'ollama' | 'openai' | 'anthropic'
     ollamaHost: process.env.OLLAMA_HOST || 'http://127.0.0.1:11434',
     ollamaModel: process.env.OLLAMA_MODEL || 'llama3:8b-instruct',
+    ollamaModel7b: process.env.OLLAMA_MODEL_7B || 'qwen2.5:7b',
+    ollamaModel14b: process.env.OLLAMA_MODEL_14B || 'qwen2.5-coder:14b',
+    ollamaModel30b: process.env.OLLAMA_MODEL_30B || 'qwen3-coder:30b',
+    ollamaCollabModel: process.env.OLLAMA_COLLAB_MODEL?.trim() || '',
     openaiApiKey: process.env.OPENAI_API_KEY || '',
     openaiModel: process.env.OPENAI_MODEL || 'gpt-4o-mini',
     anthropicApiKey: process.env.ANTHROPIC_API_KEY || '',
@@ -102,7 +155,28 @@ export async function getLLMConfig() {
   };
 
   const settingsPath = path.join(process.cwd(), 'settings.json');
-  const config = { ...defaults };
+  let settingsMtimeMs = 0;
+  try {
+    if (fs.existsSync(settingsPath)) {
+      settingsMtimeMs = fs.statSync(settingsPath).mtimeMs;
+    }
+  } catch {}
+  const defaultTierRouting = process.env.AUTOCODER_TIER_ROUTING !== 'false';
+  const envSig = `${defaults.provider}|${defaults.ollamaHost}|${defaults.ollamaModel}|${defaults.ollamaModel7b}|${defaults.ollamaModel14b}|${defaults.ollamaModel30b}|${defaults.ollamaCollabModel}|${defaultTierRouting}`;
+  const cacheTtl = getPerformanceConfig().discoveryCacheTtlMs;
+
+  const cached = globalInferenceCaches.__cachedLLMConfig;
+  if (
+    !forceRefresh &&
+    cached &&
+    cached.settingsMtimeMs === settingsMtimeMs &&
+    cached.envSig === envSig &&
+    Date.now() - cached.cachedAt < cacheTtl
+  ) {
+    return { ...cached.config };
+  }
+
+  const config: LLMConfig = { ...defaults, tierRoutingEnabled: defaultTierRouting };
   if (fs.existsSync(settingsPath)) {
     try {
       const data = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
@@ -113,11 +187,18 @@ export async function getLLMConfig() {
             config[key] = val.trim();
           }
         }
+        if (typeof data.tierRoutingEnabled === 'boolean') {
+          config.tierRoutingEnabled = data.tierRoutingEnabled;
+        }
       }
     } catch (e) {
       console.error('Error reading settings.json, using defaults:', e);
     }
   }
+  if (process.env.OLLAMA_MODEL_7B?.trim()) config.ollamaModel7b = process.env.OLLAMA_MODEL_7B.trim();
+  if (process.env.OLLAMA_MODEL_14B?.trim()) config.ollamaModel14b = process.env.OLLAMA_MODEL_14B.trim();
+  if (process.env.OLLAMA_MODEL_30B?.trim()) config.ollamaModel30b = process.env.OLLAMA_MODEL_30B.trim();
+  if (process.env.OLLAMA_COLLAB_MODEL?.trim()) config.ollamaCollabModel = process.env.OLLAMA_COLLAB_MODEL.trim();
 
   // Model fallback check: verify if the configured model is installed
   if (config.provider === 'ollama') {
@@ -138,13 +219,10 @@ export async function getLLMConfig() {
         });
         if (res.ok) {
           config.ollamaHost = h;
+          globalInferenceCaches.__cachedOllamaHealth = { host: h, ok: true, cachedAt: Date.now() };
           const data = await res.json();
-          if (data && Array.isArray(data.models) && data.models.length > 0) {
-            const installedModelNames = data.models.map((m: any) => m.name);
-            if (!installedModelNames.includes(config.ollamaModel)) {
-              // Configured model not found, fallback to the first installed model
-              config.ollamaModel = installedModelNames[0];
-            }
+          if (data && Array.isArray(data.models)) {
+            config.installedModels = data.models.map((m: any) => String(m.name || ''));
           }
           break;
         }
@@ -154,10 +232,27 @@ export async function getLLMConfig() {
     }
   }
 
+  globalInferenceCaches.__cachedLLMConfig = {
+    config: { ...config },
+    cachedAt: Date.now(),
+    settingsMtimeMs,
+    envSig,
+  };
+
   return config;
 }
 
 export async function checkOllamaConnection(host: string): Promise<boolean> {
+  const cachedHealth = globalInferenceCaches.__cachedOllamaHealth;
+  if (
+    cachedHealth &&
+    cachedHealth.ok &&
+    cachedHealth.host === host &&
+    Date.now() - cachedHealth.cachedAt < 15_000
+  ) {
+    return true;
+  }
+
   delete process.env.HTTP_PROXY;
   delete process.env.http_proxy;
   delete process.env.HTTPS_PROXY;
@@ -180,7 +275,10 @@ export async function checkOllamaConnection(host: string): Promise<boolean> {
         signal: AbortSignal.timeout(5000),
         ...(directAgent ? { dispatcher: directAgent } : {} as any),
       });
-      if (res.ok) return true;
+      if (res.ok) {
+        globalInferenceCaches.__cachedOllamaHealth = { host: h, ok: true, cachedAt: Date.now() };
+        return true;
+      }
     } catch (e) {
       // Continue to next host attempt
     }
@@ -770,7 +868,7 @@ function combineAbortSignals(...signals: AbortSignal[]): AbortSignal {
   return controller.signal;
 }
 
-  const baseConfig = options.configOverride?.provider && options.fetchImpl
+  const baseConfig: LLMConfig = options.configOverride?.provider && options.fetchImpl
     ? {
         provider: options.configOverride.provider,
         ollamaHost: options.configOverride.ollamaHost || 'http://127.0.0.1:11434',
@@ -779,6 +877,7 @@ function combineAbortSignals(...signals: AbortSignal[]): AbortSignal {
         openaiModel: options.configOverride.openaiModel || 'gpt-4o-mini',
         anthropicApiKey: options.configOverride.anthropicApiKey || '',
         anthropicModel: options.configOverride.anthropicModel || 'claude-3-5-sonnet-20241022',
+        installedModels: options.configOverride.installedModels,
       }
     : { ...(await getLLMConfig()), ...(options.configOverride || {}) };
 
@@ -796,6 +895,122 @@ function combineAbortSignals(...signals: AbortSignal[]): AbortSignal {
     else if (config.provider === 'anthropic') config.anthropicModel = options.model;
   }
 
+  const ollamaFetchFn = options.fetchImpl || undiciFetch;
+  const shouldAutoPull =
+    options.autoPull !== undefined
+      ? options.autoPull
+      : process.env.AUTOCODER_AUTO_PULL_MODELS !== 'false';
+
+  let routedTier: string | null = null;
+  let effectiveInstalledModels = config.installedModels;
+  const useTierRouting =
+    config.provider === 'ollama' &&
+    !options.model &&
+    !options.configOverride?.ollamaModel &&
+    config.tierRoutingEnabled !== false;
+  const tierModels = useTierRouting
+    ? {
+        '7B': config.ollamaModel7b,
+        '14B': config.ollamaModel14b,
+        '30B': config.ollamaModel30b,
+      }
+    : undefined;
+
+  if (options.agentName) {
+    const rawConfiguredModel =
+      config.provider === 'ollama'
+        ? config.ollamaModel
+        : config.provider === 'openai'
+        ? config.openaiModel
+        : config.anthropicModel;
+
+    const explicitCollabOverride =
+      getPerformanceConfig().fastCollabRoutingEnabled && config.ollamaCollabModel?.trim()
+        ? config.ollamaCollabModel.trim()
+        : undefined;
+
+    try {
+      const preRoute = resolveAgentModelRoute({
+        agentName: options.agentName,
+        provider: config.provider,
+        configuredModel: rawConfiguredModel,
+        tierModels,
+        enableTierRouting: useTierRouting,
+        mode: options.mode || 'EXECUTION',
+        explicitCollabModel: explicitCollabOverride,
+      });
+
+      if (
+        !preRoute.deterministicOnly &&
+        config.provider === 'ollama' &&
+        shouldAutoPull &&
+        ((effectiveInstalledModels && !isOllamaModelInstalled(preRoute.modelTag, effectiveInstalledModels)) ||
+          !options.fetchImpl)
+      ) {
+        const pullOutcome = await ensureOllamaModelInstalled({
+          host: config.ollamaHost,
+          modelName: preRoute.modelTag,
+          installedModels: effectiveInstalledModels,
+          autoPull: shouldAutoPull,
+          fetchImpl: ollamaFetchFn,
+          signal: options.signal,
+        });
+        effectiveInstalledModels = pullOutcome.installedModels;
+        if (pullOutcome.downloaded) {
+          invalidateLLMConfigCache();
+        }
+      }
+
+      const route = resolveAgentModelRoute({
+        agentName: options.agentName,
+        provider: config.provider,
+        configuredModel: rawConfiguredModel,
+        installedModels: !options.fetchImpl ? effectiveInstalledModels : options.configOverride?.installedModels ? effectiveInstalledModels : undefined,
+        tierModels,
+        enableTierRouting: useTierRouting,
+        mode: options.mode || 'EXECUTION',
+        explicitCollabModel: explicitCollabOverride,
+      });
+      routedTier = route.modelTier;
+      if (route.deterministicOnly) {
+        throw new Error(`Deterministic-only agent "${options.agentName}" cannot invoke LLM inference.`);
+      }
+      if (config.provider === 'ollama') {
+        config.ollamaModel = route.modelTag;
+        if (options.correlationId || process.env.MOCK_INFERENCE !== 'true') {
+          console.log(
+            `[ModelRouter] agent=${options.agentName} mode=${options.mode || 'EXECUTION'} model=${route.modelTag} reason="${route.reason || 'routed'}"`
+          );
+        }
+      }
+    } catch (routeErr: any) {
+      if (routeErr?.name === 'ModelRoutingError') {
+        recordTraceMetrics(options.correlationId, {
+          status: 'FAILED',
+          failureReason: routeErr.message,
+        });
+      }
+      throw routeErr;
+    }
+  } else if (
+    config.provider === 'ollama' &&
+    shouldAutoPull &&
+    ((effectiveInstalledModels && !isOllamaModelInstalled(config.ollamaModel, effectiveInstalledModels)) ||
+      !options.fetchImpl)
+  ) {
+    const pullOutcome = await ensureOllamaModelInstalled({
+      host: config.ollamaHost,
+      modelName: config.ollamaModel,
+      installedModels: effectiveInstalledModels,
+      autoPull: shouldAutoPull,
+      fetchImpl: ollamaFetchFn,
+      signal: options.signal,
+    });
+    if (pullOutcome.downloaded) {
+      invalidateLLMConfigCache();
+    }
+  }
+
   const effectiveTimeout = options.timeoutMs ? Math.max(options.timeoutMs, 600_000) : 1440000000; // Minimum 10 minutes timeout for inference operations
   const timeoutSignal = typeof AbortSignal.timeout === 'function'
     ? AbortSignal.timeout(effectiveTimeout)
@@ -805,308 +1020,505 @@ function combineAbortSignals(...signals: AbortSignal[]): AbortSignal {
   let result = '';
   let toolCalls: ToolCall[] = [];
   let finishReason: string | undefined;
-  const ollamaFetchFn = options.fetchImpl || undiciFetch;
+  let ttftMs: number | undefined;
+  let promptEvalCount: number | undefined;
+  let promptEvalDurationMs: number | undefined;
+  let evalCount: number | undefined;
+  let evalDurationMs: number | undefined;
+  let loadDurationMs: number | undefined;
+
   const remoteFetchFn = options.fetchImpl || fetch;
+  const perfCfg = getPerformanceConfig();
+  const targetModelName =
+    config.provider === 'ollama'
+      ? config.ollamaModel
+      : config.provider === 'openai'
+      ? config.openaiModel
+      : config.anthropicModel;
 
-  if (config.provider === 'ollama') {
-    const host = config.ollamaHost;
-    if (!options.fetchImpl) {
-      const isAlive = await checkOllamaConnection(host);
-      if (!isAlive) {
-        throw new Error(`Ollama is not running at ${host}. Please start Ollama before executing.`);
+  // L2 Persistent 5 GB SSD Inference Cache (accelerates identical deterministic turns across runs/retries)
+  const useSsdInferenceCache =
+    !options.fetchImpl &&
+    !options.bypassCache &&
+    perfCfg.ssdCacheEnabled &&
+    perfCfg.ssdInferenceCacheEnabled &&
+    temp <= 0.25;
+
+  const inferenceCacheKey = useSsdInferenceCache
+    ? crypto
+        .createHash('sha256')
+        .update(
+          JSON.stringify({
+            provider: config.provider,
+            model: targetModelName,
+            temp,
+            isJson,
+            maxTokens: options.maxTokens || null,
+            tools: options.tools || null,
+            messages,
+          })
+        )
+        .digest('hex')
+    : '';
+
+  if (useSsdInferenceCache && inferenceCacheKey) {
+    const cachedTurn = getSsdCacheEntry<{
+      content: string;
+      toolCalls: ToolCall[];
+      finishReason?: string;
+      promptEvalCount?: number;
+      evalCount?: number;
+    }>({
+      bucket: 'llm-responses',
+      key: inferenceCacheKey,
+    });
+    if (cachedTurn) {
+      markTraceTimestamp(options.correlationId, 'headersReceivedAt');
+      if (cachedTurn.content && options.onChunk) {
+        options.onChunk(cachedTurn.content);
       }
+      markTraceTimestamp(options.correlationId, 'firstTokenAt');
+      markTraceTimestamp(options.correlationId, 'firstMeaningfulActionAt');
+      const durationMs = Math.max(1, Date.now() - startTime);
+      recordTraceMetrics(options.correlationId, {
+        model: targetModelName,
+        modelTier: routedTier,
+        modelLoadMs: 0,
+        modelWasResident: true,
+        promptPrefillMs: 0,
+        generationMs: durationMs,
+        promptTokens: cachedTurn.promptEvalCount,
+        generatedTokens: cachedTurn.evalCount,
+      });
+      return {
+        content: cachedTurn.content,
+        toolCalls: cachedTurn.toolCalls || [],
+        provider: config.provider,
+        model: targetModelName,
+        durationMs,
+        finishReason: cachedTurn.finishReason,
+        telemetry: {
+          ttftMs: 1,
+          promptEvalCount: cachedTurn.promptEvalCount,
+          promptEvalDurationMs: 0,
+          evalCount: cachedTurn.evalCount,
+          evalDurationMs: durationMs,
+          loadDurationMs: 0,
+          fromSsdCache: true,
+        },
+      };
     }
+  }
 
-    const formattedMessages = formatMessagesForOllama(messages);
-    const payload: any = {
-      model: config.ollamaModel,
-      messages: formattedMessages,
-      keep_alive: -1, // Force Ollama to keep model loaded in VRAM permanently during pipeline run!
-      options: {
-        temperature: temp,
-        num_ctx: (() => {
-          const promptChars =
-            messages.reduce(
-              (sum, m) =>
-                sum +
-                (m.content || '').length +
-                (m.tool_calls ? JSON.stringify(m.tool_calls).length : 0),
-              0
-            ) + (hasTools ? JSON.stringify(options.tools).length : 0);
-          const promptTokens = Math.ceil(promptChars / 4);
-          const expectedOutputTokens = Math.min(options.maxTokens || 4096, 8192);
-          const needed = promptTokens + expectedOutputTokens + 512;
-          const maxAllowed = parseInt(process.env.OLLAMA_MAX_CTX || '16384', 10);
-          return Math.min(maxAllowed, Math.max(4096, needed));
-        })(),
-      },
-      stream: true,
-    };
+  const executeProviderTurn = async () => {
+    const requestStartTime = Date.now();
+    if (config.provider === 'ollama') {
+      const host = config.ollamaHost;
+      const formattedMessages = formatMessagesForOllama(messages);
+      const promptChars =
+        messages.reduce(
+          (sum, m) =>
+            sum +
+            (m.content || '').length +
+            (m.tool_calls ? JSON.stringify(m.tool_calls).length : 0),
+          0
+        ) + (hasTools ? JSON.stringify(options.tools).length : 0);
+      const promptTokens = Math.ceil(promptChars / 4);
+      const stageOutCap =
+        options.mode === 'COLLABORATION'
+          ? 1024
+          : options.agentName === 'Coder' ||
+            options.agentName === 'Debugger' ||
+            options.agentName === 'Blueprinter'
+          ? 4096
+          : 3072;
+      const expectedOutputTokens = Math.min(options.maxTokens || stageOutCap, stageOutCap);
+      const neededCtx = promptTokens + expectedOutputTokens + 512;
+      const hwEnvelope = computeHardwareInferenceEnvelope({
+        modelName: config.ollamaModel,
+        neededContextTokens: neededCtx,
+        config: perfCfg,
+        hostAvailableRamMb: sampleHostResources().ramAvailableMb,
+      });
 
-    if (options.maxTokens) {
-      payload.options.num_predict = Math.min(options.maxTokens, 8192);
-    }
-
-    if (hasTools) {
-      payload.tools = options.tools;
-    } else if (isJson) {
-      payload.format = 'json';
-    }
-
-    const isSocketError = (e: any) => {
-      if (combinedSignal?.aborted) return false;
-      const msg = String(e?.message || '').toLowerCase();
-      const code = String(e?.code ?? '').toLowerCase();
-      const causeMsg = String(e?.cause?.message || '').toLowerCase();
-      return (
-        msg.includes('terminated') ||
-        msg.includes('other side closed') ||
-        msg.includes('und_err_socket') ||
-        msg.includes('fetch failed') ||
-        msg.includes('socket hung up') ||
-        msg.includes('econnreset') ||
-        msg.includes('econnrefused') ||
-        causeMsg.includes('terminated') ||
-        causeMsg.includes('other side closed') ||
-        causeMsg.includes('und_err_socket') ||
-        causeMsg.includes('fetch failed') ||
-        causeMsg.includes('econnrefused') ||
-        code === 'und_err_socket' ||
-        code === 'econnreset' ||
-        code === 'econnrefused'
-      );
-    };
-
-    let attempt = 0;
-    const maxAttempts = 3;
-
-    while (attempt < maxAttempts) {
-      attempt++;
-      try {
-        let res: any;
-        try {
-          res = await ollamaFetchFn(`${host}/api/chat`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            cache: 'no-store',
-            body: JSON.stringify(payload),
-            signal: combinedSignal,
-            ...(!options.fetchImpl && longTimeoutDispatcher ? { dispatcher: longTimeoutDispatcher } : {} as any),
+      if (!options.fetchImpl) {
+        const isAlive = await checkOllamaConnection(host);
+        if (!isAlive) {
+          throw new Error(`Ollama is not running at ${host}. Please start Ollama before executing.`);
+        }
+        const evictOutcome = await evictOtherModelsIfLowRam({
+          host,
+          targetModel: config.ollamaModel,
+          targetCtxTokens: hwEnvelope.numCtx,
+          maxRamBudgetMb: perfCfg.maxRamBudgetMb,
+          allowDuringSlotPreparation: true,
+          fetchImpl: ollamaFetchFn,
+        }).catch(() => null);
+        const alreadyResident = Boolean(evictOutcome?.keptModels?.includes(config.ollamaModel));
+        if (!alreadyResident) {
+          emitModelResidencyEvent({
+            phase: 'loading',
+            model: config.ollamaModel,
+            agentName: options.agentName,
+            targetModel: config.ollamaModel,
+            residentModels: evictOutcome?.keptModels || [],
+            reason: `Loading "${config.ollamaModel}" for ${options.agentName || 'Agent'} (ctx=${hwEnvelope.numCtx})`,
           });
-        } catch (fetchErr: any) {
-          if (attempt < maxAttempts && isSocketError(fetchErr)) {
-            console.warn(`[Inference] Transient fetch error on attempt ${attempt}/${maxAttempts}, retrying in 2s...`);
-            await new Promise(r => setTimeout(r, 2000));
-            continue;
-          }
-          throw fetchErr;
         }
+      }
 
-        if (!res.ok) {
-          const errText = await res.text();
-          throw new Error(`Ollama inference failed: ${res.statusText} - ${errText}`);
-        }
+      const payload: any = {
+        model: config.ollamaModel,
+        messages: formattedMessages,
+        keep_alive: perfCfg.modelKeepAlive === '-1' ? -1 : perfCfg.modelKeepAlive,
+        options: {
+          temperature: temp,
+          num_ctx: hwEnvelope.numCtx,
+          num_batch: hwEnvelope.numBatch,
+          num_thread: hwEnvelope.numThread,
+          ...(hwEnvelope.numGpu > 0 ? { num_gpu: hwEnvelope.numGpu } : {}),
+        },
+        stream: perfCfg.streamEnabled,
+      };
 
-        const reader = res.body?.getReader();
-        const decoder = new TextDecoder();
-        let accumulatedContent = '';
-        const accumulatedToolCalls: ToolCall[] = [];
+      if (options.maxTokens) {
+        payload.options.num_predict = Math.min(options.maxTokens, 8192);
+      }
 
-        const processOllamaLine = (parsed: any) => {
-          const content = parsed.message?.content || '';
-          if (content) {
-            accumulatedContent += content;
-            if (options.onChunk) {
-              options.onChunk(content);
-            }
-          }
-          if (Array.isArray(parsed.message?.tool_calls) && parsed.message.tool_calls.length > 0) {
-            accumulatedToolCalls.push(
-              ...normalizeProviderToolCalls(parsed.message.tool_calls, accumulatedToolCalls.length)
-            );
-          }
-          if (parsed.done_reason) {
-            finishReason = parsed.done_reason;
-          }
-        };
+      if (hasTools) {
+        payload.tools = options.tools;
+      } else if (isJson) {
+        payload.format = 'json';
+      }
 
-        if (reader) {
+      const isSocketError = (e: any) => {
+        if (combinedSignal?.aborted) return false;
+        const msg = String(e?.message || '').toLowerCase();
+        const code = String(e?.code ?? '').toLowerCase();
+        const causeMsg = String(e?.cause?.message || '').toLowerCase();
+        return (
+          msg.includes('terminated') ||
+          msg.includes('other side closed') ||
+          msg.includes('und_err_socket') ||
+          msg.includes('fetch failed') ||
+          msg.includes('socket hung up') ||
+          msg.includes('econnreset') ||
+          msg.includes('econnrefused') ||
+          causeMsg.includes('terminated') ||
+          causeMsg.includes('other side closed') ||
+          causeMsg.includes('und_err_socket') ||
+          causeMsg.includes('fetch failed') ||
+          causeMsg.includes('econnrefused') ||
+          code === 'und_err_socket' ||
+          code === 'econnreset' ||
+          code === 'econnrefused'
+        );
+      };
+
+      let attempt = 0;
+      const maxAttempts = 3;
+
+      while (attempt < maxAttempts) {
+        attempt++;
+        try {
+          let res: any;
           try {
-            let buffer = '';
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              buffer += decoder.decode(value, { stream: true });
-              const lines = buffer.split('\n');
-              // Save the last line if it is incomplete
-              buffer = lines.pop() || '';
-              
-              for (const line of lines) {
-                if (!line.trim()) continue;
-                try {
-                  processOllamaLine(JSON.parse(line));
-                } catch (e) {
-                  // Ignore partial JSON errors
-                }
+            res = await ollamaFetchFn(`${host}/api/chat`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              cache: 'no-store',
+              body: JSON.stringify(payload),
+              signal: combinedSignal,
+              ...(!options.fetchImpl && longTimeoutDispatcher ? { dispatcher: longTimeoutDispatcher } : {} as any),
+            });
+          } catch (fetchErr: any) {
+            if (attempt < maxAttempts && isSocketError(fetchErr)) {
+              console.warn(`[Inference] Transient fetch error on attempt ${attempt}/${maxAttempts}, retrying in 2s...`);
+              await new Promise(r => setTimeout(r, 2000));
+              continue;
+            }
+            throw fetchErr;
+          }
+
+          if (!res.ok) {
+            const errText = await res.text();
+            throw new Error(`Ollama inference failed: ${res.statusText} - ${errText}`);
+          }
+
+          markTraceTimestamp(options.correlationId, 'headersReceivedAt');
+          const reader = res.body?.getReader();
+          const decoder = new TextDecoder();
+          let accumulatedContent = '';
+          const accumulatedToolCalls: ToolCall[] = [];
+
+          const processOllamaLine = (parsed: any) => {
+            const content = parsed.message?.content || '';
+            if (content) {
+              if (ttftMs === undefined) {
+                ttftMs = Date.now() - requestStartTime;
+                markTraceTimestamp(options.correlationId, 'firstTokenAt');
+                markTraceTimestamp(options.correlationId, 'firstMeaningfulActionAt');
+              }
+              accumulatedContent += content;
+              if (options.onChunk) {
+                options.onChunk(content);
               }
             }
-            // Parse any remaining buffer content
-            if (buffer.trim()) {
-              try {
-                processOllamaLine(JSON.parse(buffer));
-              } catch (e) {}
+            if (Array.isArray(parsed.message?.tool_calls) && parsed.message.tool_calls.length > 0) {
+              if (ttftMs === undefined) {
+                ttftMs = Date.now() - requestStartTime;
+                markTraceTimestamp(options.correlationId, 'firstTokenAt');
+                markTraceTimestamp(options.correlationId, 'firstMeaningfulActionAt');
+              }
+              accumulatedToolCalls.push(
+                ...normalizeProviderToolCalls(parsed.message.tool_calls, accumulatedToolCalls.length)
+              );
             }
-          } finally {
-            reader.releaseLock();
-          }
-          result = accumulatedContent;
-          toolCalls = accumulatedToolCalls;
-        } else {
-          const data = (await res.json()) as any;
-          result = data.message?.content || '';
-          if (Array.isArray(data.message?.tool_calls)) {
-            toolCalls = normalizeProviderToolCalls(data.message.tool_calls, 0);
-          }
-          finishReason = data.done_reason;
-        }
+            if (parsed.done) {
+              if (typeof parsed.prompt_eval_count === 'number') promptEvalCount = parsed.prompt_eval_count;
+              if (typeof parsed.prompt_eval_duration === 'number') promptEvalDurationMs = Math.round(parsed.prompt_eval_duration / 1e6);
+              if (typeof parsed.eval_count === 'number') evalCount = parsed.eval_count;
+              if (typeof parsed.eval_duration === 'number') evalDurationMs = Math.round(parsed.eval_duration / 1e6);
+              if (typeof parsed.load_duration === 'number') loadDurationMs = Math.round(parsed.load_duration / 1e6);
+            }
+            if (parsed.done_reason) {
+              finishReason = parsed.done_reason;
+            }
+          };
 
-        // Successfully received and parsed full response
-        break;
-      } catch (streamErr: any) {
-        if (combinedSignal?.aborted) {
+          if (reader) {
+            try {
+              let buffer = '';
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                buffer += decoder.decode(value, { stream: true });
+                const lines = buffer.split('\n');
+                buffer = lines.pop() || '';
+                for (const line of lines) {
+                  if (!line.trim()) continue;
+                  try {
+                    processOllamaLine(JSON.parse(line));
+                  } catch {}
+                }
+              }
+              if (buffer.trim()) {
+                try {
+                  processOllamaLine(JSON.parse(buffer));
+                } catch {}
+              }
+            } finally {
+              reader.releaseLock();
+            }
+            result = accumulatedContent;
+            toolCalls = accumulatedToolCalls;
+          } else {
+            const data = (await res.json()) as any;
+            processOllamaLine(data);
+            result = accumulatedContent || data.message?.content || '';
+            if (Array.isArray(data.message?.tool_calls) && accumulatedToolCalls.length === 0) {
+              toolCalls = normalizeProviderToolCalls(data.message.tool_calls, 0);
+            } else {
+              toolCalls = accumulatedToolCalls;
+            }
+          }
+
+          break;
+        } catch (streamErr: any) {
+          if (combinedSignal?.aborted) {
+            throw streamErr;
+          }
+          if (attempt < maxAttempts && isSocketError(streamErr)) {
+            console.warn(`[Inference] Mid-stream socket drop (${streamErr.message}) on attempt ${attempt}/${maxAttempts}. Reconnecting in 3s...`);
+            await new Promise(r => setTimeout(r, 3000));
+            continue;
+          }
           throw streamErr;
         }
-        if (attempt < maxAttempts && isSocketError(streamErr)) {
-          console.warn(`[Inference] Mid-stream socket drop (${streamErr.message}) on attempt ${attempt}/${maxAttempts}. Reconnecting in 3s...`);
-          await new Promise(r => setTimeout(r, 3000));
-          continue;
+      }
+    } else if (config.provider === 'openai') {
+      if (!config.openaiApiKey) {
+        throw new Error('OpenAI API Key is not configured.');
+      }
+
+      const payload: any = {
+        model: config.openaiModel,
+        messages: formatMessagesForOpenAI(messages),
+        temperature: temp,
+      };
+      if (options.maxTokens) payload.max_tokens = options.maxTokens;
+      if (hasTools) payload.tools = options.tools;
+      else if (isJson) payload.response_format = { type: 'json_object' };
+
+      const res = await remoteFetchFn('https://api.openai.com/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${config.openaiApiKey}`,
+        },
+        body: JSON.stringify(payload),
+        signal: combinedSignal,
+      });
+
+      if (!res.ok) {
+        const errText = await res.text();
+        throw new Error(`OpenAI API failed: ${res.statusText} - ${errText}`);
+      }
+
+      const data = await res.json();
+      ttftMs = Date.now() - requestStartTime;
+      markTraceTimestamp(options.correlationId, 'firstTokenAt');
+      markTraceTimestamp(options.correlationId, 'firstMeaningfulActionAt');
+      const choice = data.choices?.[0];
+      const msg = choice?.message || {};
+      result = typeof msg.content === 'string' ? msg.content : '';
+      if (options.onChunk && result) options.onChunk(result);
+      if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+        toolCalls = normalizeProviderToolCalls(msg.tool_calls, 0);
+      }
+      finishReason = choice?.finish_reason;
+    } else if (config.provider === 'anthropic') {
+      if (!config.anthropicApiKey) {
+        throw new Error('Anthropic API Key is not configured.');
+      }
+
+      const systemMessage = messages.find((m) => m.role === 'system');
+      const anthropicMessages = formatMessagesForAnthropic(messages);
+      const payload: any = {
+        model: config.anthropicModel,
+        messages: anthropicMessages,
+        max_tokens: options.maxTokens ?? 4096,
+        temperature: temp,
+      };
+      if (systemMessage) payload.system = systemMessage.content;
+      if (hasTools) payload.tools = convertToolsForAnthropic(options.tools!);
+
+      const res = await remoteFetchFn('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': config.anthropicApiKey,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify(payload),
+        signal: combinedSignal,
+      });
+
+      if (!res.ok) {
+        const errText = await res.text();
+        throw new Error(`Anthropic API failed: ${res.statusText} - ${errText}`);
+      }
+
+      const data = await res.json();
+      ttftMs = Date.now() - requestStartTime;
+      markTraceTimestamp(options.correlationId, 'firstTokenAt');
+      markTraceTimestamp(options.correlationId, 'firstMeaningfulActionAt');
+      const blocks = Array.isArray(data.content) ? data.content : [];
+      const textParts: string[] = [];
+      const toolBlocks: any[] = [];
+      for (const block of blocks) {
+        if (block?.type === 'text' && typeof block.text === 'string') {
+          textParts.push(block.text);
+        } else if (block?.type === 'tool_use') {
+          toolBlocks.push({
+            id: block.id,
+            function: { name: block.name, arguments: block.input || {} },
+          });
         }
-        throw streamErr;
       }
+      result = textParts.join('');
+      if (options.onChunk && result) options.onChunk(result);
+      if (toolBlocks.length > 0) toolCalls = normalizeProviderToolCalls(toolBlocks, 0);
+      finishReason = data.stop_reason;
+    } else {
+      throw new Error(`Unsupported LLM provider: ${config.provider}`);
     }
-  } else if (config.provider === 'openai') {
-    if (!config.openaiApiKey) {
-      throw new Error('OpenAI API Key is not configured.');
+  };
+
+  try {
+    if (options.skipModelQueue) {
+      await executeProviderTurn();
+    } else {
+      await scheduleModelExecution(
+        {
+          modelName: targetModelName,
+          agentName: options.agentName || 'Agent',
+          correlationId: options.correlationId,
+          priority: options.priority || 'NORMAL',
+          signal: combinedSignal,
+        },
+        executeProviderTurn
+      );
     }
-
-    const payload: any = {
-      model: config.openaiModel,
-      messages: formatMessagesForOpenAI(messages),
-      temperature: temp,
-    };
-
-    if (options.maxTokens) {
-      payload.max_tokens = options.maxTokens;
-    }
-
-    if (hasTools) {
-      payload.tools = options.tools;
-    } else if (isJson) {
-      payload.response_format = { type: 'json_object' };
-    }
-
-    const res = await remoteFetchFn('https://api.openai.com/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${config.openaiApiKey}`,
-      },
-      body: JSON.stringify(payload),
-      signal: combinedSignal,
+  } catch (execErr: any) {
+    markTraceTimestamp(options.correlationId, 'completedAt');
+    recordTraceMetrics(options.correlationId, {
+      model: targetModelName,
+      modelTier: routedTier,
+      status: 'FAILED',
+      failureReason: execErr?.message || String(execErr),
     });
-
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new Error(`OpenAI API failed: ${res.statusText} - ${errText}`);
-    }
-
-    const data = await res.json();
-    const choice = data.choices?.[0];
-    const msg = choice?.message || {};
-    result = typeof msg.content === 'string' ? msg.content : '';
-    if (options.onChunk && result) {
-      options.onChunk(result);
-    }
-    if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
-      toolCalls = normalizeProviderToolCalls(msg.tool_calls, 0);
-    }
-    finishReason = choice?.finish_reason;
-  } else if (config.provider === 'anthropic') {
-    if (!config.anthropicApiKey) {
-      throw new Error('Anthropic API Key is not configured.');
-    }
-
-    // Split system prompt from messages for Anthropic
-    const systemMessage = messages.find((m) => m.role === 'system');
-    const anthropicMessages = formatMessagesForAnthropic(messages);
-
-    const payload: any = {
-      model: config.anthropicModel,
-      messages: anthropicMessages,
-      max_tokens: options.maxTokens ?? 4096,
-      temperature: temp,
-    };
-
-    if (systemMessage) {
-      payload.system = systemMessage.content;
-    }
-
-    if (hasTools) {
-      payload.tools = convertToolsForAnthropic(options.tools!);
-    }
-
-    const res = await remoteFetchFn('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': config.anthropicApiKey,
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify(payload),
-      signal: combinedSignal,
-    });
-
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new Error(`Anthropic API failed: ${res.statusText} - ${errText}`);
-    }
-
-    const data = await res.json();
-    const blocks = Array.isArray(data.content) ? data.content : [];
-    const textParts: string[] = [];
-    const toolBlocks: any[] = [];
-    for (const block of blocks) {
-      if (block?.type === 'text' && typeof block.text === 'string') {
-        textParts.push(block.text);
-      } else if (block?.type === 'tool_use') {
-        toolBlocks.push({
-          id: block.id,
-          function: {
-            name: block.name,
-            arguments: block.input || {},
-          },
-        });
-      }
-    }
-    result = textParts.join('');
-    if (options.onChunk && result) {
-      options.onChunk(result);
-    }
-    if (toolBlocks.length > 0) {
-      toolCalls = normalizeProviderToolCalls(toolBlocks, 0);
-    }
-    finishReason = data.stop_reason;
-  } else {
-    throw new Error(`Unsupported LLM provider: ${config.provider}`);
+    throw execErr;
   }
 
   const durationMs = Date.now() - startTime;
-  const resolvedModel = config.provider === 'ollama' ? config.ollamaModel : (config.provider === 'openai' ? config.openaiModel : config.anthropicModel);
+  const resolvedModel = targetModelName;
+  const computedTokensPerSec =
+    evalCount && evalDurationMs && evalDurationMs > 0
+      ? Number((evalCount / (evalDurationMs / 1000)).toFixed(2))
+      : undefined;
+
+  recordTraceMetrics(options.correlationId, {
+    model: resolvedModel,
+    modelTier: routedTier,
+    modelLoadMs: loadDurationMs ?? null,
+    modelWasResident: loadDurationMs !== undefined ? loadDurationMs < 200 : undefined,
+    promptPrefillMs: promptEvalDurationMs ?? null,
+    generationMs: evalDurationMs ?? null,
+    promptTokens: promptEvalCount,
+    generatedTokens: evalCount,
+  });
+
+  if (config.provider === 'ollama' && !options.fetchImpl) {
+    emitModelResidencyEvent({
+      phase: 'loaded',
+      model: resolvedModel,
+      agentName: options.agentName,
+      targetModel: resolvedModel,
+      durationMs: loadDurationMs ?? 0,
+      reason:
+        loadDurationMs !== undefined && loadDurationMs >= 200
+          ? `Loaded "${resolvedModel}" in ${(loadDurationMs / 1000).toFixed(1)}s`
+          : `Model "${resolvedModel}" active in RAM`,
+    });
+  }
+
+  if (useSsdInferenceCache && inferenceCacheKey && (result.length > 0 || toolCalls.length > 0)) {
+    try {
+      putSsdCacheEntry({
+        bucket: 'llm-responses',
+        key: inferenceCacheKey,
+        value: {
+          content: result,
+          toolCalls,
+          finishReason,
+          promptEvalCount,
+          evalCount,
+        },
+        ttlMs: 3_600_000,
+      });
+    } catch {}
+  }
+
   console.log('[InferenceTrace]', JSON.stringify({
     provider: config.provider,
     requestedModel: options.model || resolvedModel,
     resolvedModel,
     durationMs,
+    ttftMs,
+    promptEvalDurationMs,
+    evalDurationMs,
+    tokensPerSec: computedTokensPerSec,
     outputLength: result.length,
     toolCallCount: toolCalls.length,
     timestamp: new Date().toISOString(),
@@ -1119,6 +1531,15 @@ function combineAbortSignals(...signals: AbortSignal[]): AbortSignal {
     model: resolvedModel,
     durationMs,
     finishReason,
+    telemetry: {
+      ttftMs,
+      promptEvalCount,
+      promptEvalDurationMs,
+      evalCount,
+      evalDurationMs,
+      loadDurationMs,
+      tokensPerSec: computedTokensPerSec,
+    },
   };
 }
 

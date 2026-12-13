@@ -269,6 +269,24 @@ export function sanitizePath(filePath: string): string {
   return cleanPath;
 }
 
+export type VfsMutationListener = (conversationId: string, filePath: string) => void;
+const vfsMutationListeners = new Set<VfsMutationListener>();
+
+export function onVfsFileMutated(listener: VfsMutationListener): () => void {
+  vfsMutationListeners.add(listener);
+  return () => vfsMutationListeners.delete(listener);
+}
+
+function notifyVfsMutated(conversationId: string, filePath: string): void {
+  for (const listener of vfsMutationListeners) {
+    try {
+      listener(conversationId, filePath);
+    } catch {
+      // Never block VFS mutation on listener error
+    }
+  }
+}
+
 /**
  * Reads a file from the virtual workspace.
  */
@@ -287,6 +305,48 @@ export async function readVirtualFile(
     },
   });
   return record ? record.content : null;
+}
+
+/**
+ * Section 10: Reads multiple VFS files in ONE single batched SQLite query (eliminates N+1 queries).
+ */
+export async function readVirtualFilesBatch(
+  conversationId: string,
+  filePaths: string[]
+): Promise<Map<string, string>> {
+  const result = new Map<string, string>();
+  if (!filePaths || filePaths.length === 0) return result;
+  assertValidConversationId(conversationId);
+
+  const safePairs: Array<{ requested: string; safePath: string }> = [];
+  for (const fp of filePaths) {
+    try {
+      const safePath = sanitizePath(fp);
+      safePairs.push({ requested: fp, safePath });
+    } catch {
+      // Ignore unsafe requested paths in batch read
+    }
+  }
+  if (safePairs.length === 0) return result;
+
+  const uniqueSafePaths = Array.from(new Set(safePairs.map((p) => p.safePath)));
+  const rows = await prisma.virtualFile.findMany({
+    where: {
+      conversationId,
+      filePath: { in: uniqueSafePaths },
+    },
+    select: { filePath: true, content: true },
+  });
+
+  const bySafe = new Map(rows.map((r) => [r.filePath, r.content]));
+  for (const pair of safePairs) {
+    const content = bySafe.get(pair.safePath);
+    if (content !== undefined) {
+      result.set(pair.requested, content);
+      result.set(pair.safePath, content);
+    }
+  }
+  return result;
 }
 
 /**
@@ -323,6 +383,7 @@ export async function writeVirtualFile(
     } catch (diskErr) {
       console.error(`Failed instant disk write for ${safePath}:`, diskErr);
     }
+    notifyVfsMutated(conversationId, safePath);
   } finally {
     release();
   }
@@ -426,6 +487,7 @@ export async function applyDiff(
     } catch (diskErr) {
       console.error(`Failed instant disk write for diff on ${safePath}:`, diskErr);
     }
+    notifyVfsMutated(conversationId, safePath);
   } finally {
     release();
   }
@@ -674,6 +736,7 @@ export async function deleteVirtualFile(
     } catch (diskErr) {
       console.error(`Failed instant disk delete for ${safePath}:`, diskErr);
     }
+    notifyVfsMutated(conversationId, safePath);
 
     return true;
   } finally {

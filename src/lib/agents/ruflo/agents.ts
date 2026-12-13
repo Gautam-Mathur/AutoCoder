@@ -10,6 +10,8 @@ import * as Debugger from './registry/Debugger';
 import * as Security from './registry/Security';
 import * as Reviewer from './registry/Reviewer';
 
+export type ModelTier = '7B' | '14B' | '30B' | null;
+
 export interface AgentDef {
   name: string;
   temperature: number;
@@ -19,18 +21,19 @@ export interface AgentDef {
   getContext?: (ledger: any, targetFile?: string) => Promise<string>;
   tools: string[];
   model?: string;
+  modelTier?: ModelTier;
 }
 
 export const AGENT_DEFS: Record<string, AgentDef> = {
-  Queen:       { ...Queen, tools: [] },
-  Planner:     { ...Planner, tools: [] },
-  Architect:   { ...Architect, tools: [] },
-  System:      { ...System, tools: [] },
-  Designer:    { ...Designer, tools: [] },
-  Blueprinter: { ...Blueprinter, tools: [] },
-  Coder:       { ...Coder, tools: Coder.allowedTools },
-  Tester:      { ...Tester, tools: [] },
-  Debugger:    { ...Debugger, tools: Debugger.allowedTools },
-  Security:    { ...Security, tools: [] },
-  Reviewer:    { ...Reviewer, tools: [] },
+  Queen:       { ...Queen, tools: [], modelTier: '7B' },
+  Planner:     { ...Planner, tools: [], modelTier: '7B' },
+  Architect:   { ...Architect, tools: [], modelTier: '14B' },
+  System:      { ...System, tools: [], modelTier: '14B' },
+  Designer:    { ...Designer, tools: [], modelTier: '14B' },
+  Blueprinter: { ...Blueprinter, tools: [], modelTier: '14B' },
+  Coder:       { ...Coder, tools: Coder.allowedTools, modelTier: '30B' },
+  Tester:      { ...Tester, tools: [], modelTier: null },
+  Debugger:    { ...Debugger, tools: Debugger.allowedTools, modelTier: '14B' },
+  Security:    { ...Security, tools: [], modelTier: '7B' },
+  Reviewer:    { ...Reviewer, tools: [], modelTier: '7B' },
 };

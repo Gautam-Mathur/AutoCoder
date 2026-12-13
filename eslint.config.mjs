@@ -12,6 +12,14 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // Runtime generated workspaces, memory indexes, scratch, and legacy artifacts:
+    "projects/**",
+    "agent-memory/**",
+    "generated projects/**",
+    "autocoder-project-*/**",
+    "module/**",
+    "scratch/**",
+    "src/generated/**",
   ]),
 ]);
 

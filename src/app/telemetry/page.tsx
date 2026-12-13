@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect } from 'react';
 import { useApp } from '@/context/AppContext';
+import { AgentModelBadge, AgentModelRoutingTable } from '@/components/AgentModelBadge';
 import {
   BarChart2,
   TrendingUp,
@@ -33,8 +34,46 @@ interface TelemetryData {
   toolFrequency: Array<{ tool: string; count: number }>;
 }
 
+interface RuntimePerfData {
+  telemetry?: {
+    cacheHitRate?: number;
+    cacheHits: number;
+    cacheMisses: number;
+    percentiles?: {
+      ttftMs?: { p50?: number; p95?: number };
+      contextCompilationMs?: { p50?: number };
+      tokensPerSec?: { p50?: number };
+    };
+    hardware?: {
+      ramAvailableMb?: number;
+      swapUsedMb?: number;
+    };
+  };
+  modelRuntime?: {
+    loadedModels?: string[];
+    activeModel?: string | null;
+  };
+  config?: {
+    maxRamBudgetMb?: number;
+    gpuVramBudgetMb?: number;
+    ssdCacheMaxMb?: number;
+    ollamaNumThread?: number;
+    ollamaNumBatch?: number;
+  };
+  ssdCache?: {
+    usedMb?: number;
+    maxMb?: number;
+    usageRatio?: number;
+    entryCount?: number;
+    hitCount?: number;
+    missCount?: number;
+    hitRate?: number;
+    evictedCount?: number;
+  };
+}
+
 export default function TelemetryDashboard() {
-  const { activeId, setActiveId, setActiveTitle } = useApp();
+  const { activeId, setActiveId, setActiveTitle, agentModels } = useApp();
   const [logsList, setLogsList] = useState<LogRecord[]>([]);
   const [telemetry, setTelemetry] = useState<TelemetryData | null>(null);
   const [conversationsList, setConversationsList] = useState<any[]>([]);
@@ -46,6 +85,7 @@ export default function TelemetryDashboard() {
   const [pipelineStatus, setPipelineStatus] = useState<string>('Idle');
   const [currentStage, setCurrentStage] = useState<string>('Queen');
   const [selectedLog, setSelectedLog] = useState<any | null>(null);
+  const [runtimePerf, setRuntimePerf] = useState<RuntimePerfData | null>(null);
   const [telemetrySubTab, setTelemetrySubTab] = useState<'inflow' | 'thought' | 'outflow' | 'orchestration' | 'schema' | 'ledger' | 'memory'>('inflow');
 
   const categorizeLog = (log: LogRecord): string => {
@@ -94,6 +134,13 @@ export default function TelemetryDashboard() {
   }, []);
 
   const fetchTelemetryAndLogs = async () => {
+    fetch('/api/performance')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((p) => {
+        if (p) setRuntimePerf(p);
+      })
+      .catch(() => {});
+
     if (!activeId) {
       setLoading(false);
       setLogsList([]);
@@ -180,6 +227,12 @@ export default function TelemetryDashboard() {
         if (telRes.ok) {
           const telData = await telRes.json();
           setTelemetry(telData);
+        }
+
+        const perfRes = await fetch('/api/performance');
+        if (perfRes.ok) {
+          const perfData = await perfRes.json();
+          setRuntimePerf(perfData);
         }
       } catch (e) {
         console.error('Telemetry polling error:', e);
@@ -318,7 +371,10 @@ export default function TelemetryDashboard() {
               <div className="text-sm font-bold text-on-surface flex items-center gap-1.5 mt-0.5">
                 <span>{pipelineStatus === 'Active' ? 'Executing Stages...' : pipelineStatus}</span>
                 {pipelineStatus === 'Active' && (
-                  <span className="text-xs text-slate-400 font-normal">({currentStage} stage active)</span>
+                  <span className="text-xs text-slate-400 font-normal flex items-center gap-1.5">
+                    ({currentStage} stage active)
+                    <AgentModelBadge assignment={agentModels[currentStage]} compact />
+                  </span>
                 )}
               </div>
             </div>
@@ -339,6 +395,75 @@ export default function TelemetryDashboard() {
           </div>
         </div>
       )}
+
+      {/* Live Inference, Cache & Residency Performance Telemetry */}
+      {runtimePerf?.telemetry && (
+        <div className="bg-slate-900 border border-slate-700 rounded-lg p-4 grid grid-cols-2 md:grid-cols-6 gap-3 font-mono">
+          <div className="bg-slate-950/70 border border-slate-800 rounded p-2.5">
+            <div className="text-[9px] text-slate-500 uppercase font-bold">TTFT p50 / p95</div>
+            <div className="text-xs text-cyan-300 font-bold mt-1">
+              {runtimePerf.telemetry.percentiles?.ttftMs?.p50 ?? '—'}ms / {runtimePerf.telemetry.percentiles?.ttftMs?.p95 ?? '—'}ms
+            </div>
+          </div>
+          <div className="bg-slate-950/70 border border-slate-800 rounded p-2.5">
+            <div className="text-[9px] text-slate-500 uppercase font-bold">Context Build p50</div>
+            <div className="text-xs text-indigo-300 font-bold mt-1">
+              {runtimePerf.telemetry.percentiles?.contextCompilationMs?.p50 ?? '—'}ms
+            </div>
+          </div>
+          <div className="bg-slate-950/70 border border-slate-800 rounded p-2.5">
+            <div className="text-[9px] text-slate-500 uppercase font-bold">Cache Hit Rate</div>
+            <div className="text-xs text-emerald-400 font-bold mt-1">
+              {Math.round((runtimePerf.telemetry.cacheHitRate || 0) * 100)}% ({runtimePerf.telemetry.cacheHits}/{runtimePerf.telemetry.cacheHits + runtimePerf.telemetry.cacheMisses})
+            </div>
+          </div>
+          <div className="bg-slate-950/70 border border-slate-800 rounded p-2.5">
+            <div className="text-[9px] text-slate-500 uppercase font-bold">Tokens/Sec p50</div>
+            <div className="text-xs text-amber-300 font-bold mt-1">
+              {runtimePerf.telemetry.percentiles?.tokensPerSec?.p50 ?? '—'} tok/s
+            </div>
+          </div>
+          <div className="bg-slate-950/70 border border-slate-800 rounded p-2.5">
+            <div className="text-[9px] text-slate-500 uppercase font-bold">Resident Model</div>
+            <div className="text-xs text-slate-200 font-bold mt-1 truncate">
+              {runtimePerf.modelRuntime?.loadedModels?.join(', ') || runtimePerf.modelRuntime?.activeModel || 'None'}
+            </div>
+          </div>
+          <div className="bg-slate-950/70 border border-slate-800 rounded p-2.5">
+            <div className="text-[9px] text-slate-500 uppercase font-bold">RAM Cap / Free / iGPU</div>
+            <div className="text-xs text-slate-300 font-bold mt-1">
+              {Math.round((runtimePerf.config?.maxRamBudgetMb ?? 20480) / 1024)}GB cap / {runtimePerf.telemetry.hardware?.ramAvailableMb ?? '—'}MB · {runtimePerf.config?.gpuVramBudgetMb ?? 1024}MB iGPU
+            </div>
+          </div>
+          {runtimePerf.ssdCache && (
+            <div className="col-span-2 md:col-span-6 bg-slate-950/70 border border-slate-800 rounded p-2.5 flex flex-wrap items-center justify-between gap-3 text-[11px]">
+              <div className="flex items-center gap-2">
+                <span className="text-[9px] text-slate-400 uppercase font-bold">Fixed SSD Cache Pool:</span>
+                <span className="text-emerald-300 font-bold">
+                  {runtimePerf.ssdCache.usedMb ?? 0}MB / {runtimePerf.ssdCache.maxMb ?? 5120}MB
+                </span>
+                <span className="text-slate-400">
+                  ({Math.round((runtimePerf.ssdCache.usageRatio ?? 0) * 100)}% used · {runtimePerf.ssdCache.entryCount ?? 0} entries)
+                </span>
+              </div>
+              <div className="flex items-center gap-3 text-[10px]">
+                <span className="text-cyan-300">
+                  L2 Hit Rate: {Math.round((runtimePerf.ssdCache.hitRate ?? 0) * 100)}% ({runtimePerf.ssdCache.hitCount ?? 0} hits)
+                </span>
+                <span className="text-slate-400">
+                  Evictions: {runtimePerf.ssdCache.evictedCount ?? 0}
+                </span>
+                <span className="text-indigo-300">
+                  CPU Threads: {runtimePerf.config?.ollamaNumThread ?? 8} · Batch: {runtimePerf.config?.ollamaNumBatch ?? 512}
+                </span>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Agent-to-Model Routing Overview */}
+      <AgentModelRoutingTable agentModels={agentModels} />
 
       {/* Bento Grid: Charts */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">

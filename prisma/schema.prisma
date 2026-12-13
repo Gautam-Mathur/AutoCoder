@@ -731,9 +731,15 @@ model MeetingDecisionRecord {
   decision           String
   supportingEvidence String        @default("")
   associatedFiles    String        @default("[]") // JSON array of file paths
-  importanceLevel    String        @default("LEVEL_2_CROSS_FUNCTIONAL") // "LEVEL_1_ROUTINE" | "LEVEL_2_CROSS_FUNCTIONAL" | "LEVEL_3_COLLECTIVE"
-  relatedArtifact    String?
-  status             String        @default("PROPOSED") // "PROPOSED" | "UNDER_DISCUSSION" | "ACCEPTED" | "REJECTED" | "DEFERRED"
+  importanceLevel     String        @default("LEVEL_2_CROSS_FUNCTIONAL") // "LEVEL_1_ROUTINE" | "LEVEL_2_CROSS_FUNCTIONAL" | "LEVEL_3_COLLECTIVE"
+  relatedArtifact     String?
+  decisionCode        String?
+  version             Int           @default(1)
+  issueIdsJson        String        @default("[]")
+  affectedReqsJson    String        @default("[]")
+  revisionHistoryJson String        @default("[]")
+  responsibleAgent    String?
+  status              String        @default("PROPOSED") // "PROPOSED" | "UNDER_DISCUSSION" | "ACCEPTED" | "REJECTED" | "DEFERRED"
   proposedBy         String
   createdAt          DateTime      @default(now())
   updatedAt          DateTime      @updatedAt
@@ -899,26 +905,130 @@ model ArtifactRevision {
 }
 
 model RequirementTraceItem {
-  id                   String   @id @default(uuid())
-  conversationId       String
-  pipelineRunId        String?
-  reqCode              String   // e.g. "R-01", "R-02"
-  originalRequirement  String
-  interpretation       String
-  priority             String   @default("HIGH") // "CRITICAL" | "HIGH" | "MEDIUM" | "LOW"
-  category             String   @default("EXPLICIT_USER") // "EXPLICIT_USER" | "NECESSARY_TECHNICAL" | "OPTIONAL_ENHANCEMENT" | "ASSUMPTION" | "RECOMMENDATION"
-  acceptanceCriteria   String   @default("")
-  relatedDecisionsJson String   @default("[]")
-  relatedArtifactsJson String   @default("[]")
-  responsibleAgent     String   @default("Queen")
-  verificationMethod   String   @default("Contract + Runtime Test")
-  status               String   @default("NOT_ANALYSED") // "NOT_ANALYSED" | "UNDER_DISCUSSION" | "APPROVED" | "IMPLEMENTED" | "VERIFIED" | "FAILED" | "DEFERRED"
-  complianceNotes      String?
-  createdAt            DateTime @default(now())
-  updatedAt            DateTime @updatedAt
+  id                         String   @id @default(uuid())
+  conversationId             String
+  pipelineRunId              String?
+  reqCode                    String   // e.g. "R-01", "R-02"
+  originalSource             String   @default("USER_PROMPT") // LATEST_USER_INSTRUCTION | USER_PROMPT | QUEEN_DECISION | REQUIREMENTS_ARTIFACT | PLAN_ARTIFACT | ARCHITECTURE_CONTRACT | AGENT_RECOMMENDATION
+  originalRequirement        String
+  interpretation             String
+  normalizedInterpretation   String   @default("")
+  priority                   String   @default("HIGH") // "CRITICAL" | "HIGH" | "MEDIUM" | "LOW"
+  category                   String   @default("EXPLICIT_USER") // "EXPLICIT" | "DERIVED" | "ASSUMPTION" | "RECOMMENDATION" | "OPTIONAL" | "DEFERRED" (plus legacy aliases)
+  acceptanceCriteria         String   @default("")
+  relatedDecisionsJson       String   @default("[]")
+  relatedArtifactsJson       String   @default("[]")
+  responsibleAgent           String   @default("Queen")
+  verificationMethod         String   @default("Contract + Runtime Test")
+  status                     String   @default("NOT_ANALYSED") // "NOT_ANALYSED" | "UNDER_DISCUSSION" | "APPROVED" | "IMPLEMENTED" | "VERIFIED" | "FAILED" | "DEFERRED"
+  version                    Int      @default(1)
+  isLocked                   Boolean  @default(false)
+  versionHistoryJson         String   @default("[]")
+  complianceNotes            String?
+  createdAt                  DateTime @default(now())
+  updatedAt                  DateTime @updatedAt
 
   @@unique([conversationId, reqCode])
   @@index([conversationId, status])
+}
+
+model RequirementChangeRecord {
+  id                    String   @id @default(uuid())
+  conversationId        String
+  reqCode               String
+  previousVersion       Int
+  newVersion            Int
+  existingRequirement   String
+  proposedChange        String
+  reason                String
+  originatingActor      String
+  impactedArtifactsJson String   @default("[]")
+  impactedStagesJson    String   @default("[]")
+  queenDecision         String   // "APPROVED" | "REJECTED" | "DEFERRED"
+  decisionRationale     String   @default("")
+  createdAt             DateTime @default(now())
+
+  @@index([conversationId, reqCode])
+}
+
+model CanonicalArtifactEntry {
+  id                 String   @id @default(uuid())
+  conversationId     String
+  pipelineRunId      String?
+  filePath           String
+  artifactId         String
+  artifactType       String   // "spec" | "source" | "schema" | "config" | "test" | "style" | "doc"
+  responsibleModule  String
+  sharedOwnersJson   String   @default("[]")
+  responsibleAgent   String
+  artifactVersion    Int      @default(1)
+  creationStatus     String   @default("PLANNED") // "PLANNED" | "SPECIFIED" | "CREATED" | "MODIFIED" | "VERIFIED" | "DEPRECATED"
+  classification     String   @default("REQUIRED") // "REQUIRED" | "OPTIONAL"
+  dependenciesJson   String   @default("[]")
+  currentLocation    String
+  validationStatus   String   @default("PENDING") // "PENDING" | "VALID" | "INVALID"
+  contentHash        String?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  @@unique([conversationId, filePath])
+  @@index([conversationId, creationStatus])
+}
+
+model ValidationFindingRecord {
+  id                   String   @id @default(uuid())
+  conversationId       String
+  pipelineRunId        String?
+  stageName            String
+  artifactName         String
+  artifactVersion      Int      @default(1)
+  findingCode          String
+  classification       String   // EXPLICIT_REQUIREMENT_VIOLATION | STAGE_CONTRACT_VIOLATION | TECHNICAL_INFEASIBILITY | DEPENDENCY_GAP | ARTIFACT_INCONSISTENCY | SECURITY_RISK | RECOMMENDATION | UNSUPPORTED_ASSUMPTION
+  requirementOrRule    String
+  exactSource          String
+  evidenceLocation     String
+  expectedCondition    String
+  actualCondition      String
+  impact               String
+  responsibleAgent     String
+  requiredCorrection   String
+  acceptanceCriteria   String
+  isMandatory          Boolean  @default(true)
+  waivedAsFalsePositive Boolean @default(false)
+  waiverReason         String?
+  resolved             Boolean  @default(false)
+  createdAt            DateTime @default(now())
+
+  @@index([conversationId, stageName, artifactName, artifactVersion])
+}
+
+model RepairPacketRecord {
+  id                      String   @id @default(uuid())
+  conversationId          String
+  pipelineRunId           String?
+  stageName               String
+  failureId               String
+  failureCategory         String   // SOURCE_REQUIREMENT_CONFLICT | AGENT_OUTPUT_OMISSION | PARSER_FAILURE | SCHEMA_VALIDATION_FAILURE | FILE_MANIFEST_MISMATCH | ARTIFACT_VERSION_MISMATCH | CONTEXT_INJECTION_FAILURE | DEPENDENCY_MISMATCH | VALIDATOR_FALSE_POSITIVE | TOOL_EXECUTION_FAILURE
+  originalArtifactVersion Int      @default(1)
+  newArtifactVersion      Int?
+  exactValidationError    String
+  evidenceLocation        String
+  expectedCondition       String
+  actualCondition         String
+  rootCauseDiagnosis      String
+  responsibleComponent    String
+  requiredCorrection      String
+  acceptedDecisionsJson   String   @default("[]")
+  relevantReqsJson        String   @default("[]")
+  regressionConstraints   String   @default("")
+  acceptanceCriteria      String   @default("")
+  retryAttempt            Int      @default(1)
+  actionTaken             String?
+  validationResult        String?  // "PASSED" | "FAILED" | "ESCALATED_TO_QUEEN" | "BLOCKED_UNCHANGED"
+  unchangedArtifactBlocked Boolean @default(false)
+  createdAt               DateTime @default(now())
+
+  @@index([conversationId, stageName])
 }
 
 model CollaborationIssue {
@@ -941,8 +1051,10 @@ model CollaborationIssue {
   originatingAgent       String
   responsibleOwner       String?
   participatingAgentsJson String  @default("[]")
-  contributionsJson      String   @default("[]") // Array of { author, type, text, evidence, evidenceStatus, confidence, alternatives, createdAt }
-  decisionSummary        String?
+  contributionsJson       String   @default("[]") // Array of { author, type, text, evidence, evidenceStatus, confidence, alternatives, createdAt }
+  acknowledgementsJson    String   @default("[]") // Array of { author, acknowledgedAt }
+  suppressedRepeats       Int      @default(0)
+  decisionSummary         String?
   decisionRationale      String?
   queenResolvedBy        String?
   relatedReqIdsJson      String   @default("[]")

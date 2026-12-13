@@ -3,7 +3,7 @@ import { getStageContract } from './contracts/registry';
 import { ProjectContract } from './contracts';
 import { extractProjectContract, validateProjectContract, validateArchitectureArtifact } from './spec-contract';
 import { extractDependencyInterfaceAST } from './source-analysis';
-import { readVirtualFile } from './vfs';
+import { readVirtualFile, readVirtualFilesBatch } from './vfs';
 
 export const VFS_OUTPUT_MAP: Record<string, string> = {
   Queen: 'plan.md',
@@ -60,11 +60,12 @@ export async function buildArtifactContext(
 
   if (requiredArtifacts.length === 0) return '';
 
+  const batch = await readVirtualFilesBatch(conversationId, requiredArtifacts);
   let context = '';
   const missing: string[] = [];
 
   for (const artifactPath of requiredArtifacts) {
-    const content = await readVirtualFile(conversationId, artifactPath);
+    const content = batch.get(artifactPath);
     if (content && content.trim()) {
       context += `=== ARTIFACT: ${artifactPath} ===\n${content.trim()}\n=== END ARTIFACT: ${artifactPath} ===\n\n`;
     } else {
@@ -200,13 +201,19 @@ export async function buildCoderContext(
   const fileName = fileMatch ? fileMatch[1].trim().replace(/[*`'"]/g, '').split(/\s*[(\[{]/)[0].trim() : 'unknown';
   let context = `TARGET FILE: ${fileName}\n\n`;
 
-  const uiSpec = await readVirtualFile(conversationId, 'ui_spec.md');
+  const specsNeeded = parseSpecsRequired(blueprintSection);
+  const pathsToBatch = Array.from(
+    new Set(['ui_spec.md', 'backend_spec.md', 'architecture.md', 'plan.md', ...specsNeeded.map((s) => s.file)])
+  );
+  const batch = await readVirtualFilesBatch(conversationId, pathsToBatch);
+
+  const uiSpec = batch.get('ui_spec.md');
   if (uiSpec) {
     const dsSection = extractMdSection(uiSpec, 'Design System');
     if (dsSection) context += `=== DESIGN SYSTEM ===\n${dsSection}\n\n`;
   }
 
-  const backendSpec = await readVirtualFile(conversationId, 'backend_spec.md');
+  const backendSpec = batch.get('backend_spec.md');
   if (backendSpec) {
     const apiSection = extractMdSection(backendSpec, 'API Endpoints');
     if (apiSection) context += `=== API ENDPOINTS ===\n${apiSection}\n\n`;
@@ -222,8 +229,8 @@ export async function buildCoderContext(
     if (compSection) context += `=== COMPONENT PROP CONTRACTS (USE EXACT PROP NAMES) ===\n${compSection}\n\n`;
   }
 
-  const archSpec = await readVirtualFile(conversationId, 'architecture.md');
-  const planSpec = await readVirtualFile(conversationId, 'plan.md');
+  const archSpec = batch.get('architecture.md');
+  const planSpec = batch.get('plan.md');
 
   if (planSpec) {
     const projGoal = extractMdSection(planSpec, 'Project Goal');
@@ -242,11 +249,12 @@ export async function buildCoderContext(
 
   if (dependencyInterfaces) context += `=== DEPENDENCY INTERFACES ===\n${dependencyInterfaces}\n\n`;
 
-  const specsNeeded = parseSpecsRequired(blueprintSection);
   if (specsNeeded.length > 0) {
     context += `=== REFERENCED SPECS ===\n`;
     for (const spec of specsNeeded) {
-      const sectionText = await extractSection(conversationId, spec.file, spec.section);
+      const fullContent = batch.get(spec.file) || '';
+      const section = extractMdSection(fullContent, spec.section);
+      const sectionText = section || `[Section "${spec.section}" not found in ${spec.file}]`;
       context += `--- [${spec.file}#${spec.section}] ---\n${sectionText}\n\n`;
     }
   }

@@ -1,6 +1,9 @@
 import path from 'path';
 import ts from 'typescript';
 import { stripRawToolCallMarkup } from './tool-loop';
+import { extractLiveStreamingCode } from './contracts/incremental-patcher-core';
+
+export { extractLiveStreamingCode };
 
 /**
  * Strips outer markdown fences and anchors stage output on the expected first markdown header.
@@ -222,41 +225,4 @@ export function sanitizeCoderOutputForFile(raw: string, filePath?: string): stri
 
   const cleaned = stripRawToolCallMarkup(text);
   return cleaned.trim();
-}
-
-/**
- * Real-time stream extractor: unpacks pure source code as it streams character-by-character,
- * dynamically stripping XML tool invocation envelopes and markdown fences.
- */
-export function extractLiveStreamingCode(raw: string): string {
-  if (!raw) return '';
-
-  const paramMatches = [...raw.matchAll(/<parameter(?:=|\s+name=)["']?(?:content|new_content|code|file_content)["']?>\r?\n?([\s\S]*)/gi)];
-  if (paramMatches.length > 0) {
-    let content = paramMatches[paramMatches.length - 1][1];
-    content = content.replace(/<\/parameter>[\s\S]*$/i, '');
-    return content;
-  }
-
-  const jsonContentMatches = [...raw.matchAll(/"(?:content|new_content|code|file_content)"\s*:\s*"([\s\S]*)/gi)];
-  if (jsonContentMatches.length > 0) {
-    let jsonStr = jsonContentMatches[jsonContentMatches.length - 1][1];
-    jsonStr = jsonStr.replace(/"\s*,?\s*"[^"]+"\s*:[\s\S]*$/i, '');
-    jsonStr = jsonStr.replace(/"\s*\}[\s\S]*$/i, '');
-    jsonStr = jsonStr.replace(/\\n/g, '\n').replace(/\\t/g, '\t').replace(/\\"/g, '"');
-    return jsonStr;
-  }
-
-  const fenceMatches = [...raw.matchAll(/```[a-zA-Z0-9_\-+.]*\r?\n([\s\S]*)/gi)];
-  if (fenceMatches.length > 0) {
-    let content = fenceMatches[fenceMatches.length - 1][1];
-    content = content.replace(/\r?\n```[\s\S]*$/, '');
-    return content;
-  }
-
-  if (/^\s*<(?:function|tool_call)/i.test(raw)) {
-    return '';
-  }
-
-  return raw;
 }

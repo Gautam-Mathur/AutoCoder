@@ -16,6 +16,7 @@ import {
 import { CheckStatus } from './security-gate';
 import { parseDebuggerOutput } from './contracts/schemas/debugger';
 import { readVirtualFile, listVirtualFiles } from './vfs';
+import { markMemoryStaleBySource, writeMemoryRecord } from './memory-storage';
 import { parseHtmlDocument } from './dom-contract-validator';
 import { resolveModule, parseTsConfigOptions } from './module-resolver';
 
@@ -1083,6 +1084,13 @@ export async function coordinateRepair(params: CoordinateRepairParams): Promise<
     }
 
     if (isPass) {
+      try {
+        markMemoryStaleBySource({
+          conversationId,
+          sourceId: 'latest-tester-failure',
+          reason: `Resolved by passing VerificationRun on cycle ${cycle}.`,
+        });
+      } catch {}
       emit({
         type: 'AGENT_LOG',
         agent: 'Tester',
@@ -1105,6 +1113,27 @@ export async function coordinateRepair(params: CoordinateRepairParams): Promise<
     // 2. Normalize failures and capture active workspace revision
     const normalizedFailures = normalizeFailures(testerResult.content || '');
     const beforeVersion = await computeWorkspaceFingerprint(conversationId);
+    try {
+      const failureBody = normalizedFailures
+        .slice(0, 12)
+        .map((f) => `- [${f.id}] (${f.affectedFiles.join(', ') || 'workspace'}): ${f.message}`)
+        .join('\n');
+      writeMemoryRecord({
+        conversationId,
+        pipelineRunId,
+        namespace: 'finding',
+        key: 'latest-tester-failure',
+        title: `Tester Verification Failures (Cycle ${cycle})`,
+        content: failureBody || (testerResult.content || '').slice(0, 1500),
+        sourceKind: 'ARTIFACT',
+        sourceId: 'latest-tester-failure',
+        sourceHash: beforeVersion,
+        stageName: 'Tester',
+        authorityLevel: 'AUTHORITATIVE_REF',
+        tags: ['finding', 'tester', 'verification'],
+        actor: 'SYSTEM_SYNC',
+      });
+    } catch {}
 
     // Evaluate trajectory (Oscillation -> Diminishing Returns -> Budget Cap)
     const currentFingerprint = computeDiagnosticFingerprint(

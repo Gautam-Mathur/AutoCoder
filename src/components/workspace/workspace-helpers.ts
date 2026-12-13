@@ -13,38 +13,25 @@ export interface CoderFileProgress {
   completedFiles?: string[];
 }
 
-export function extractLiveStreamingCode(raw: string): string {
-  if (!raw) return '';
-
-  const paramMatches = [...raw.matchAll(/<parameter(?:=|\s+name=)["']?(?:content|new_content|code|file_content)["']?>\r?\n?([\s\S]*)/gi)];
-  if (paramMatches.length > 0) {
-    let content = paramMatches[paramMatches.length - 1][1];
-    content = content.replace(/<\/parameter>[\s\S]*$/i, '');
-    return content;
-  }
-
-  const jsonContentMatches = [...raw.matchAll(/"(?:content|new_content|code|file_content)"\s*:\s*"([\s\S]*)/gi)];
-  if (jsonContentMatches.length > 0) {
-    let jsonStr = jsonContentMatches[jsonContentMatches.length - 1][1];
-    jsonStr = jsonStr.replace(/"\s*,?\s*"[^"]+"\s*:[\s\S]*$/i, '');
-    jsonStr = jsonStr.replace(/"\s*\}[\s\S]*$/i, '');
-    jsonStr = jsonStr.replace(/\\n/g, '\n').replace(/\\t/g, '\t').replace(/\\"/g, '"');
-    return jsonStr;
-  }
-
-  const fenceMatches = [...raw.matchAll(/```[a-zA-Z0-9_\-+.]*\r?\n([\s\S]*)/gi)];
-  if (fenceMatches.length > 0) {
-    let content = fenceMatches[fenceMatches.length - 1][1];
-    content = content.replace(/\r?\n```[\s\S]*$/, '');
-    return content;
-  }
-
-  if (/^\s*<(?:function|tool_call)/i.test(raw)) {
-    return '';
-  }
-
-  return raw;
+export interface InflowToolActivity {
+  toolName: string;
+  targetPath?: string;
+  status: 'running' | 'completed' | 'failed';
+  isInflow: boolean;
+  durationMs?: number;
 }
+
+export interface ModelResidencyStatus {
+  phase: 'unloading' | 'unloaded' | 'evict_failed' | 'loading' | 'loaded';
+  model: string;
+  targetModel?: string;
+  agentName?: string;
+  durationMs?: number;
+  residentModels?: string[];
+  reason?: string;
+}
+
+export { extractLiveStreamingCode } from '@/lib/agents/ruflo/contracts/incremental-patcher-core';
 
 export const buildFileTree = (fileList: string[]): FileNode => {
   const root: FileNode = { name: 'Root', path: '', isDirectory: true, children: [] };

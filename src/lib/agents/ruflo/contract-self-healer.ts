@@ -532,6 +532,26 @@ function repairBlueprintDocument(content: string): { content: string; fixes: str
   return { content: updated, fixes };
 }
 
+function repairSystemDocument(content: string): { content: string; fixes: string[] } {
+  const fixes: string[] = [];
+  let updated = content;
+  const middlewareMatch = updated.match(/(###\s*Middleware[\s\S]*)$/i);
+  if (middlewareMatch) {
+    const mwSection = middlewareMatch[1];
+    const hasDefinedMiddleware =
+      /\*\*[A-Za-z0-9_]*Middleware\*\*/i.test(mwSection) ||
+      /-\s*(?:Purpose|Applies To):/i.test(mwSection);
+    if (hasDefinedMiddleware && /^No middleware required(?:\s+for this project)?\.?\s*$/im.test(mwSection)) {
+      const cleanedMw = mwSection
+        .replace(/^(?:\r?\n)*No middleware required(?:\s+for this project)?\.?\s*$/gim, '')
+        .trimEnd();
+      updated = `${updated.slice(0, middlewareMatch.index)}${cleanedMw}\n`;
+      fixes.push('Removed contradictory "No middleware required" boilerplate from System Middleware section');
+    }
+  }
+  return { content: updated, fixes };
+}
+
 /**
  * Attempts safe, deterministic repairs on a generated contract document before
  * spending another LLM retry. Re-validation must still be performed by the caller.
@@ -572,6 +592,10 @@ export function attemptDeterministicDocumentRepair(params: {
     const bpRepair = repairBlueprintDocument(current);
     current = bpRepair.content;
     allFixes.push(...bpRepair.fixes);
+  } else if (stageName === 'System') {
+    const sysRepair = repairSystemDocument(current);
+    current = sysRepair.content;
+    allFixes.push(...sysRepair.fixes);
   }
 
   return {

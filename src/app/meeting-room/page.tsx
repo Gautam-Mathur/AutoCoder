@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useApp } from '@/context/AppContext';
+import { AgentModelBadge } from '@/components/AgentModelBadge';
 import {
   Archive,
   AlertTriangle,
@@ -95,7 +96,7 @@ function safeJsonArray(raw: string | undefined | null): string[] {
 }
 
 export default function MeetingRoomPage() {
-  const { activeId } = useApp();
+  const { activeId, agentModels } = useApp();
   const [enabled, setEnabled] = useState(true);
   const [rooms, setRooms] = useState<RoomSummary[]>([]);
   const [conversations, setConversations] = useState<any[]>([]);
@@ -105,7 +106,8 @@ export default function MeetingRoomPage() {
   const [workspaceCollab, setWorkspaceCollab] = useState<any>(null);
   const [projectFiles, setProjectFiles] = useState<string[]>([]);
   const [governance, setGovernance] = useState<any>(null);
-  const [activeTab, setActiveTab] = useState<'discussion' | 'workspace' | 'decisions' | 'governance'>('discussion');
+  const [perfTelemetry, setPerfTelemetry] = useState<any>(null);
+  const [activeTab, setActiveTab] = useState<'discussion' | 'workspace' | 'decisions' | 'governance' | 'performance'>('discussion');
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
   const [selectedAgentDetail, setSelectedAgentDetail] = useState<AgentDirectoryItem | null>(null);
 
@@ -129,6 +131,16 @@ export default function MeetingRoomPage() {
   const [decisionText, setDecisionText] = useState('');
 
   const sseRef = useRef<EventSource | null>(null);
+  const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const fetchPerformanceMetrics = useCallback(async () => {
+    try {
+      const res = await fetch('/api/performance');
+      if (res.ok) {
+        setPerfTelemetry(await res.json());
+      }
+    } catch {}
+  }, []);
 
   const fetchRoomsList = useCallback(async () => {
     try {
@@ -184,12 +196,20 @@ export default function MeetingRoomPage() {
     const es = new EventSource(`/api/meeting-room/${selectedRoomId}/stream`);
     sseRef.current = es;
     es.onmessage = () => {
-      fetchRoomDetail(selectedRoomId);
+      // Section 11 & 12: Coalesce rapid SSE burst events (300ms debounce) instead of redundant API storms
+      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
+      refreshTimerRef.current = setTimeout(() => {
+        fetchRoomDetail(selectedRoomId);
+        if (activeTab === 'performance') {
+          fetchPerformanceMetrics();
+        }
+      }, 300);
     };
     return () => {
+      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
       es.close();
     };
-  }, [selectedRoomId, fetchRoomDetail]);
+  }, [selectedRoomId, fetchRoomDetail, activeTab, fetchPerformanceMetrics]);
 
   const handleOpenRoomForProject = async () => {
     if (!createForConvId) return;
@@ -583,6 +603,19 @@ export default function MeetingRoomPage() {
               >
                 <Sparkles className="w-3.5 h-3.5" /> Issues, Briefs & Outflows ({governance?.issues?.length || 0})
               </button>
+              <button
+                onClick={() => {
+                  setActiveTab('performance');
+                  fetchPerformanceMetrics();
+                }}
+                className={`py-2.5 border-b-2 font-semibold flex items-center gap-1.5 ${
+                  activeTab === 'performance'
+                    ? 'border-electric-indigo text-white'
+                    : 'border-transparent text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <RefreshCw className="w-3.5 h-3.5" /> Runtime Performance
+              </button>
             </div>
 
             {errorBanner && (
@@ -933,12 +966,41 @@ export default function MeetingRoomPage() {
               </div>
             )}
 
-            {/* TAB 4: ORGANIC ISSUES, RESOLUTION BRIEFS, TRACEABILITY & EXPERT OUTFLOWS (Section 12) */}
+            {/* TAB 4: ENGINEERING INTELLIGENCE BOARDS & QUALITY INDICATORS (Section 12) */}
             {activeTab === 'governance' && (
               <div className="flex-1 overflow-y-auto p-5 space-y-5">
+                {/* Discussion Quality Indicators (never raw message count!) */}
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+                  <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-3">
+                    <div className="text-[10px] uppercase text-slate-400">New Issues</div>
+                    <div className="text-lg font-bold text-amber-300">{governance?.qualityIndicators?.newIssues ?? governance?.issues?.length ?? 0}</div>
+                  </div>
+                  <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-3">
+                    <div className="text-[10px] uppercase text-slate-400">Evidence Submitted</div>
+                    <div className="text-lg font-bold text-cyan-300">{governance?.qualityIndicators?.newEvidence ?? 0}</div>
+                  </div>
+                  <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-3">
+                    <div className="text-[10px] uppercase text-slate-400">Solutions Proposed</div>
+                    <div className="text-lg font-bold text-indigo-300">{governance?.qualityIndicators?.newSolutions ?? 0}</div>
+                  </div>
+                  <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-3">
+                    <div className="text-[10px] uppercase text-slate-400">Open Disagreements</div>
+                    <div className="text-lg font-bold text-rose-300">{governance?.qualityIndicators?.unresolvedDisagreements ?? 0}</div>
+                  </div>
+                  <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-3">
+                    <div className="text-[10px] uppercase text-slate-400">Repeats Suppressed</div>
+                    <div className="text-lg font-bold text-emerald-300">{governance?.qualityIndicators?.repeatedContributionsSuppressed ?? 0}</div>
+                  </div>
+                  <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-3">
+                    <div className="text-[10px] uppercase text-slate-400">Decisions Reached</div>
+                    <div className="text-lg font-bold text-green-300">{governance?.qualityIndicators?.decisionsReached ?? 0}</div>
+                  </div>
+                </div>
+
+                {/* 1. ISSUE BOARD */}
                 <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-4 space-y-2.5">
                   <h2 className="text-xs font-bold uppercase tracking-wider text-amber-300">
-                    Tracked Engineering Issues ({governance?.issues?.length || 0})
+                    Issue Board ({governance?.issues?.length || 0})
                   </h2>
                   {(governance?.issues || []).map((iss: any) => (
                     <div key={iss.id} className="p-3 rounded border border-slate-800 bg-slate-950/70 space-y-1 text-xs">
@@ -948,7 +1010,7 @@ export default function MeetingRoomPage() {
                         </span>
                         <div className="flex items-center gap-1.5">
                           <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-cyan-300">
-                            {iss.evidenceStatus}
+                            {iss.confidence} • {iss.evidenceStatus}
                           </span>
                           <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300 font-semibold">
                             {iss.status}
@@ -956,11 +1018,13 @@ export default function MeetingRoomPage() {
                         </div>
                       </div>
                       <p className="text-slate-300">{iss.problem}</p>
+                      <p className="text-[11px] text-slate-400">Evidence: {iss.evidence}</p>
+                      <p className="text-[11px] text-cyan-200">Proposed Solution: {iss.proposedSolution}</p>
                       {iss.decisionSummary && (
                         <p className="text-emerald-300/90">Queen Decision: {iss.decisionSummary}</p>
                       )}
                       <div className="text-[11px] text-slate-500">
-                        Origin: {iss.originatingAgent} • Owner: {iss.responsibleOwner || 'Pending Assignment'}
+                        Origin: {iss.originatingAgent} • Owner: {iss.responsibleOwner || 'Pending Assignment'} • Suppressed Repeats: {iss.suppressedRepeats || 0}
                       </div>
                     </div>
                   ))}
@@ -969,9 +1033,83 @@ export default function MeetingRoomPage() {
                   )}
                 </div>
 
+                {/* 2. DECISION BOARD */}
+                <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-4 space-y-2.5">
+                  <h2 className="text-xs font-bold uppercase tracking-wider text-emerald-300">
+                    Decision Board ({roomDetail?.decisions?.length || 0} decisions • {governance?.reqChanges?.length || 0} req changes)
+                  </h2>
+                  {(roomDetail?.decisions || []).map((dec: any) => (
+                    <div key={dec.id} className="p-3 rounded border border-slate-800 bg-slate-950/70 space-y-1 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-white">{dec.title} (v{dec.version || 1})</span>
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 font-semibold">{dec.status}</span>
+                      </div>
+                      <p className="text-slate-200">{dec.decision}</p>
+                      <div className="text-[11px] text-slate-400">Rationale/Evidence: {dec.supportingEvidence || dec.context}</div>
+                    </div>
+                  ))}
+                  {(!roomDetail?.decisions || roomDetail.decisions.length === 0) && (
+                    <p className="text-xs text-slate-500">No formal Queen decisions recorded yet.</p>
+                  )}
+                </div>
+
+                {/* 3. REPAIR BOARD */}
+                <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-4 space-y-2.5">
+                  <h2 className="text-xs font-bold uppercase tracking-wider text-rose-300">
+                    Repair Board ({governance?.repairs?.length || 0} packets • {governance?.findings?.length || 0} findings)
+                  </h2>
+                  {(governance?.repairs || []).map((rep: any) => (
+                    <div key={rep.id} className="p-3 rounded border border-slate-800 bg-slate-950/70 space-y-1 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-white">{rep.failureId} [{rep.failureCategory}] — {rep.stageName}</span>
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-200">
+                          Attempt #{rep.retryAttempt} • {rep.validationResult || 'PENDING'}
+                        </span>
+                      </div>
+                      <p className="text-slate-300">Root Cause: {rep.rootCauseDiagnosis}</p>
+                      <div className="text-[11px] text-slate-400">
+                        Owner: {rep.responsibleComponent} • Artifact v{rep.originalArtifactVersion}{rep.newArtifactVersion ? ` → v${rep.newArtifactVersion}` : ''}
+                      </div>
+                    </div>
+                  ))}
+                  {(!governance?.repairs || governance.repairs.length === 0) && (
+                    <p className="text-xs text-slate-500">No validation repair packets triggered yet.</p>
+                  )}
+                </div>
+
+                {/* 4. ARTIFACT BOARD */}
+                <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-4 space-y-2.5">
+                  <h2 className="text-xs font-bold uppercase tracking-wider text-indigo-300">
+                    Artifact Board — Canonical Manifest ({governance?.manifestEntries?.length || 0})
+                  </h2>
+                  {(governance?.manifestEntries || []).map((art: any) => (
+                    <div key={art.id} className="flex items-center justify-between text-xs p-2 rounded bg-slate-950 border border-slate-800 gap-3">
+                      <div className="min-w-0 truncate">
+                        <span className="font-mono text-indigo-200">{art.filePath}</span>
+                        <span className="text-slate-500 ml-2">({art.responsibleModule} • {art.responsibleAgent})</span>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">v{art.artifactVersion}</span>
+                        <span className={`text-[10px] px-1.5 py-0.5 rounded font-semibold ${
+                          art.creationStatus === 'CREATED' || art.creationStatus === 'VERIFIED'
+                            ? 'bg-emerald-500/20 text-emerald-300'
+                            : 'bg-amber-500/20 text-amber-300'
+                        }`}>
+                          {art.creationStatus}
+                        </span>
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-cyan-300">{art.validationStatus}</span>
+                      </div>
+                    </div>
+                  ))}
+                  {(!governance?.manifestEntries || governance.manifestEntries.length === 0) && (
+                    <p className="text-xs text-slate-500">Canonical Artifact Manifest will populate once Architecture is parsed.</p>
+                  )}
+                </div>
+
+                {/* 5. HANDOFF BOARD */}
                 <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-4 space-y-2.5">
                   <h2 className="text-xs font-bold uppercase tracking-wider text-cyan-300">
-                    Expert Deliverables & Reviewer Assessments ({governance?.expertOutflows?.length || 0})
+                    Handoff Board — Expert Deliverables & Reviewer Assessments ({governance?.expertOutflows?.length || 0})
                   </h2>
                   {(governance?.expertOutflows || []).map((out: any) => (
                     <div key={out.id} className="p-3 rounded border border-slate-800 bg-slate-950/70 space-y-1 text-xs">
@@ -990,7 +1128,7 @@ export default function MeetingRoomPage() {
                       </div>
                       <p className="text-slate-300">{out.workCompleted}</p>
                       <div className="text-[11px] text-slate-500">
-                        Next Handoff: {out.nextAgent || 'Next Stage'} • {out.readinessRationale}
+                        Next Agent: {out.nextAgent || 'Next Stage'} • {out.readinessRationale}
                       </div>
                     </div>
                   ))}
@@ -999,14 +1137,15 @@ export default function MeetingRoomPage() {
                   )}
                 </div>
 
+                {/* Requirement Traceability */}
                 <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-4 space-y-2.5">
                   <h2 className="text-xs font-bold uppercase tracking-wider text-indigo-300">
-                    Requirement Traceability & Resolution Briefs ({governance?.requirements?.length || 0} reqs • {governance?.resolutionBriefs?.length || 0} briefs)
+                    Authoritative Requirement Registry ({governance?.requirements?.length || 0} reqs • {governance?.resolutionBriefs?.length || 0} briefs)
                   </h2>
                   {(governance?.requirements || []).map((req: any) => (
                     <div key={req.id} className="flex items-center justify-between text-xs p-2 rounded bg-slate-950 border border-slate-800 gap-3">
                       <span className="text-slate-200 truncate">
-                        <strong className="text-indigo-300">{req.reqCode}</strong> [{req.category}]: {req.originalRequirement}
+                        <strong className="text-indigo-300">{req.reqCode}</strong> v{req.version || 1} [{req.category} | {req.originalSource || 'USER_PROMPT'}]: {req.originalRequirement}
                       </span>
                       <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-cyan-300 shrink-0">
                         {req.status} ({req.responsibleAgent})
@@ -1014,6 +1153,99 @@ export default function MeetingRoomPage() {
                     </div>
                   ))}
                 </div>
+              </div>
+            )}
+
+            {/* TAB 5: RUNTIME PERFORMANCE & TELEMETRY DASHBOARD (Section 13) */}
+            {activeTab === 'performance' && (
+              <div className="flex-1 overflow-y-auto p-5 space-y-5">
+                <div className="flex items-center justify-between">
+                  <div className="text-xs text-slate-400">
+                    Real measured execution telemetry, shared model queue, cache hit rate & host RAM/CPU resources.
+                  </div>
+                  <button
+                    onClick={fetchPerformanceMetrics}
+                    className="px-3 py-1 rounded border border-slate-700 bg-slate-900 text-xs text-cyan-300 hover:border-cyan-400 flex items-center gap-1"
+                  >
+                    <RefreshCw className="w-3 h-3" /> Refresh
+                  </button>
+                </div>
+
+                {perfTelemetry?.telemetry && (
+                  <>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+                      <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-3">
+                        <div className="text-[10px] uppercase text-slate-400">Model State</div>
+                        <div className="text-sm font-bold text-cyan-300 truncate">{perfTelemetry.modelRuntime?.state || 'UNLOADED'}</div>
+                        <div className="text-[10px] text-slate-500 truncate">{perfTelemetry.modelRuntime?.activeModel || 'None'}</div>
+                      </div>
+                      <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-3">
+                        <div className="text-[10px] uppercase text-slate-400">Queue / Workers</div>
+                        <div className="text-sm font-bold text-indigo-300">
+                          Q:{perfTelemetry.modelRuntime?.queueDepth ?? 0}/{perfTelemetry.modelRuntime?.maxQueueDepth ?? 11} • W:{perfTelemetry.workerPool?.busyWorkers ?? 0}/{perfTelemetry.workerPool?.workerPoolSize ?? 4}
+                        </div>
+                      </div>
+                      <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-3">
+                        <div className="text-[10px] uppercase text-slate-400">Context Cache Hit</div>
+                        <div className="text-sm font-bold text-emerald-300">
+                          {Math.round((perfTelemetry.telemetry.cacheHitRate || 0) * 100)}% ({perfTelemetry.telemetry.cacheHits}H/{perfTelemetry.telemetry.cacheMisses}M)
+                        </div>
+                      </div>
+                      <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-3">
+                        <div className="text-[10px] uppercase text-slate-400">RAM Available</div>
+                        <div className="text-sm font-bold text-amber-300">
+                          {perfTelemetry.telemetry.hardware?.ramAvailableMb ?? 0} / {perfTelemetry.telemetry.hardware?.ramTotalMb ?? 0} MB
+                        </div>
+                      </div>
+                      <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-3">
+                        <div className="text-[10px] uppercase text-slate-400">Swap Used</div>
+                        <div className="text-sm font-bold text-rose-300">
+                          {perfTelemetry.telemetry.hardware?.swapUsedMb ?? 0} MB
+                        </div>
+                      </div>
+                      <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-3">
+                        <div className="text-[10px] uppercase text-slate-400">CPU Load / Cores</div>
+                        <div className="text-sm font-bold text-white">
+                          {perfTelemetry.telemetry.hardware?.loadAvg1m ?? 0} ({perfTelemetry.telemetry.hardware?.cpuCount ?? 0} cores)
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-4 space-y-2">
+                      <h2 className="text-xs font-bold uppercase tracking-wider text-cyan-300">
+                        Measured Latency Percentiles (ms)
+                      </h2>
+                      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-2 text-xs">
+                        {Object.entries(perfTelemetry.telemetry.percentiles || {}).map(([metric, stats]: [string, any]) => (
+                          <div key={metric} className="p-2.5 rounded bg-slate-950 border border-slate-800">
+                            <div className="font-semibold text-indigo-300">{metric}</div>
+                            <div className="text-[11px] text-slate-300 mt-1">
+                              p50: {stats?.p50 ?? 'N/A'} | p90: {stats?.p90 ?? 'N/A'} | p95: {stats?.p95 ?? 'N/A'} | max: {stats?.max ?? 'N/A'}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-4 space-y-2">
+                      <h2 className="text-xs font-bold uppercase tracking-wider text-indigo-300">
+                        Recent Execution Traces ({perfTelemetry.telemetry.recentTraces?.length || 0})
+                      </h2>
+                      {(perfTelemetry.telemetry.recentTraces || []).map((tr: any) => (
+                        <div key={tr.correlationId} className="p-2.5 rounded bg-slate-950 border border-slate-800 flex items-center justify-between text-xs gap-2">
+                          <div className="min-w-0 truncate">
+                            <span className="font-bold text-white">{tr.agentName}</span>
+                            <span className="text-slate-400 ml-2 font-mono">{tr.correlationId}</span>
+                            {tr.targetFile && <span className="text-cyan-300 ml-2">{tr.targetFile}</span>}
+                          </div>
+                          <div className="text-[11px] text-slate-300 shrink-0">
+                            Ctx: {tr.durations?.contextCompilationMs ?? '-'}ms • Queue: {tr.durations?.modelQueueMs ?? '-'}ms • TTFT: {tr.durations?.ttftMs ?? '-'}ms • Total: {tr.durations?.totalTaskMs ?? '-'}ms
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </>
+                )}
               </div>
             )}
           </>
@@ -1063,6 +1295,9 @@ export default function MeetingRoomPage() {
                     </div>
                   </div>
                   <div className="text-[11px] text-slate-400 truncate mt-0.5">{agent.role}</div>
+                  <div className="mt-1">
+                    <AgentModelBadge assignment={agentModels[agent.agentName]} compact />
+                  </div>
                 </div>
               );
             })}
@@ -1081,6 +1316,9 @@ export default function MeetingRoomPage() {
               </button>
             </div>
             <div className="text-[11px] text-slate-300">{selectedAgentDetail.specialization}</div>
+            <div>
+              <AgentModelBadge assignment={agentModels[selectedAgentDetail.agentName]} />
+            </div>
             <div className="text-[10px] text-slate-500">
               Tools: {selectedAgentDetail.tools.length > 0 ? selectedAgentDetail.tools.join(', ') : 'Spec / Reasoning'}
             </div>

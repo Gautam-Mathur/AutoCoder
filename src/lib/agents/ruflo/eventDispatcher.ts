@@ -130,6 +130,8 @@ Provide a targeted patch code to fix the defect. Output only JSON: {"file": "${f
     const responseText = await runInference([
       { role: 'system', content: specialistPrompt }
     ], {
+      agentName: 'Debugger',
+      mode: 'EXECUTION',
       temperature: 0.1,
       format: 'json'
     });

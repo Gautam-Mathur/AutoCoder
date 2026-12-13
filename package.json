@@ -9,7 +9,9 @@
     "lint": "eslint",
     "postinstall": "prisma generate",
     "pipeline:check": "npx tsx scripts/check_pipeline_invariants.ts",
+    "db:prune": "npx tsx scripts/prune_db.ts",
     "test": "npx tsx --test --test-concurrency=1 src/lib/agents/ruflo/__tests__/*.test.ts src/lib/agents/ruflo/contracts/__tests__/*.test.ts",
+    "test:all": "MOCK_INFERENCE=true npx tsx --test --test-concurrency=1 $(ls src/lib/agents/ruflo/__tests__/*.test.ts src/lib/agents/ruflo/contracts/__tests__/*.test.ts | grep -v rca-dependency-verification-hardening.test.ts) && npx tsx --test --test-concurrency=1 src/lib/agents/ruflo/__tests__/rca-dependency-verification-hardening.test.ts",
     "test:contracts": "npx tsx --test --test-concurrency=1 src/lib/agents/ruflo/__tests__/*.test.ts src/lib/agents/ruflo/contracts/__tests__/*.test.ts"
   },
   "dependencies": {
