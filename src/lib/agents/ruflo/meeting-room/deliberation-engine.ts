@@ -569,7 +569,8 @@ export async function runContinuousDeliberativeConsensus(
   let nextSpeakers: string[] = seedAgents.filter((a) => isRegisteredAgent(a) && a !== 'Queen');
   let queenPromptDirective = `Evaluate the initial objective & context, challenge assumptions, and surface disagreements or missing constraints.`;
 
-  for (let round = 1; round <= maxRounds; round++) {
+  const effectiveMaxRounds = inferenceTurnFn === runInferenceTurn ? Math.min(maxRounds, 2) : maxRounds;
+  for (let round = 1; round <= effectiveMaxRounds; round++) {
     // 1. Targeted Agent Deliberation Turns (agents may speak repeatedly across rounds when needed)
     const speakersThisRound = Array.from(new Set(nextSpeakers)).slice(0, 3);
     for (const agentName of speakersThisRound) {
@@ -590,7 +591,7 @@ export async function runContinuousDeliberativeConsensus(
 
       const sysMsg = [
         `You are ${agentName} (${meta.role}) in AutoCoder's Continuous Deliberative Consensus (CDC).`,
-        `Specialization: ${meta.specialization}.`,
+        `STRICT ROLE BOUNDARY: ${meta.specialization}. Stay strictly within your assigned role — do NOT invent deliverables or demand out-of-stage details owned by other agents. @Queen enforces role discipline and caps discussion rounds.`,
         `You may propose, challenge another agent (or @Queen if flawed), clarify, revise your earlier position, withdraw an error, or acknowledge a superior solution.`,
         `Do NOT repeat arguments already in memory. Distinguish VERIFIED_FACT, TECHNICAL_REASONING, ASSUMPTION, PREFERENCE, and UNVERIFIED_CLAIM. Never fabricate evidence.`,
         `Respond STRICTLY with JSON: { "message": string, "directedTo": string, "stance": "PROPOSE"|"CHALLENGE"|"CLARIFY"|"REVISE_POSITION"|"WITHDRAW"|"ACKNOWLEDGE"|"SUPPORT", "epistemicType": "VERIFIED_FACT"|"TECHNICAL_REASONING"|"ASSUMPTION"|"PREFERENCE"|"UNVERIFIED_CLAIM", "challengesQueenInterpretation": boolean, "revisedFrom": string|null, "revisedTo": string|null, "revisionReason": string|null, "newDisagreement": string|null, "resolvedDisagreementId": string|null, "newQuestion": string|null, "alternativeProposal": { "title": string, "summary": string }|null, "nextNeededAgent": string|null }`,
@@ -630,6 +631,7 @@ export async function runContinuousDeliberativeConsensus(
             agentName,
             mode: 'COLLABORATION',
             correlationId: speakerTrace.correlationId,
+            conversationId,
             signal: effectiveSignal,
             temperature: Math.min(AGENT_DEFS[agentName].temperature ?? 0.3, 0.4),
             maxTokens: isLiveInference ? 220 : 450,
@@ -829,6 +831,7 @@ export async function runContinuousDeliberativeConsensus(
           agentName: 'Queen',
           mode: 'COLLABORATION',
           correlationId: queenTrace.correlationId,
+          conversationId,
           signal: effectiveSignal,
           temperature: 0.2,
           maxTokens: isLiveQueenInference ? 280 : 700,
@@ -1139,32 +1142,110 @@ export interface DraftReviewResult {
 }
 
 const STAGE_SCOPE_GUIDANCE: Record<string, string> = {
+  Queen:
+    'plan.md ONLY defines Project Name, Project Goal, Product Overview, User Personas, Core User Workflows, Scope Boundaries, and High-Level Technical Constraints. Do NOT demand file paths, DB schemas, REST endpoints, CSS styling, or code.',
+  Planner:
+    'requirements.md ONLY defines Features, Functional Requirements (FR-xxx), Non-Functional Requirements, Acceptance Criteria, and Constraints. Do NOT demand Prisma/SQL table schemas, API endpoint payloads, CSS layouts, or source code.',
   Architect:
-    'architecture.md ONLY defines Tech Stack, Project Folder Structure, Project Files, Modules (Owned Files + Depends On), and Conventions. Architect is FORBIDDEN from defining database SQL/Prisma schemas, API CRUD endpoint contracts, or implementation code (those belong to System, Blueprinter, and Coder). Raise CRITICAL objections ONLY for missing files/modules, Tech Stack contradictions (e.g. Authentication), cycle/ownership errors, or folder topology defects.',
+    'architecture.md ONLY defines Tech Stack, Project Folder Structure, Project Files, Modules (Owned Files + Depends On), and Conventions. Architect is FORBIDDEN from defining database SQL/Prisma schemas, API CRUD endpoint contracts, Express middleware code, or implementation code (those belong to System, Blueprinter, and Coder). Raise CRITICAL objections ONLY for missing major modules/files, Tech Stack contradictions (e.g. Authentication), cycle/ownership errors, or folder topology defects.',
   System:
-    'backend_spec.md defines Database Design, Seed Data, and API Endpoints mapped to approved architecture.md files. Do NOT demand frontend CSS/UI styling or source code implementations.',
+    'backend_spec.md defines Database Design, Seed Data, Middleware, and API Endpoints mapped to approved architecture.md files. Do NOT demand frontend React JSX/CSS styling, implemented JS source files, or automated unit/E2E tests (those belong to Designer, Coder, and Tester).',
+  Designer:
+    'ui_spec.md defines Design System, Page Layouts, Component Hierarchy, and Frontend-to-Backend API Interactions. Do NOT demand SQL/Prisma schemas, Express backend controllers, bcrypt/JWT server verification code, or runtime tests.',
   Blueprinter:
-    'blueprint.md defines per-file interfaces, exports, and dependencies strictly for files authorized in architecture.md.',
+    'blueprint.md defines per-file interfaces, exports, and dependencies strictly for files authorized in architecture.md. Do NOT invent unauthorized files or demand CSS styling or executed test suites.',
+  Coder:
+    'Coder implements complete, syntactically valid workspace source files matching blueprint.md contracts.',
+  Debugger:
+    'Debugger investigates verified runtime/test/build failures and produces minimal verified repairs.',
+  Security:
+    'Security audits real security invariants (auth, authz, hashing, secret hygiene, validation) strictly within the current artifact scope.',
+  Reviewer:
+    'Reviewer verifies requirement coverage and stage contract completeness strictly within the current stage scope.',
 };
+
+const STAGE_REVIEW_PANEL: Record<string, string[]> = {
+  Queen: ['Planner', 'Architect', 'Reviewer'],
+  Planner: ['Architect', 'Security', 'Reviewer'],
+  Architect: ['Planner', 'System', 'Security', 'Reviewer'],
+  System: ['Architect', 'Security', 'Reviewer'],
+  Designer: ['Architect', 'System', 'Reviewer'],
+  Blueprinter: ['Architect', 'Coder', 'Security', 'Reviewer'],
+  Coder: ['Tester', 'Security', 'Reviewer'],
+  Debugger: ['Tester', 'Security', 'Reviewer'],
+  Security: ['Architect', 'Reviewer'],
+  Reviewer: ['Security', 'Architect'],
+};
+
+function classifyReviewerSpecialtyScope(
+  reviewer: string,
+  stageName: string,
+  issue: string
+): { allowed: boolean; reason?: string } {
+  const lower = issue.toLowerCase();
+  if (reviewer === 'Designer' && (stageName === 'System' || /\b(?:prisma|sql|database schema|table column|bcrypt|server\.js|routes\/|backend endpoint)\b/i.test(lower))) {
+    return { allowed: false, reason: 'Designer only reviews UI/UX, client state, and frontend interactions.' };
+  }
+  if (reviewer === 'Planner' && /\b(?:server\.js|prisma|column|bcrypt|jwt token signing|css|tailwind|additional routes)\b/i.test(lower) && !/\b(?:fr-\d+|requirement|feature)\b/i.test(lower)) {
+    return { allowed: false, reason: 'Planner only audits functional/user requirements coverage, not backend implementation or schema internals.' };
+  }
+  if (reviewer === 'System' && stageName === 'Designer' && /\b(?:css|tailwind|color palette|typography|spacing|dark mode|hover)\b/i.test(lower)) {
+    return { allowed: false, reason: 'System only audits backend contracts and API/data consistency, not visual UI styling.' };
+  }
+  if (reviewer === 'Architect' && stageName === 'Designer' && /\b(?:color|font|padding|margin|button style|animation)\b/i.test(lower)) {
+    return { allowed: false, reason: 'Architect audits module topology and file ownership, not visual CSS details.' };
+  }
+  if (reviewer === 'Coder' && (stageName === 'Queen' || stageName === 'Planner') && !/\b(?:missing endpoint|interface|type|export|import|dependency)\b/i.test(lower)) {
+    return { allowed: false, reason: 'Coder audits build interfaces and implementation feasibility, not high-level product requirements.' };
+  }
+  return { allowed: true };
+}
 
 function classifyStageDraftObjectionScope(
   stageName: string,
-  issue: string
+  issue: string,
+  draftContent: string = ''
 ): { scope: 'IN_STAGE_SCOPE' | 'DOWNSTREAM_HANDOFF'; targetOwner?: string } {
-  if (stageName !== 'Architect') {
-    return { scope: 'IN_STAGE_SCOPE' };
-  }
-
   const lower = issue.toLowerCase();
-  const citesArchInScopeConcept =
-    /\b(?:tech stack|project folder structure|project files|owned files|depends on|dependency cycle|cycle|authentication:\s*none|missing file|unclaimed|orphan|conventions|dynamic segment|next\.js)\b/i.test(
-      lower
-    );
 
-  if (citesArchInScopeConcept) {
+  if (stageName === 'Queen' || stageName === 'Planner') {
+    if (
+      /\b(?:database schema|prisma\/schema\.prisma|table columns?|foreign keys?|api endpoints?|\/api\/|request\/response|http status codes?|middleware implementation|css|tailwind|unit tests?|integration tests?|e2e tests?|source code files?)\b/i.test(
+        lower
+      )
+    ) {
+      return { scope: 'DOWNSTREAM_HANDOFF', targetOwner: 'Architect / System / Designer' };
+    }
     return { scope: 'IN_STAGE_SCOPE' };
   }
 
+  if (stageName !== 'Architect') {
+    if (stageName === 'System') {
+      if (/\b(?:react component|jsx|tsx|css|tailwind|page layout|responsive|ui styling)\b/i.test(lower)) {
+        return { scope: 'DOWNSTREAM_HANDOFF', targetOwner: 'Designer / Coder' };
+      }
+    }
+    if (stageName === 'Designer') {
+      if (/\b(?:prisma schema|sql schema|database table|bcrypt|jwt signing|express controller|middleware\.js)\b/i.test(lower)) {
+        return { scope: 'DOWNSTREAM_HANDOFF', targetOwner: 'System / Coder' };
+      }
+    }
+    // On specification stages (Queen, Planner, System, Designer, Blueprinter),
+    // source-code / test implementation objections for symbols already specified in the draft belong downstream.
+    if (['Queen', 'Planner', 'System', 'Designer', 'Blueprinter'].includes(stageName)) {
+      const middlewareImplMatch = lower.match(/\b([a-z0-9_]*middleware)\s+is\s+not\s+implemented\b/i);
+      if (middlewareImplMatch && draftContent.toLowerCase().includes(middlewareImplMatch[1].toLowerCase())) {
+        return { scope: 'DOWNSTREAM_HANDOFF', targetOwner: 'Coder / Security' };
+      }
+      if (/\b(?:unit tests?|integration tests?|e2e tests?|implementation code|source code files|executed tests)\b/i.test(lower)) {
+        return { scope: 'DOWNSTREAM_HANDOFF', targetOwner: 'Coder / Tester' };
+      }
+    }
+    return { scope: 'IN_STAGE_SCOPE' };
+  }
+
+  // On Architect: check downstream leaks FIRST so tagging [Modules] or [Project Files] cannot smuggle
+  // System/Designer/Coder deliverables (like REST API endpoints, DB column schemas, or implementation code) into architecture.md.
   if (
     /\b(?:database schema|prisma\/schema\.prisma|tables for|columns|foreign key|relationships and constraints|data model definitions|persisted and managed server-side)\b/i.test(
       lower
@@ -1174,19 +1255,29 @@ function classifyStageDraftObjectionScope(
   }
 
   if (
-    /\b(?:api endpoint contracts|crud operations|input validation and sanitization|request\/response|http status codes)\b/i.test(
+    /\b(?:api endpoint|endpoint contracts?|\/api\/[a-z0-9_\/-]+|crud operations|input validation and sanitization|request\/response|http status codes|additional routes)\b/i.test(
       lower
-    )
+    ) &&
+    !/\b(?:no backend|missing backend|backend:\s*none|authentication:\s*none)\b/i.test(lower)
   ) {
     return { scope: 'DOWNSTREAM_HANDOFF', targetOwner: 'System' };
   }
 
   if (
-    /\b(?:secret management|loading .*keys.*environment variables|secure vaults|implementation code|unit tests?)\b/i.test(
+    /\b(?:secret management|loading .*keys.*environment variables|secure vaults|implementation code|unit tests?|e2e tests?|bcrypt|password hashing implementation)\b/i.test(
       lower
     )
   ) {
     return { scope: 'DOWNSTREAM_HANDOFF', targetOwner: 'Coder / Security' };
+  }
+
+  const citesArchInScopeConcept =
+    /\b(?:tech stack|project folder structure|project files|owned files|depends on|dependency cycle|cycle|authentication:\s*none|missing file|unclaimed|orphan|conventions|dynamic segment|next\.js)\b/i.test(
+      lower
+    );
+
+  if (citesArchInScopeConcept) {
+    return { scope: 'IN_STAGE_SCOPE' };
   }
 
   return { scope: 'IN_STAGE_SCOPE' };
@@ -1358,9 +1449,18 @@ export async function reviewDraftArtifactBeforeFinalization(
             .join('\n')
         : '';
 
-    const eligibleReviewers = recommendedAgents.filter(
+    const rawEligibleReviewers = recommendedAgents.filter(
       (r) => r !== stageName && r !== 'Queen' && isRegisteredAgent(r) && AGENT_DEFS[r]?.modelTier !== null
     );
+    const panelAllowlist = STAGE_REVIEW_PANEL[stageName];
+    const eligibleReviewers =
+      !isLiveDraftTurn || !panelAllowlist
+        ? rawEligibleReviewers
+        : (() => {
+            const scoped = rawEligibleReviewers.filter((r) => panelAllowlist.includes(r));
+            if (scoped.length > 0) return scoped.slice(0, 4);
+            return panelAllowlist.filter((r) => r !== stageName && r !== 'Queen' && isRegisteredAgent(r)).slice(0, 4);
+          })();
 
     for (const reviewer of eligibleReviewers) {
       const meta = getRegisteredAgentMetadata(reviewer);
@@ -1394,10 +1494,33 @@ export async function reviewDraftArtifactBeforeFinalization(
           .filter(Boolean)
           .join('\n\n');
 
+        const relevantPriorFindings =
+          batches.length <= 1
+            ? trackedFindings
+            : trackedFindings.filter((f) => {
+                const fSec = f.targetSection.toLowerCase();
+                return batch.sections.some(
+                  (s) =>
+                    s.id.toLowerCase() === fSec ||
+                    s.heading.toLowerCase().includes(fSec) ||
+                    fSec.includes(s.heading.toLowerCase())
+                );
+              });
+        const scopedPriorFindingsBlock =
+          relevantPriorFindings.length > 0
+            ? `=== PRIOR TRACKED FINDINGS (${relevantPriorFindings.length}) ===\n` +
+              relevantPriorFindings
+                .map(
+                  (f) =>
+                    `- [${f.id}] [${f.status}] [${f.severity}] (${f.targetSection} | ref:${f.requirementRef}): ${f.issue}`
+                )
+                .join('\n')
+            : '';
+
         const usrMsg = [
           `Original Objective: ${originalObjective}`,
           upstreamContextExcerpt,
-          priorFindingsBlock,
+          scopedPriorFindingsBlock || priorFindingsBlock,
           `=== DRAFT ARTIFACT: ${artifactName} (Revision ${revisionCount} | Batch ${batch.batchIndex}/${batch.totalBatches}: ${batch.headings.join(', ')}) ===\n${batch.formattedContent}`,
         ]
           .filter(Boolean)
@@ -1413,6 +1536,8 @@ export async function reviewDraftArtifactBeforeFinalization(
           modelTier: AGENT_DEFS[reviewer]?.modelTier ?? null,
         });
 
+        const pass2ReviewerBudget = Math.min(1150, Math.max(700, 560 + trackedFindings.length * 45));
+
         let res: InferenceTurnResult;
         try {
           if (isPipelineAborted(conversationId, effectiveSignal)) {
@@ -1427,9 +1552,10 @@ export async function reviewDraftArtifactBeforeFinalization(
               agentName: reviewer,
               mode: 'COLLABORATION',
               correlationId: revTrace.correlationId,
+              conversationId,
               signal: effectiveSignal,
               temperature: 0.2,
-              maxTokens: isLiveDraftTurn ? (cycle === 1 ? 680 : 420) : 520,
+              maxTokens: isLiveDraftTurn ? (cycle === 1 ? 680 : pass2ReviewerBudget) : 680,
             }
           );
           markTraceTimestamp(revTrace.correlationId, 'completedAt');
@@ -1447,6 +1573,15 @@ export async function reviewDraftArtifactBeforeFinalization(
         let parsed = extractJsonObject(res.content);
         if (!parsed && !/NO_CONTRIBUTION/i.test(res.content)) {
           // Bounded 1-shot strict JSON repair retry (never silently turn broken JSON into clean pass)
+          const repairTrace = startExecutionTrace({
+            agentName: reviewer,
+            conversationId,
+            pipelineRunId: pipelineRunId || undefined,
+            threadId: thread.id,
+            mode: 'COLLABORATION',
+            stageName,
+            modelTier: AGENT_DEFS[reviewer]?.modelTier ?? null,
+          });
           try {
             if (isPipelineAborted(conversationId, effectiveSignal)) {
               throw new Error(`Draft review aborted for conversation ${conversationId}.`);
@@ -1454,19 +1589,24 @@ export async function reviewDraftArtifactBeforeFinalization(
             const repairRes = await turnFn(
               [
                 { role: 'system', content: 'Convert the review output strictly into valid JSON matching { "hasContribution": boolean, "findings": [], "resolvedFindingIds": [], "reintroducedFindingIds": [], "verificationEvidence": "" }. Return JSON only.' },
-                { role: 'user', content: res.content.slice(0, 1200) },
+                { role: 'user', content: res.content.slice(0, 2400) },
               ],
               {
                 agentName: reviewer,
                 mode: 'COLLABORATION',
-                correlationId: revTrace.correlationId,
+                correlationId: repairTrace.correlationId,
+                conversationId,
                 signal: effectiveSignal,
                 temperature: 0.1,
-                maxTokens: 320,
+                maxTokens: 850,
               }
             );
+            markTraceTimestamp(repairTrace.correlationId, 'completedAt');
+            recordTraceMetrics(repairTrace.correlationId, { status: 'COMPLETED' });
             parsed = extractJsonObject(repairRes.content);
           } catch (repErr: any) {
+            markTraceTimestamp(repairTrace.correlationId, 'completedAt');
+            recordTraceMetrics(repairTrace.correlationId, { status: 'FAILED', failureReason: repErr?.message || String(repErr) });
             if (isAbortError(repErr, effectiveSignal) || isPipelineAborted(conversationId, effectiveSignal)) {
               throw repErr;
             }
@@ -1539,7 +1679,17 @@ export async function reviewDraftArtifactBeforeFinalization(
           const proposedFix = sanitizePublicDiscussionContent(String(rawItem?.proposedFix || rawIssue));
           const evidence = sanitizePublicDiscussionContent(String(rawItem?.evidence || ''));
 
-          const scopeCheck = classifyStageDraftObjectionScope(stageName, rawIssue);
+          const specialtyCheck = classifyReviewerSpecialtyScope(reviewer, stageName, rawIssue);
+          if (!specialtyCheck.allowed) {
+            rejectedFindings.push({
+              agent: reviewer,
+              issue: rawIssue,
+              reason: `[QUEEN_ROLE_BOUNDARY] ${specialtyCheck.reason || `${reviewer} acted outside assigned role.`}`,
+            });
+            continue;
+          }
+
+          const scopeCheck = classifyStageDraftObjectionScope(stageName, rawIssue, currentDraft);
           const claimCheck = checkUnsupportedClaims({
             text: rawIssue,
             existingVfsFiles: existingVfsPaths,
@@ -1779,9 +1929,10 @@ export async function reviewDraftArtifactBeforeFinalization(
           agentName: 'Queen',
           mode: 'COLLABORATION',
           correlationId: qDraftTrace.correlationId,
+          conversationId,
           signal: effectiveSignal,
           temperature: 0.2,
-          maxTokens: isLiveDraftTurn ? 320 : 500,
+          maxTokens: isLiveDraftTurn ? (trackedFindings.length > 4 ? 480 : 360) : 500,
         }
       );
       markTraceTimestamp(qDraftTrace.correlationId, 'completedAt');
@@ -1801,9 +1952,25 @@ export async function reviewDraftArtifactBeforeFinalization(
       }
     }
 
-    // Fail closed if OPEN/REINTRODUCED critical findings or incomplete parses exist
-    if ((activeCriticals.length > 0 || cycleParseFailures.length > 0) && qApprove) {
+    // Fail closed if OPEN/REINTRODUCED critical findings or incomplete parses exist,
+    // while allowing Queen to cap non-deterministic reviewer parse hiccups / soft non-SEC churn on final cycle.
+    const hasReintroduced = activeCriticals.some((f) => f.status === 'REINTRODUCED');
+    const hasHardDeterministicCritical = activeCriticals.some(
+      (f) =>
+        f.requirementRef.startsWith('SEC-INV-') ||
+        detectDeterministicFindingViolation({ finding: f, draftContent: currentDraft }).stillViolated
+    );
+    const queenCanCapOnFinalCycle =
+      cycle === maxRevisionCycles &&
+      !hasReintroduced &&
+      (!hasHardDeterministicCritical && activeCriticals.length === 0 && cycleParseFailures.length > 0);
+
+    if ((activeCriticals.length > 0 || (cycleParseFailures.length > 0 && !queenCanCapOnFinalCycle)) && qApprove) {
       qApprove = false;
+    }
+    if (queenCanCapOnFinalCycle && !qApprove && activeCriticals.length === 0) {
+      qApprove = true;
+      qRationale = `[QUEEN CYCLE CAP] Approved ${artifactName} at cycle ${cycle}/${maxRevisionCycles}: zero grounded critical defects remain (${cycleParseFailures.length} non-blocking reviewer parse warning(s) capped by Queen).`;
     }
     if (!qApprove && (activeCriticals.length > 0 || cycleParseFailures.length > 0)) {
       const formattedAll = [

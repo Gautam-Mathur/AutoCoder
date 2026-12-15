@@ -267,6 +267,114 @@ function repairArchitectureDocument(content: string, errors: string[]): { conten
     fixes.push('Normalized leading "./" paths in architecture.md');
   }
 
+  // 0a. Deduplicate repeated bullet keys in ### Tech Stack and ### Conventions
+  const deduplicateSectionKeyBullets = (doc: string, sectionHeading: string): string => {
+    const secRegex = new RegExp(`(^|\\n)(###\\s*${sectionHeading}\\b[^\\n]*\\n)([\\s\\S]*?)(?=\\n###\\s+[A-Za-z]|$)`, 'i');
+    const match = secRegex.exec(doc);
+    if (!match) return doc;
+    const rawLines = match[3].split('\n');
+    const keyIndexMap = new Map<string, number>();
+    const keptLines: string[] = [];
+    let removedCount = 0;
+
+    for (const line of rawLines) {
+      const keyMatch = line.trim().match(/^[-*]\s*(?:\*\*|__)?([A-Za-z][A-Za-z0-9 _/-]{1,40})(?:\*\*|__)?\s*:\s*(.*)$/);
+      if (keyMatch) {
+        const keyNorm = keyMatch[1].trim().toLowerCase();
+        const valTrim = keyMatch[2].trim();
+        if (keyIndexMap.has(keyNorm)) {
+          const prevIdx = keyIndexMap.get(keyNorm)!;
+          if (!/^none$/i.test(valTrim)) {
+            keptLines[prevIdx] = line;
+          }
+          removedCount++;
+          continue;
+        }
+        keyIndexMap.set(keyNorm, keptLines.length);
+      }
+      keptLines.push(line);
+    }
+    if (removedCount === 0) return doc;
+    fixes.push(`Deduplicated ${removedCount} repeated bullet(s) in ### ${sectionHeading}`);
+    const startIdx = match.index + match[1].length;
+    const endIdx = match.index + match[0].length;
+    return `${doc.slice(0, startIdx)}${match[2]}${keptLines.join('\n').trimEnd()}\n\n${doc.slice(endIdx).replace(/^\n+/, '')}`;
+  };
+
+  updated = deduplicateSectionKeyBullets(updated, 'Tech Stack');
+  updated = deduplicateSectionKeyBullets(updated, 'Conventions');
+
+  // 0b. Strip unknown module bullet fields inside ### Modules when reported by parser
+  if (errors.some((e) => /Unknown module field/i.test(e))) {
+    const modSecMatch = /(^|\n)(###\s*Modules\b[^\n]*\n)([\s\S]*?)(?=\n###\s+[A-Za-z]|$)/i.exec(updated);
+    if (modSecMatch) {
+      const allowedModuleKeys = new Set([
+        'responsibility',
+        'purpose',
+        'owned file',
+        'owned files',
+        'module type',
+        'logical module',
+        'input',
+        'inputs',
+        'output',
+        'outputs',
+        'responsible agent',
+        'owner agent',
+        'depends on',
+        'supports feature',
+        'supports features',
+      ]);
+      const bodyLines = modSecMatch[3].split('\n');
+      const filteredLines: string[] = [];
+      const strippedKeys: string[] = [];
+      for (const line of bodyLines) {
+        const keyMatch = line.trim().match(/^[-*]\s*(?:\*\*|__)?([A-Za-z][A-Za-z0-9 _-]{1,40})(?:\*\*|__)?\s*:/);
+        if (keyMatch && !allowedModuleKeys.has(keyMatch[1].trim().toLowerCase())) {
+          strippedKeys.push(keyMatch[1].trim());
+          continue;
+        }
+        filteredLines.push(line);
+      }
+      if (strippedKeys.length > 0) {
+        const startIdx = modSecMatch.index + modSecMatch[1].length;
+        const endIdx = modSecMatch.index + modSecMatch[0].length;
+        updated = `${updated.slice(0, startIdx)}${modSecMatch[2]}${filteredLines.join('\n').trimEnd()}\n\n${updated.slice(endIdx).replace(/^\n+/, '')}`;
+        fixes.push(`Removed unsupported module field(s): ${Array.from(new Set(strippedKeys)).join(', ')}`);
+      }
+    }
+  }
+
+  // 0. Sync ### Project Files inventory when tree and Project Files diverged
+  const hasProjectFilesMismatch = errors.some((e) => /Project Files inventory/i.test(e));
+  if (hasProjectFilesMismatch) {
+    const preSyncParsed = parseArchitecture(updated);
+    const treeFiles = preSyncParsed.treeFiles;
+    const filesHeaderMatch = /(^|\n)(###\s*Project Files\b[^\n]*\n)([\s\S]*?)(?=\n###\s+[A-Za-z]|$)/i.exec(updated);
+    if (filesHeaderMatch && treeFiles.length > 0) {
+      const uniqueTreeFiles: string[] = [];
+      const seenLower = new Set<string>();
+      for (const f of treeFiles) {
+        const clean = normalizeProjectPath(f);
+        if (!clean || seenLower.has(clean.toLowerCase())) continue;
+        seenLower.add(clean.toLowerCase());
+        uniqueTreeFiles.push(clean);
+      }
+      if (uniqueTreeFiles.length > 0) {
+        const prefixBoundary = filesHeaderMatch[1];
+        const headingLine = filesHeaderMatch[2];
+        const replacementBody = `${uniqueTreeFiles.map((f) => `- ${f}`).join('\n')}\n\n`;
+        const startIdx = filesHeaderMatch.index + prefixBoundary.length;
+        const endIdx = filesHeaderMatch.index + filesHeaderMatch[0].length;
+        const rebuilt = `${updated.slice(0, startIdx)}${headingLine}${replacementBody}${updated.slice(endIdx).replace(/^\n+/, '')}`;
+        if (rebuilt !== updated) {
+          updated = rebuilt;
+          fixes.push(`Synced Project Files inventory (${uniqueTreeFiles.length} entries) with Project Folder Structure`);
+        }
+      }
+    }
+  }
+
   const parsed = parseArchitecture(updated);
   if (parsed.sections.modules.length === 0) {
     return { content: updated, fixes };
@@ -391,6 +499,15 @@ function repairArchitectureDocument(content: string, errors: string[]): { conten
       const norm = normalizeProjectPath(unMatch[1]);
       if (!unclaimedFiles.some((f) => f.toLowerCase() === norm.toLowerCase())) {
         unclaimedFiles.push(norm);
+      }
+    }
+  }
+  if (hasProjectFilesMismatch) {
+    for (const fp of parsed.filePolicies) {
+      if (!fp.requiresModuleOwnership) continue;
+      const owners = parsed.ownership.get(fp.path.toLowerCase()) || [];
+      if (owners.length === 0 && !unclaimedFiles.some((f) => f.toLowerCase() === fp.path.toLowerCase())) {
+        unclaimedFiles.push(fp.path);
       }
     }
   }

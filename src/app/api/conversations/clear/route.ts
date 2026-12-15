@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getAuthenticatedSession } from '@/lib/auth';
+import { abortPipelineExecution } from '@/lib/agents/ruflo/orchestrator';
+import { deleteConversationMemoryDir } from '@/lib/agents/ruflo/memory-storage';
 import fs from 'fs';
 import path from 'path';
 
@@ -25,11 +27,15 @@ export async function POST(request: NextRequest) {
     });
     const ownedIds = ownedConversations.map((c) => c.id);
 
-    // 2. Delete only conversations owned by this user
+    // 2. Abort active pipelines and delete only conversations owned by this user
     if (ownedIds.length > 0) {
+      await Promise.all(ownedIds.map((id) => abortPipelineExecution(id).catch(() => {})));
       await prisma.conversation.deleteMany({
         where: { id: { in: ownedIds }, ownerId: session.user.id },
       });
+      for (const id of ownedIds) {
+        deleteConversationMemoryDir(id);
+      }
     }
 
     // 3. Clean up only the owned project directories on disk

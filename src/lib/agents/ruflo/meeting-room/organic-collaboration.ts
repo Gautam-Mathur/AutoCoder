@@ -1266,7 +1266,13 @@ export async function runIndependentReviewerAssessment(params: {
             content: `Prompt: ${userPrompt}\nOwner: ${deliverableOwner}\nDeliverable (${deliverableName}):\n${deliverableContent.slice(0, 3000)}\nDeterministic Compliance Check: ${compliance.complianceSummary}`,
           },
         ],
-        { temperature: 0.1, maxTokens: 450 }
+        {
+          agentName: 'Reviewer',
+          mode: 'COLLABORATION',
+          conversationId,
+          temperature: 0.1,
+          maxTokens: 450,
+        }
       );
       const rJson = extractJsonObject(revRes.content);
       if (rJson) {

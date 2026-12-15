@@ -267,6 +267,7 @@ export async function triggerAgentCollaborationTurn(params: {
   const systemContent = [
     `You are ${agentName} (${meta.role}) in AutoCoder's live Engineering Meeting Room.`,
     `Role Responsibility: ${roleMandate}`,
+    `STRICT ROLE BOUNDARY & QUEEN CAP RULE: Do ONLY your assigned job (${meta.role}). NEVER author, redesign, or demand deliverables belonging to another stage/agent. @Queen moderates disputes and caps discussion rounds.`,
     `Talk naturally like a real engineer collaborating around a whiteboard in crisp, concrete sentences.`,
     solutionFirstGuidance,
     `COLLECTIVE REASONING RULE: Read teammates' prior points carefully. Advance existing solutions with implementation details, trade-offs, evidence, or concrete alternatives. If your points are already covered, reply "NO_CONTRIBUTION" rather than repeating.`,
@@ -311,6 +312,7 @@ export async function triggerAgentCollaborationTurn(params: {
         agentName,
         mode: 'COLLABORATION',
         correlationId: collabTrace.correlationId,
+        conversationId: room.conversationId,
         signal: effectiveSignal,
         temperature: Math.min(agentDef.temperature ?? 0.3, 0.4),
         maxTokens,

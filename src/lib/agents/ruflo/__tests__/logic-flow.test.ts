@@ -203,15 +203,21 @@ describe('Live Logic Flowchart Builder & Stream Overlay', () => {
       graph.edges.some((e) => e.source === loginUi.id && e.target === dashboardUi.id && e.kind === 'navigates'),
       'Login UI navigates to Dashboard UI'
     );
+    const loginImportsAuth = graph.edges.find(
+      (e) =>
+        e.source === loginApi.id &&
+        e.target === authLib.id &&
+        e.kind === 'imports' &&
+        e.label.includes('verifyPassword')
+    );
     assert.ok(
-      graph.edges.some(
-        (e) =>
-          e.source === loginApi.id &&
-          e.target === authLib.id &&
-          e.kind === 'imports' &&
-          e.label.includes('verifyPassword')
-      ),
+      loginImportsAuth,
       'Login API imports src/lib/auth.ts with named symbols on edge label'
+    );
+    assert.strictEqual(loginImportsAuth.bidirectional, true, 'imports/exports edge is bidirectional');
+    assert.ok(
+      loginImportsAuth.label.includes('⇄ exports') && loginImportsAuth.reverseLabel?.includes('exports'),
+      'bidirectional edge reflects both imports and exports directions'
     );
     assert.ok(
       graph.edges.some((e) => e.source === loginApi.id && e.target === userEntity.id && e.kind === 'data_access'),
@@ -362,5 +368,146 @@ describe('Live Logic Flowchart Builder & Stream Overlay', () => {
       graph.edges.some((e) => e.source === boardModule.id && e.target === boardNode.id && e.kind === 'implements')
     );
     assert.ok(boardNode.findings?.some((f) => f.includes('Batch reorder index writes')));
+  });
+
+  it('consolidates mutual imports/exports and links HTML scripts bidirectionally without duplicate colliding edges', () => {
+    const sourceFiles = new Map<string, string>([
+      ['index.html', '<!doctype html><html><head><link rel="stylesheet" href="style.css"></head><body><script src="script.js"></script></body></html>'],
+      ['style.css', 'body { margin: 0; }'],
+      ['script.js', 'import { formatValue } from "./utils.js"; export function computeResult(v) { return formatValue(v); }'],
+      ['src/a.ts', 'import { helperB } from "./b"; export function helperA() { return helperB(); }'],
+      ['src/b.ts', 'import { helperA } from "./a"; export function helperB() { return helperA ? 1 : 0; }'],
+      ['utils.js', 'export function formatValue(v) { return String(v); }'],
+    ]);
+
+    const graph = buildLogicFlowFromSnapshot({
+      conversationId: 'test-bidir',
+      projectTitle: 'Bidirectional Graph Test',
+      currentStage: 'Coder',
+      pipelineStatus: 'Completed',
+      specs: {
+        'architecture.md': [
+          '### Tech Stack',
+          '- Vanilla JS',
+          '### Project Folder Structure',
+          'project-root/',
+          '├── index.html',
+          '├── style.css',
+          '├── script.js',
+          '├── utils.js',
+          '└── src/',
+          '    ├── a.ts',
+          '    └── b.ts',
+          '### Project Files',
+          '- index.html',
+          '- style.css',
+          '- script.js',
+          '- utils.js',
+          '- src/a.ts',
+          '- src/b.ts',
+          '### Modules',
+          '**Core**',
+          '- Responsibility: Core app logic',
+          '- Owned Files: index.html, style.css, script.js, utils.js, src/a.ts, src/b.ts',
+          '- Depends On: None',
+          '### Conventions',
+          '- Vanilla JS',
+        ].join('\n'),
+      },
+      sourceFiles,
+    });
+
+    const nodeA = graph.nodes.find((n) => n.kind !== 'module' && n.files.includes('src/a.ts'));
+    const nodeB = graph.nodes.find((n) => n.kind !== 'module' && n.files.includes('src/b.ts'));
+    const htmlNode = graph.nodes.find((n) => n.kind !== 'module' && n.files.includes('index.html'));
+    const scriptNode = graph.nodes.find((n) => n.kind !== 'module' && n.files.includes('script.js'));
+    const cssNode = graph.nodes.find((n) => n.kind !== 'module' && n.files.includes('style.css'));
+    assert.ok(nodeA && nodeB && htmlNode && scriptNode && cssNode);
+
+    const mutualEdges = graph.edges.filter(
+      (e) =>
+        e.kind === 'imports' &&
+        ((e.source === nodeA.id && e.target === nodeB.id) ||
+          (e.source === nodeB.id && e.target === nodeA.id))
+    );
+    assert.strictEqual(mutualEdges.length, 1, 'Mutual imports consolidate into one bidirectional edge');
+    assert.strictEqual(mutualEdges[0].bidirectional, true);
+    assert.ok(mutualEdges[0].label.includes('⇄'));
+
+    const htmlToScript = graph.edges.find(
+      (e) => e.source === htmlNode.id && e.target === scriptNode.id && e.kind === 'imports'
+    );
+    assert.ok(htmlToScript);
+    assert.strictEqual(htmlToScript.bidirectional, true, 'HTML script link is bidirectional');
+
+    const htmlToCss = graph.edges.find(
+      (e) => e.source === htmlNode.id && e.target === cssNode.id && e.kind === 'imports'
+    );
+    assert.ok(htmlToCss);
+    assert.notStrictEqual(htmlToCss.bidirectional, true, 'Plain CSS link stays directional');
+  });
+
+  it('wires planned bidirectional script/export edges from architecture Entry Point and forward blueprint dependencies before Coder runs', () => {
+    const graph = buildLogicFlowFromSnapshot({
+      conversationId: 'test-planned-bidir',
+      projectTitle: 'Planned Specs Flow Test',
+      currentStage: 'Architect',
+      pipelineStatus: 'Active',
+      specs: {
+        'architecture.md': [
+          '### Tech Stack',
+          '- Plain HTML/CSS/JS',
+          '### Project Folder Structure',
+          'project-root/',
+          '├── index.html',
+          '├── script.js',
+          '└── helper.js',
+          '### Project Files',
+          '- index.html',
+          '- script.js',
+          '- helper.js',
+          '### Modules',
+          '**Frontend Application**',
+          '- Responsibility: UI and interactions.',
+          '- Owned Files: index.html, script.js, helper.js',
+          '- Depends On: None',
+          '### Conventions',
+          '- **Entry Point**: index.html loads script.js via `<script>` tag',
+        ].join('\n'),
+        'blueprint.md': [
+          '### File: script.js',
+          '- **Owner Module**: Frontend Application',
+          '- **Purpose**: Event wiring.',
+          '- **Dependencies**: helper.js',
+          '- **Exports**: initBoard',
+          '',
+          '### File: helper.js',
+          '- **Owner Module**: Frontend Application',
+          '- **Purpose**: Math helpers.',
+          '- **Dependencies**: None',
+          '- **Exports**: formatTotal',
+        ].join('\n'),
+      },
+      sourceFiles: new Map<string, string>(),
+    });
+
+    const htmlNode = graph.nodes.find((n) => n.kind !== 'module' && n.files.includes('index.html'));
+    const scriptNode = graph.nodes.find((n) => n.kind !== 'module' && n.files.includes('script.js'));
+    const helperNode = graph.nodes.find((n) => n.kind !== 'module' && n.files.includes('helper.js'));
+    assert.ok(htmlNode && scriptNode && helperNode);
+
+    const htmlScriptEdge = graph.edges.find(
+      (e) => e.source === htmlNode.id && e.target === scriptNode.id && e.kind === 'imports'
+    );
+    assert.ok(htmlScriptEdge, 'Architecture Entry Point wires index.html -> script.js');
+    assert.strictEqual(htmlScriptEdge.bidirectional, true);
+    assert.ok(htmlScriptEdge.label.includes('⇄'));
+
+    const scriptHelperEdge = graph.edges.find(
+      (e) => e.source === scriptNode.id && e.target === helperNode.id && e.kind === 'imports'
+    );
+    assert.ok(scriptHelperEdge, 'Forward blueprint dependency wires script.js -> helper.js');
+    assert.strictEqual(scriptHelperEdge.bidirectional, true);
+    assert.ok(scriptHelperEdge.label.includes('formatTotal'));
   });
 });

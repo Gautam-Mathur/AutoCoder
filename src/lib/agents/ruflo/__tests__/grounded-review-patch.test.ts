@@ -1,6 +1,7 @@
 import { after, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert';
 import { prisma } from '../../../db';
+import { runInferenceTurn } from '../../inference';
 import {
   computeHardwareInferenceEnvelope,
   evictOtherModelsIfLowRam,
@@ -16,7 +17,10 @@ import {
   runInflowAuditAndDiscussion,
   reviewDraftArtifactBeforeFinalization,
 } from '../meeting-room';
-import { verifyFindingAgainstDraft } from '../meeting-room/draft-review-grounding';
+import {
+  detectDeterministicFindingViolation,
+  verifyFindingAgainstDraft,
+} from '../meeting-room/draft-review-grounding';
 import { attemptDeterministicDocumentRepair } from '../contract-self-healer';
 import {
   isValidBaselineDraft,
@@ -35,8 +39,10 @@ import {
 import {
   applyIncrementalDocumentPatch,
   createDocumentSnapshot,
+  findMissedDirectiveTargets,
   formatIncrementalRevisionPacket,
   parsePatchResponse,
+  planSectionScopedDirectives,
   renderLiveIncrementalPreview,
 } from '../contracts/incremental-patcher';
 
@@ -1050,6 +1056,592 @@ describe('Phases 1-3: Explicit 7B Routing, Grounded Multi-Finding Review & Incre
       tsLive,
       'export default function HomePage() {\n  return <main>Storefront</main>;\n}',
       'Code file live stream must still extract clean source code from fence'
+    );
+  });
+
+  it('Phase 11: Rejects no-op SEARCH/REPLACE patches, batches multi-section directives, verifies delta coverage, and fixes grounding without muting real alarms', () => {
+    const specDraft = [
+      '### Database Design',
+      '**User**',
+      '- id: Int @id @default(autoincrement())',
+      '- email: String @unique',
+      '- password: String',
+      '- role: String @default("user")',
+      '',
+      '**Product**',
+      '- id: Int @id @default(autoincrement())',
+      '- title: String',
+      '',
+      '### Seed Data',
+      '- User: { email: "admin@example.com", password: "hashed_password", role: "admin" }',
+      '',
+      '### API Endpoints',
+      '**POST /api/auth/login**',
+      '- Request Body: { email: String, password: String }',
+      '- Auth Required: No',
+      '',
+      '**POST /api/cart**',
+      '- Request Body: { productId: Int, quantity: Int }',
+      '- Auth Required: Yes',
+      '',
+      '**GET /api/admin/products**',
+      '- Auth Required: Yes',
+    ].join('\n');
+
+    const snap = createDocumentSnapshot(specDraft);
+
+    // 1. All-identical SEARCH === REPLACE patch must fail closed with EMPTY_PATCH
+    const noopPatch = parsePatchResponse({
+      rawResponse: [
+        '<<<<<<< SEARCH',
+        '- password: String',
+        '=======',
+        '- password: String',
+        '>>>>>>> REPLACE',
+      ].join('\n'),
+      snapshot: snap,
+      allowHeadingFallback: false,
+    });
+    const noopRes = applyIncrementalDocumentPatch({ baseContent: specDraft, patch: noopPatch });
+    assert.strictEqual(noopRes.applied, false);
+    assert.strictEqual(noopRes.conflicts[0].code, 'EMPTY_PATCH');
+
+    // 2. Section-scoped batching groups Database Design & API Endpoints directives cleanly
+    const directives = [
+      '- [FND-1-1] [Database Design] (ref: SEC-INV-01): Password field in User table is not hashed. -> Fix: Ensure password is hashed via bcrypt.',
+      '- [FND-1-2] [Database Design] (ref: FR-005): Add category field to Product.',
+      '- [FND-1-6] [API Endpoints] (ref: FR-002): POST /api/cart does not validate product existence.',
+      '- [FND-1-7] [API Endpoints] (ref: FR-004): /api/admin/products lacks admin role validation.',
+      '- [FND-1-12] [API Endpoints] (ref: FR-005): Missing GET /api/search endpoint.',
+    ].join('\n');
+    const batches = planSectionScopedDirectives(snap, directives);
+    assert.ok(batches.length >= 2, 'Should partition multi-section directives into focused section batches');
+    assert.ok(batches.some((b) => b.sectionTitles.includes('Database Design')));
+    assert.ok(batches.some((b) => b.sectionTitles.includes('API Endpoints')));
+
+    // 2b. Coupled Architecture sections (Project Folder Structure + Project Files) stay in one batch
+    const archSnap = createDocumentSnapshot([
+      '### Tech Stack',
+      '- Node.js',
+      '### Project Folder Structure',
+      'project-root/',
+      '└── index.html',
+      '### Project Files',
+      '- index.html',
+      '### Modules',
+      '**Frontend**',
+      '- Owned Files: index.html',
+    ].join('\n'));
+    const archDirectives = [
+      '- [FND-1] [Tech Stack]: Add Express.',
+      '- [FND-2] [Project Folder Structure]: Add server.js.',
+      '- [FND-3] [Project Files]: Add server.js.',
+      '- [FND-4] [Modules]: Claim server.js.',
+    ].join('\n');
+    const archBatches = planSectionScopedDirectives(archSnap, archDirectives);
+    const treeBatch = archBatches.find((b) => b.sectionTitles.includes('Project Folder Structure'));
+    assert.ok(treeBatch, 'Tree batch exists');
+    assert.ok(treeBatch.sectionTitles.includes('Project Files'), 'Project Files is coupled with Project Folder Structure');
+
+    // 3. findMissedDirectiveTargets catches when only Product changed while User.password and GET /api/search were skipped
+    const partialEdit = specDraft.replace('- title: String', '- title: String\n- category: String');
+    const missed = findMissedDirectiveTargets({
+      baseContent: specDraft,
+      mergedContent: partialEdit,
+      directives,
+    });
+    assert.ok(missed.some((m) => m.includes('/api/search')), 'Must flag missing /api/search');
+    assert.ok(missed.some((m) => m.includes('password')), 'Must flag untouched User.password');
+
+    // 4. Pattern 2 must NOT auto-resolve validation/authz findings just because /api/cart exists
+    const cartValidationDet = detectDeterministicFindingViolation({
+      finding: {
+        id: 'FND-1-6',
+        severity: 'CRITICAL',
+        targetSection: 'API Endpoints',
+        requirementRef: 'FR-002',
+        validatedSource: 'requirements.md',
+        issue: 'Cart endpoint does not validate product existence.',
+        proposedFix: 'Add validation for product existence in POST /api/cart.',
+        evidence: '',
+        reportedBy: ['Reviewer'],
+        status: 'OPEN',
+        firstCycle: 1,
+      },
+      draftContent: specDraft,
+    });
+    assert.strictEqual(
+      cartValidationDet.deterministicChecked && !cartValidationDet.stillViolated,
+      false,
+      'Must never silently resolve validation defects just because POST /api/cart is present'
+    );
+
+    // Pure missing endpoint DOES auto-resolve once added
+    const searchDetMissing = detectDeterministicFindingViolation({
+      finding: {
+        id: 'FND-1-12',
+        severity: 'CRITICAL',
+        targetSection: 'API Endpoints',
+        requirementRef: 'FR-005',
+        validatedSource: 'requirements.md',
+        issue: 'Missing search endpoint in API.',
+        proposedFix: 'Add GET /api/search endpoint.',
+        evidence: '',
+        reportedBy: ['Coder'],
+        status: 'OPEN',
+        firstCycle: 1,
+      },
+      draftContent: specDraft,
+    });
+    assert.strictEqual(searchDetMissing.stillViolated, true);
+
+    const searchDetPresent = detectDeterministicFindingViolation({
+      finding: {
+        id: 'FND-1-12',
+        severity: 'CRITICAL',
+        targetSection: 'API Endpoints',
+        requirementRef: 'FR-005',
+        validatedSource: 'requirements.md',
+        issue: 'Missing search endpoint in API.',
+        proposedFix: 'Add GET /api/search endpoint.',
+        evidence: '',
+        reportedBy: ['Coder'],
+        status: 'OPEN',
+        firstCycle: 1,
+      },
+      draftContent: `${specDraft}\n\n**GET /api/search**\n- Query Params: { q: String }`,
+    });
+    assert.strictEqual(searchDetPresent.deterministicChecked, true);
+    assert.strictEqual(searchDetPresent.stillViolated, false);
+
+    // 5. verifyFindingAgainstDraft rejects seed/public-login noise while preserving real defects
+    const seedNoise = verifyFindingAgainstDraft({
+      issue: 'Sensitive data exposed in seed data.',
+      proposedFix: 'Hash passwords and remove sensitive data from seed data.',
+      targetSection: 'API Endpoints',
+      requirementRef: 'SEC-INV-02',
+      draftContent: specDraft,
+    });
+    assert.strictEqual(seedNoise.verified, false, 'Already-hashed seed password noise must be rejected');
+
+    const invertedAuthNoise = verifyFindingAgainstDraft({
+      issue: 'User authentication endpoints are not secured.',
+      proposedFix: 'Ensure auth endpoints require authentication.',
+      targetSection: 'API Endpoints',
+      requirementRef: 'FR-001',
+      draftContent: specDraft,
+    });
+    assert.strictEqual(invertedAuthNoise.verified, false, 'Public login/register requiring prior auth must be rejected');
+
+    const realUnhashedPw = verifyFindingAgainstDraft({
+      issue: 'Password field in User table is not hashed.',
+      proposedFix: 'Hash password using bcrypt before storage.',
+      targetSection: 'Database Design',
+      requirementRef: 'SEC-INV-01',
+      draftContent: specDraft,
+    });
+    assert.strictEqual(realUnhashedPw.verified, true, 'Real unhashed User.password defect must NEVER be silenced');
+
+    const realAdminRole = verifyFindingAgainstDraft({
+      issue: 'Admin endpoints lack role validation.',
+      proposedFix: 'Require admin role on /api/admin/products.',
+      targetSection: 'API Endpoints',
+      requirementRef: 'FR-004',
+      draftContent: specDraft,
+    });
+    assert.strictEqual(realAdminRole.verified, true, 'Real missing admin role defect must NEVER be silenced');
+  });
+
+  it('Phase 12: Deduplicates identical repeated SEARCH/REPLACE hunks, rejects conflicting edits, blocks requirement-contradicting findings, and routes spec-defined implementation claims downstream', async () => {
+    const { cid, run } = await seedConv('phase12-dup-and-scope');
+    const baseSpec = [
+      '### Database Design',
+      '**User**',
+      '- email: String @unique',
+      '- password: String',
+      '',
+      '### API Endpoints',
+      '**GET /api/products**',
+      '- Auth Required: No',
+      '',
+      '**POST /api/cart**',
+      '- Request Body: { productId: Int, quantity: Int }',
+      '- Auth Required: Yes',
+      '',
+      '**POST /api/admin/products**',
+      '- Auth Required: Yes',
+      '',
+      '### Middleware',
+      '**AuthMiddleware**',
+      '- Purpose: Validates JWT tokens for protected routes.',
+    ].join('\n');
+
+    const snap = createDocumentSnapshot(baseSpec);
+
+    // 1. Exact duplicate repeated SEARCH/REPLACE hunks (like LLM repeating POST /api/admin/products twice) apply once cleanly
+    const dupIdenticalPatch = parsePatchResponse({
+      rawResponse: [
+        '<<<<<<< SEARCH',
+        '**POST /api/admin/products**',
+        '- Auth Required: Yes',
+        '=======',
+        '**POST /api/admin/products**',
+        '- Auth Required: Yes (Admin role required)',
+        '>>>>>>> REPLACE',
+        '',
+        '<<<<<<< SEARCH',
+        '**POST /api/admin/products**',
+        '- Auth Required: Yes',
+        '=======',
+        '**POST /api/admin/products**',
+        '- Auth Required: Yes (Admin role required)',
+        '>>>>>>> REPLACE',
+      ].join('\n'),
+      snapshot: snap,
+      allowHeadingFallback: false,
+    });
+    const dupApplied = applyIncrementalDocumentPatch({ baseContent: baseSpec, patch: dupIdenticalPatch });
+    assert.strictEqual(dupApplied.applied, true, 'Identical repeated SEARCH/REPLACE blocks must deduplicate cleanly');
+    assert.ok(dupApplied.mergedContent.includes('(Admin role required)'));
+
+    // 2. Conflicting repeated SEARCH_REPLACE on the same anchor MUST still reject with OVERLAPPING_TARGET
+    const conflictingPatch = parsePatchResponse({
+      rawResponse: [
+        '<<<<<<< SEARCH',
+        '**POST /api/admin/products**',
+        '- Auth Required: Yes',
+        '=======',
+        '**POST /api/admin/products**',
+        '- Auth Required: Yes (Admin A)',
+        '>>>>>>> REPLACE',
+        '',
+        '<<<<<<< SEARCH',
+        '**POST /api/admin/products**',
+        '- Auth Required: Yes',
+        '=======',
+        '**POST /api/admin/products**',
+        '- Auth Required: Yes (Admin B)',
+        '>>>>>>> REPLACE',
+      ].join('\n'),
+      snapshot: snap,
+      allowHeadingFallback: false,
+    });
+    const conflictingRes = applyIncrementalDocumentPatch({ baseContent: baseSpec, patch: conflictingPatch });
+    assert.strictEqual(conflictingRes.applied, false);
+    assert.strictEqual(conflictingRes.conflicts[0].code, 'OVERLAPPING_TARGET');
+
+    // 3. Requirement-contradicting findings rejected against requirements.md
+    const reqMd = [
+      '### Functional Requirements',
+      '1. **FR-001 | User Browses Products**',
+      '   - User can browse products anonymously.',
+      '2. **FR-002 | User Adds Item to Cart**',
+      '   - Authenticated users can add items to the cart.',
+    ].join('\n');
+
+    const blanketAuthErr = verifyFindingAgainstDraft({
+      issue: 'API endpoints should not be publicly accessible.',
+      proposedFix: 'Ensure all API endpoints require authentication.',
+      targetSection: 'API Endpoints',
+      requirementRef: 'SEC-INV-02',
+      draftContent: baseSpec,
+      upstreamArtifacts: { 'requirements.md': reqMd },
+    });
+    assert.strictEqual(blanketAuthErr.verified, false, 'Must reject blanket auth demand contradicting anonymous browsing');
+
+    const unauthCartErr = verifyFindingAgainstDraft({
+      issue: 'Missing endpoint to add items to cart without authentication.',
+      proposedFix: 'Add POST /api/cart endpoint without auth.',
+      targetSection: 'API Endpoints',
+      requirementRef: 'FR-002',
+      draftContent: baseSpec,
+      upstreamArtifacts: { 'requirements.md': reqMd },
+    });
+    assert.strictEqual(unauthCartErr.verified, false, 'Must reject unauthenticated POST /api/cart contradicting FR-002');
+
+    // 4. findMissedDirectiveTargets catches Stripe validation gap ("No validation for Stripe API calls")
+    const stripeMissed = findMissedDirectiveTargets({
+      baseContent: baseSpec,
+      mergedContent: dupApplied.mergedContent,
+      directives: '- [FND-1-10] [API Endpoints] (ref: FR-006): No validation for Stripe API calls. -> Fix: Add validation and error handling for Stripe API responses.',
+    });
+    assert.ok(stripeMissed.some((m) => /validation/i.test(m)), 'Must flag missed Stripe validation directive');
+
+    // 5. Already-defined AuthMiddleware "is not implemented" on System routes to DOWNSTREAM_HANDOFF -> Coder
+    const systemReview = await reviewDraftArtifactBeforeFinalization({
+      conversationId: cid,
+      pipelineRunId: run.id,
+      stageName: 'System',
+      artifactName: 'backend_spec.md',
+      draftContent: baseSpec,
+      upstreamArtifacts: { 'requirements.md': reqMd },
+      importanceLevel: 'LEVEL_3_COLLECTIVE',
+      recommendedAgents: ['Security'],
+      originalObjective: 'E-commerce storefront',
+      maxRevisionCycles: 1,
+      inferenceTurnFn: async (_msgs, ctx) => {
+        if (ctx?.agentName === 'Security') {
+          return {
+            content: JSON.stringify({
+              hasContribution: true,
+              findings: [
+                {
+                  severity: 'CRITICAL',
+                  targetSection: 'Middleware',
+                  requirementRef: 'SEC-INV-04',
+                  issue: 'AuthMiddleware is not implemented.',
+                  proposedFix: 'Implement AuthMiddleware to validate JWT tokens.',
+                  evidence: 'Middleware section defines AuthMiddleware.',
+                },
+              ],
+            }),
+            toolCalls: [],
+            provider: 'ollama',
+            model: 'qwen2.5:7b',
+            durationMs: 10,
+          };
+        }
+        return {
+          content: JSON.stringify({
+            approveFinalization: true,
+            rationale: 'Middleware already specified in backend_spec.md; implementation handed off to Coder.',
+            revisionDirectives: '',
+            unresolvedConcerns: [],
+          }),
+          toolCalls: [],
+          provider: 'ollama',
+          model: 'qwen2.5:7b',
+          durationMs: 10,
+        };
+      },
+    });
+    assert.strictEqual(
+      systemReview.finalized,
+      true,
+      'Spec-defined AuthMiddleware implementation request must hand off downstream without blocking backend_spec.md'
+    );
+  });
+
+  it('Phase 13: Never falls back to 12B for unattributed calls when tier routing is enabled and scopes residency events by conversationId', async () => {
+    const requestedModels: string[] = [];
+    const seenEvents: ModelResidencyLifecycleEvent[] = [];
+    const unsub = subscribeModelResidencyEvents((evt) => seenEvents.push(evt));
+    try {
+      const turn = await runInferenceTurn(
+        [{ role: 'user', content: 'Classify or adjudicate cleanly' }],
+        {
+          // Deliberately omit agentName to simulate unattributed helper calls
+          conversationId: 'conv-phase13-a',
+          autoPull: false,
+          bypassCache: true,
+          configOverride: {
+            provider: 'ollama',
+            ollamaHost: 'http://127.0.0.1:11434',
+            ollamaModel: 'llama3:8b-instruct',
+            ollamaModel7b: 'qwen2.5:7b',
+            tierRoutingEnabled: true,
+            installedModels: ['qwen2.5:7b', 'gemma3:12b'],
+          },
+          fetchImpl: async (input, init) => {
+            const url = String(input);
+            if (url.endsWith('/api/tags')) {
+              return { ok: true, json: async () => ({ models: [{ name: 'qwen2.5:7b' }, { name: 'gemma3:12b' }] }) };
+            }
+            if (url.endsWith('/api/ps')) {
+              return { ok: true, json: async () => ({ models: [{ name: 'qwen2.5:7b', size: 4_800 * 1024 * 1024 }] }) };
+            }
+            if (url.endsWith('/api/chat')) {
+              const body = init?.body ? JSON.parse(String(init.body)) : {};
+              requestedModels.push(String(body.model));
+              return {
+                ok: true,
+                json: async () => ({
+                  message: { content: '{"ok":true}' },
+                  prompt_eval_count: 10,
+                  eval_count: 5,
+                }),
+              };
+            }
+            return { ok: true, json: async () => ({}) };
+          },
+        }
+      );
+
+      assert.strictEqual(turn.model, 'qwen2.5:7b', 'Unattributed tier-routed turn must use 7B floor instead of fallback model');
+      assert.deepStrictEqual(requestedModels, ['qwen2.5:7b']);
+
+      await prewarmSharedModel({
+        host: 'http://127.0.0.1:11434',
+        modelName: 'qwen2.5:7b',
+        installedModels: ['qwen2.5:7b'],
+        conversationId: 'conv-phase13-b',
+        agentName: 'Queen',
+        fetchImpl: async (input) => {
+          const url = String(input);
+          if (url.endsWith('/api/ps')) {
+            return { ok: true, json: async () => ({ models: [] }) };
+          }
+          return { ok: true, json: async () => ({ done: true }) };
+        },
+      });
+      const tagged = seenEvents.find((e) => e.conversationId === 'conv-phase13-b');
+      assert.ok(tagged, 'Residency events must retain conversationId for per-pipeline isolation');
+      assert.strictEqual(tagged?.agentName, 'Queen');
+    } finally {
+      unsub();
+      resetModelRuntimeForTests();
+    }
+  });
+
+  it('Phase 14: Queen enforces strict role and stage-scope boundaries and caps final-cycle soft parse noise across stages', async () => {
+    const convId = `phase14-scope-${Date.now()}`;
+    createdConvIds.push(convId);
+
+    await prisma.conversation.create({
+      data: {
+        id: convId,
+        title: 'Phase 14 Queen Scope Cap Test',
+        status: 'Active',
+        currentStage: 'Architect',
+        originalPrompt: 'Build a reseller module with auth.',
+      },
+    });
+    const run = await prisma.pipelineRun.create({
+      data: {
+        conversationId: convId,
+        state: 'RUNNING',
+        currentStage: 'Architect',
+      },
+    });
+
+    const archDraft = [
+      '### Tech Stack',
+      '- **Frontend**: React',
+      '- **Frontend Entry Point**: index.html',
+      '- **Backend**: Express',
+      '- **Backend Entry Point**: server.js',
+      '- **Database**: PostgreSQL',
+      '- **ORM**: Prisma',
+      '- **Authentication**: JWT',
+      '- **Build Tool**: Webpack',
+      '- **Additional**: None',
+      '### Project Folder Structure',
+      'project-root/',
+      '├── index.html',
+      '└── server.js',
+      '### Project Files',
+      '- index.html',
+      '- server.js',
+      '### Modules',
+      '**Frontend Application**',
+      '- Responsibility: Renders UI',
+      '- Owned Files: index.html',
+      '- Depends On: None',
+      '- Supports Features: FR-001',
+      '**Backend Application**',
+      '- Responsibility: Serves API',
+      '- Owned Files: server.js',
+      '- Depends On: None',
+      '- Supports Features: FR-001',
+      '### Conventions',
+      '- **File Naming**: camelCase',
+      '- **Import Style**: ES6',
+    ].join('\n');
+
+    let queenCalls = 0;
+    const reviewRes = await reviewDraftArtifactBeforeFinalization({
+      conversationId: convId,
+      pipelineRunId: run.id,
+      stageName: 'Architect',
+      artifactName: 'architecture.md',
+      draftContent: archDraft,
+      upstreamArtifacts: {
+        'requirements.md': '### Functional Requirements\n- FR-001: User registration and roles',
+      },
+      importanceLevel: 'LEVEL_3_COLLECTIVE',
+      recommendedAgents: ['Designer', 'System', 'Reviewer'],
+      originalObjective: 'Build a reseller module with auth.',
+      maxRevisionCycles: 1,
+      inferenceTurnFn: async (_msgs, opts) => {
+        if (opts?.agentName === 'Designer') {
+          // Out-of-role objection (Designer complaining about Prisma SQL & backend routes)
+          return {
+            content: JSON.stringify({
+              hasContribution: true,
+              findings: [
+                {
+                  severity: 'CRITICAL',
+                  targetSection: 'Modules',
+                  requirementRef: 'FR-001',
+                  issue: 'Missing prisma database schema columns and /api/roles route contract in backend endpoint',
+                  proposedFix: 'Add prisma table columns and Additional Routes',
+                  evidence: 'Backend Application',
+                },
+              ],
+            }),
+            model: 'test-7b',
+            provider: 'ollama',
+            toolCalls: [],
+            durationMs: 5,
+          };
+        }
+        if (opts?.agentName === 'System') {
+          // Out-of-stage objection targeting Architect even with [Modules] tag
+          return {
+            content: JSON.stringify({
+              hasContribution: true,
+              findings: [
+                {
+                  severity: 'CRITICAL',
+                  targetSection: 'Modules',
+                  requirementRef: 'FR-001',
+                  issue: 'Missing API endpoint /api/roles CRUD operations in Backend Application',
+                  proposedFix: 'Add Additional Routes',
+                  evidence: 'Backend Application',
+                },
+              ],
+            }),
+            model: 'test-7b',
+            provider: 'ollama',
+            toolCalls: [],
+            durationMs: 5,
+          };
+        }
+        if (opts?.agentName === 'Reviewer') {
+          // Simulate Reviewer malformed JSON on final cycle when zero valid criticals exist
+          return {
+            content: 'NOT_VALID_JSON{{{',
+            model: 'test-7b',
+            provider: 'ollama',
+            toolCalls: [],
+            durationMs: 5,
+          };
+        }
+        queenCalls++;
+        return {
+          content: JSON.stringify({
+            approveFinalization: false,
+            rationale: 'Checking cycle cap',
+            revisionDirectives: '',
+            unresolvedConcerns: [],
+          }),
+          model: 'test-7b',
+          provider: 'ollama',
+          toolCalls: [],
+          durationMs: 5,
+        };
+      },
+    });
+
+    assert.strictEqual(queenCalls, 1);
+    assert.strictEqual(
+      reviewRes.finalized,
+      true,
+      'Out-of-role / downstream findings + non-blocking final-cycle parse warning should be capped and approved by Queen'
+    );
+    assert.ok(
+      reviewRes.rejectedFindings?.some((r) => r.reason.includes('QUEEN_ROLE_BOUNDARY')),
+      'Out-of-role Designer finding must be blocked under QUEEN_ROLE_BOUNDARY'
     );
   });
 });

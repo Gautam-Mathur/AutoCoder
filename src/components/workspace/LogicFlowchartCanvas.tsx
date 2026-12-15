@@ -595,6 +595,24 @@ export function LogicFlowchartCanvas({
     return { incoming, outgoing };
   }, [selectedNode, filteredData.edges, filteredData.nodes]);
 
+  const edgeOffsetById = useMemo(() => {
+    const groups = new Map<string, string[]>();
+    for (const e of filteredData.edges) {
+      const pairKey = e.source < e.target ? `${e.source}||${e.target}` : `${e.target}||${e.source}`;
+      const arr = groups.get(pairKey) || [];
+      arr.push(e.id);
+      groups.set(pairKey, arr);
+    }
+    const offsets = new Map<string, number>();
+    for (const ids of groups.values()) {
+      if (ids.length <= 1) continue;
+      ids.forEach((id, idx) => {
+        offsets.set(id, (idx - (ids.length - 1) / 2) * 18);
+      });
+    }
+    return offsets;
+  }, [filteredData.edges]);
+
   const jumpToNode = (nodeId: string) => {
     setSelectedNodeId(nodeId);
     const pos = layout.posById.get(nodeId);
@@ -839,17 +857,28 @@ export function LogicFlowchartCanvas({
             >
               <defs>
                 {(Object.keys(EDGE_COLORS) as LogicEdgeKind[]).map((kind) => (
-                  <marker
-                    key={kind}
-                    id={`${markerUid}-arrow-${kind}`}
-                    markerWidth="8"
-                    markerHeight="8"
-                    refX="7"
-                    refY="4"
-                    orient="auto"
-                  >
-                    <path d="M 0 1 L 7 4 L 0 7 z" fill={EDGE_COLORS[kind]} />
-                  </marker>
+                  <React.Fragment key={kind}>
+                    <marker
+                      id={`${markerUid}-arrow-${kind}`}
+                      markerWidth="8"
+                      markerHeight="8"
+                      refX="7"
+                      refY="4"
+                      orient="auto"
+                    >
+                      <path d="M 0 1 L 7 4 L 0 7 z" fill={EDGE_COLORS[kind]} />
+                    </marker>
+                    <marker
+                      id={`${markerUid}-arrow-start-${kind}`}
+                      markerWidth="8"
+                      markerHeight="8"
+                      refX="1"
+                      refY="4"
+                      orient="auto"
+                    >
+                      <path d="M 7 1 L 0 4 L 7 7 z" fill={EDGE_COLORS[kind]} />
+                    </marker>
+                  </React.Fragment>
                 ))}
               </defs>
 
@@ -858,11 +887,12 @@ export function LogicFlowchartCanvas({
                 const tgt = layout.posById.get(edge.target);
                 if (!src || !tgt) return null;
 
+                const laneOffset = edgeOffsetById.get(edge.id) || 0;
                 const forward = src.x <= tgt.x;
                 const x1 = forward ? src.x + src.width : src.x;
-                const y1 = src.y + src.height / 2;
+                const y1 = src.y + src.height / 2 + laneOffset;
                 const x2 = forward ? tgt.x : tgt.x + tgt.width;
-                const y2 = tgt.y + tgt.height / 2;
+                const y2 = tgt.y + tgt.height / 2 + laneOffset;
 
                 const dx = Math.max(54, Math.abs(x2 - x1) * 0.45);
                 const c1x = src.visualCol === tgt.visualCol ? x1 + 72 : forward ? x1 + dx : x1 - dx;
@@ -917,6 +947,9 @@ export function LogicFlowchartCanvas({
                       strokeWidth={isFocused || edge.live ? 2.6 : 1.75}
                       strokeOpacity={opacity}
                       strokeDasharray={edge.live || isInFocusedChain ? '7 5' : undefined}
+                      markerStart={
+                        edge.bidirectional ? `url(#${markerUid}-arrow-start-${edge.kind})` : undefined
+                      }
                       markerEnd={`url(#${markerUid}-arrow-${edge.kind})`}
                     >
                       {(edge.live || isInFocusedChain) && (
@@ -1081,7 +1114,7 @@ export function LogicFlowchartCanvas({
         >
           <span className="inline-flex items-center gap-1"><span className="w-2 h-0.5 bg-purple-400 inline-block" /> Navigates</span>
           <span className="inline-flex items-center gap-1"><span className="w-2 h-0.5 bg-sky-400 inline-block" /> Calls API</span>
-          <span className="inline-flex items-center gap-1"><span className="w-2 h-0.5 bg-emerald-400 inline-block" /> Imports</span>
+          <span className="inline-flex items-center gap-1 text-emerald-300"><span aria-hidden="true">⇄</span> Imports / Exports</span>
           <span className="inline-flex items-center gap-1"><span className="w-2 h-0.5 bg-amber-400 inline-block" /> Data/DB</span>
           <span className="text-slate-500">Scroll = Zoom · Drag = Pan</span>
         </div>
@@ -1272,7 +1305,15 @@ export function LogicFlowchartCanvas({
                       className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-slate-950 border border-slate-800 hover:border-slate-500 text-[10px] font-mono text-left cursor-pointer"
                     >
                       <span className="text-slate-200 truncate">{peer.label}</span>
-                      <span className="text-sky-400 shrink-0">{edge.label}</span>
+                      <span className="text-sky-400 shrink-0">
+                        {edge.bidirectional
+                          ? edge.reverseLabel
+                            ? `⇄ ${edge.reverseLabel}`
+                            : edge.label.includes('⇄')
+                            ? edge.label
+                            : `⇄ ${edge.label}`
+                          : edge.label}
+                      </span>
                     </button>
                   ))}
                 </div>
@@ -1290,7 +1331,9 @@ export function LogicFlowchartCanvas({
                       onClick={() => jumpToNode(peer.id)}
                       className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-slate-950 border border-slate-800 hover:border-slate-500 text-[10px] font-mono text-left cursor-pointer"
                     >
-                      <span className="text-emerald-300 shrink-0">{edge.label}</span>
+                      <span className="text-emerald-300 shrink-0">
+                        {edge.bidirectional && !edge.label.includes('⇄') ? `⇄ ${edge.label}` : edge.label}
+                      </span>
                       <span className="text-slate-200 truncate">{peer.label}</span>
                     </button>
                   ))}

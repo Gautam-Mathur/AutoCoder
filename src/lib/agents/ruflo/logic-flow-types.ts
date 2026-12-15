@@ -56,7 +56,9 @@ export interface LogicFlowEdge {
   target: string;
   kind: LogicEdgeKind;
   label: string;
+  reverseLabel?: string;
   detail?: string;
+  bidirectional?: boolean;
   live?: boolean;
 }
 
@@ -182,12 +184,25 @@ function addSpeculativeStreamNodes(
           n.files.some((f) => f.toLowerCase().includes(spec))
         );
         if (targetNode && targetNode.id !== liveId) {
+          const hasTwoWayExchange =
+            names.length > 0 ||
+            targetNode.symbols.length > 0 ||
+            (targetNode.exportDetails?.length || 0) > 0;
+          const preview = names.length > 0 ? names.join(', ') : targetNode.symbols.slice(0, 2).join(', ');
           edges.push({
             id: `live-imp:${liveId}->${targetNode.id}`,
             source: liveId,
             target: targetNode.id,
             kind: 'imports',
-            label: names.length > 0 ? `imports ${names.join(', ')}` : 'imports',
+            label: hasTwoWayExchange
+              ? names.length > 0
+                ? `imports ${names.join(', ')} ⇄ exports`
+                : preview
+                ? `imports ⇄ exports ${preview}`
+                : 'imports ⇄ exports'
+              : 'imports',
+            reverseLabel: hasTwoWayExchange ? (preview ? `exports ${preview}` : 'exports') : undefined,
+            bidirectional: hasTwoWayExchange,
             live: true,
           });
         }

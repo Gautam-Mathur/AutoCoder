@@ -6,7 +6,7 @@ import {
   Message,
   runInferenceTurn,
 } from '../../inference';
-import { pipelineEvents } from '../pipeline-lifecycle';
+import { getPipelineAbortSignal, pipelineEvents } from '../pipeline-lifecycle';
 import {
   isMeetingRoomEnabled,
   sanitizePublicDiscussionContent,
@@ -592,6 +592,7 @@ export async function runChallengeResolutionCycle(params: {
   // If MOCK_INFERENCE=true and no explicit inferenceTurnFn injected, do not hit live localhost Ollama
   const canInvokeLLM = !skipAutonomousLLM && !(process.env.MOCK_INFERENCE === 'true' && !inferenceTurnFn);
   const turnFn = inferenceTurnFn || runInferenceTurn;
+  const effectiveSignal = getPipelineAbortSignal(conversationId);
 
   const agentEvidence: Array<{ agent: string; finding: string; proposedAction: string }> = [];
 
@@ -629,7 +630,14 @@ export async function runChallengeResolutionCycle(params: {
             { role: 'system', content: sysMsg },
             { role: 'user', content: usrMsg },
           ],
-          { temperature: 0.2, maxTokens: 360 }
+          {
+            agentName: agent,
+            mode: 'COLLABORATION',
+            conversationId,
+            signal: effectiveSignal,
+            temperature: 0.2,
+            maxTokens: 360,
+          }
         );
       } catch {
         continue;
@@ -729,7 +737,14 @@ export async function runChallengeResolutionCycle(params: {
               agentEvidence.map((e) => `- ${e.agent}: ${e.finding} -> ${e.proposedAction}`).join('\n'),
           },
         ],
-        { temperature: 0.15, maxTokens: 450 }
+        {
+          agentName: 'Queen',
+          mode: 'COLLABORATION',
+          conversationId,
+          signal: effectiveSignal,
+          temperature: 0.15,
+          maxTokens: 450,
+        }
       );
       const qJson = extractJsonObject(qRes.content);
       if (

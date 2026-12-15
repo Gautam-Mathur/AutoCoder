@@ -62,6 +62,7 @@ export interface ModelResidencyLifecycleEvent {
   phase: 'unloading' | 'unloaded' | 'evict_failed' | 'loading' | 'loaded';
   model: string;
   agentName?: string;
+  conversationId?: string;
   targetModel?: string;
   reason?: string;
   durationMs?: number;
@@ -742,6 +743,8 @@ export async function prewarmSharedModel(params: {
   host?: string;
   installedModels?: string[];
   autoDownload?: boolean;
+  conversationId?: string;
+  agentName?: string;
   warmFn?: () => Promise<boolean>;
   fetchImpl?: FetchLike;
   throwOnFailure?: boolean;
@@ -804,6 +807,8 @@ export async function prewarmSharedModel(params: {
         emitModelResidencyEvent({
           phase: 'loading',
           model: params.modelName,
+          agentName: params.agentName,
+          conversationId: params.conversationId,
           targetModel: params.modelName,
           reason: `Prewarming "${params.modelName}" into RAM`,
         });
@@ -823,6 +828,8 @@ export async function prewarmSharedModel(params: {
           emitModelResidencyEvent({
             phase: 'loaded',
             model: params.modelName,
+            agentName: params.agentName,
+            conversationId: params.conversationId,
             targetModel: params.modelName,
             durationMs: Date.now() - warmStart,
             residentModels: Array.from(new Set([...Array.from(s.loadedModels), params.modelName])),

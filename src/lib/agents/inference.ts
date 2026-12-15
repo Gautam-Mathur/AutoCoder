@@ -98,6 +98,7 @@ export interface InferenceOptions {
   fetchImpl?: (input: any, init?: any) => Promise<any>;
   configOverride?: Partial<LLMConfig>;
   correlationId?: string;
+  conversationId?: string;
   agentName?: string;
   mode?: 'EXECUTION' | 'COLLABORATION';
   priority?: TaskPriority;
@@ -873,6 +874,12 @@ function combineAbortSignals(...signals: AbortSignal[]): AbortSignal {
         provider: options.configOverride.provider,
         ollamaHost: options.configOverride.ollamaHost || 'http://127.0.0.1:11434',
         ollamaModel: options.configOverride.ollamaModel || 'llama3:8b-instruct',
+        ...(options.configOverride.ollamaModel7b ? { ollamaModel7b: options.configOverride.ollamaModel7b } : {}),
+        ...(options.configOverride.ollamaModel14b ? { ollamaModel14b: options.configOverride.ollamaModel14b } : {}),
+        ...(options.configOverride.ollamaModel30b ? { ollamaModel30b: options.configOverride.ollamaModel30b } : {}),
+        ...(typeof options.configOverride.tierRoutingEnabled === 'boolean'
+          ? { tierRoutingEnabled: options.configOverride.tierRoutingEnabled }
+          : {}),
         openaiApiKey: options.configOverride.openaiApiKey || '',
         openaiModel: options.configOverride.openaiModel || 'gpt-4o-mini',
         anthropicApiKey: options.configOverride.anthropicApiKey || '',
@@ -906,7 +913,7 @@ function combineAbortSignals(...signals: AbortSignal[]): AbortSignal {
   const useTierRouting =
     config.provider === 'ollama' &&
     !options.model &&
-    !options.configOverride?.ollamaModel &&
+    (options.configOverride?.tierRoutingEnabled === true || !options.configOverride?.ollamaModel) &&
     config.tierRoutingEnabled !== false;
   const tierModels = useTierRouting
     ? {
@@ -916,13 +923,16 @@ function combineAbortSignals(...signals: AbortSignal[]): AbortSignal {
       }
     : undefined;
 
-  if (options.agentName) {
+  if (options.agentName || useTierRouting) {
     const rawConfiguredModel =
       config.provider === 'ollama'
         ? config.ollamaModel
         : config.provider === 'openai'
         ? config.openaiModel
         : config.anthropicModel;
+
+    const routedAgentName = options.agentName || 'Queen';
+    const routedMode = options.agentName ? options.mode || 'EXECUTION' : options.mode || 'COLLABORATION';
 
     const explicitCollabOverride =
       getPerformanceConfig().fastCollabRoutingEnabled && config.ollamaCollabModel?.trim()
@@ -931,12 +941,12 @@ function combineAbortSignals(...signals: AbortSignal[]): AbortSignal {
 
     try {
       const preRoute = resolveAgentModelRoute({
-        agentName: options.agentName,
+        agentName: routedAgentName,
         provider: config.provider,
         configuredModel: rawConfiguredModel,
         tierModels,
         enableTierRouting: useTierRouting,
-        mode: options.mode || 'EXECUTION',
+        mode: routedMode,
         explicitCollabModel: explicitCollabOverride,
       });
 
@@ -962,24 +972,24 @@ function combineAbortSignals(...signals: AbortSignal[]): AbortSignal {
       }
 
       const route = resolveAgentModelRoute({
-        agentName: options.agentName,
+        agentName: routedAgentName,
         provider: config.provider,
         configuredModel: rawConfiguredModel,
         installedModels: !options.fetchImpl ? effectiveInstalledModels : options.configOverride?.installedModels ? effectiveInstalledModels : undefined,
         tierModels,
         enableTierRouting: useTierRouting,
-        mode: options.mode || 'EXECUTION',
+        mode: routedMode,
         explicitCollabModel: explicitCollabOverride,
       });
       routedTier = route.modelTier;
       if (route.deterministicOnly) {
-        throw new Error(`Deterministic-only agent "${options.agentName}" cannot invoke LLM inference.`);
+        throw new Error(`Deterministic-only agent "${routedAgentName}" cannot invoke LLM inference.`);
       }
       if (config.provider === 'ollama') {
         config.ollamaModel = route.modelTag;
         if (options.correlationId || process.env.MOCK_INFERENCE !== 'true') {
           console.log(
-            `[ModelRouter] agent=${options.agentName} mode=${options.mode || 'EXECUTION'} model=${route.modelTag} reason="${route.reason || 'routed'}"`
+            `[ModelRouter] agent=${options.agentName ? routedAgentName : `${routedAgentName}(unattributed)`} mode=${routedMode} model=${route.modelTag} reason="${route.reason || 'routed'}"`
           );
         }
       }
@@ -1160,6 +1170,7 @@ function combineAbortSignals(...signals: AbortSignal[]): AbortSignal {
             phase: 'loading',
             model: config.ollamaModel,
             agentName: options.agentName,
+            conversationId: options.conversationId,
             targetModel: config.ollamaModel,
             residentModels: evictOutcome?.keptModels || [],
             reason: `Loading "${config.ollamaModel}" for ${options.agentName || 'Agent'} (ctx=${hwEnvelope.numCtx})`,
@@ -1484,6 +1495,7 @@ function combineAbortSignals(...signals: AbortSignal[]): AbortSignal {
       phase: 'loaded',
       model: resolvedModel,
       agentName: options.agentName,
+      conversationId: options.conversationId,
       targetModel: resolvedModel,
       durationMs: loadDurationMs ?? 0,
       reason:

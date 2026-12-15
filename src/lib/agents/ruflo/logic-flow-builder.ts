@@ -588,7 +588,14 @@ export function buildLogicFlowFromSnapshot(input: LogicFlowSnapshotInput): Logic
     return node;
   };
 
-  const addEdge = (source: string, target: string, kind: LogicEdgeKind, label: string, detail?: string) => {
+  const addEdge = (
+    source: string,
+    target: string,
+    kind: LogicEdgeKind,
+    label: string,
+    detail?: string,
+    options?: { bidirectional?: boolean; reverseLabel?: string }
+  ) => {
     if (!source || !target || source === target) return;
     if (!nodeById.has(source) || !nodeById.has(target)) return;
     const dedupKey = `${source}=>${target}:${kind}:${label}`;
@@ -600,7 +607,9 @@ export function buildLogicFlowFromSnapshot(input: LogicFlowSnapshotInput): Logic
       target,
       kind,
       label,
+      ...(options?.reverseLabel ? { reverseLabel: options.reverseLabel } : {}),
       detail,
+      ...(options?.bidirectional ? { bidirectional: true } : {}),
     });
   };
 
@@ -951,16 +960,6 @@ export function buildLogicFlowFromSnapshot(input: LogicFlowSnapshotInput): Logic
         addEdge(modId, node.id, 'implements', edgeLabel);
       }
     }
-
-    // Link Blueprint declared dependencies before Coder runs
-    if (bp) {
-      for (const dep of bp.dependencies) {
-        const depNodeId = fileToNodeId.get(normalizePathKey(dep));
-        if (depNodeId && depNodeId !== node.id) {
-          addEdge(node.id, depNodeId, 'depends_on', 'blueprint dep');
-        }
-      }
-    }
   }
 
   // 7. Wire REAL AST & runtime interaction edges from implemented code
@@ -968,15 +967,60 @@ export function buildLogicFlowFromSnapshot(input: LogicFlowSnapshotInput): Logic
     const srcNodeId = fileToNodeId.get(normKey);
     if (!srcNodeId) continue;
 
-    // File -> imported file (labeled with exact imported symbols!)
+    const srcNode = nodeById.get(srcNodeId);
+
+    // File <-> imported file (two-way arrows for imports ⇄ exports exchange)
     for (const imp of insights.importedFiles) {
       const targetNodeId = fileToNodeId.get(normalizePathKey(imp.path));
       if (targetNodeId && targetNodeId !== srcNodeId) {
-        const label =
+        const targetNode = nodeById.get(targetNodeId);
+        const importedPreview =
           imp.names.length > 0
-            ? `imports ${imp.names.slice(0, 2).join(', ')}${imp.names.length > 2 ? ` +${imp.names.length - 2}` : ''}`
-            : 'imports';
-        addEdge(srcNodeId, targetNodeId, 'imports', label, imp.names.join(', '));
+            ? `${imp.names.slice(0, 2).join(', ')}${imp.names.length > 2 ? ` +${imp.names.length - 2}` : ''}`
+            : '';
+        const targetSymbols = targetNode?.symbols || [];
+        const exportedPreview =
+          importedPreview ||
+          (targetSymbols.length > 0
+            ? `${targetSymbols.slice(0, 2).join(', ')}${targetSymbols.length > 2 ? ` +${targetSymbols.length - 2}` : ''}`
+            : '');
+        const isHtmlToScript =
+          /\.html?$/i.test(normKey) && /\.(?:js|ts|jsx|tsx|mjs|cjs)$/i.test(imp.path);
+        const hasTwoWayExchange =
+          imp.names.length > 0 ||
+          targetSymbols.length > 0 ||
+          (targetNode?.exportDetails?.length || 0) > 0 ||
+          isHtmlToScript;
+
+        const label = hasTwoWayExchange
+          ? importedPreview
+            ? `imports ${importedPreview} ⇄ exports`
+            : exportedPreview
+            ? `imports ⇄ exports ${exportedPreview}`
+            : isHtmlToScript
+            ? 'loads script ⇄ DOM/exports'
+            : 'imports ⇄ exports'
+          : 'imports';
+        const reverseLabel = hasTwoWayExchange
+          ? exportedPreview
+            ? `exports ${exportedPreview}`
+            : isHtmlToScript
+            ? 'DOM / exports'
+            : 'exports'
+          : undefined;
+        const detail =
+          imp.names.length > 0
+            ? imp.names.join(', ')
+            : targetSymbols.length > 0
+            ? targetSymbols.join(', ')
+            : srcNode?.label && targetNode?.label
+            ? `${srcNode.label} ↔ ${targetNode.label}`
+            : undefined;
+
+        addEdge(srcNodeId, targetNodeId, 'imports', label, detail, {
+          bidirectional: hasTwoWayExchange,
+          reverseLabel,
+        });
       }
     }
 
@@ -1011,6 +1055,101 @@ export function buildLogicFlowFromSnapshot(input: LogicFlowSnapshotInput): Logic
       const entityId = entityByLowerName.get(modelRef.toLowerCase());
       if (entityId) {
         addEdge(srcNodeId, entityId, 'data_access', `queries ${modelRef}`);
+      }
+    }
+  }
+
+  // 7b. Link Blueprint declared dependencies & Architecture planned entry-point links prior to Coder
+  const resolveKnownFileNodeId = (rawRef: string): string | undefined => {
+    const clean = normalizePathKey(rawRef);
+    if (!clean) return undefined;
+    const exact = fileToNodeId.get(clean);
+    if (exact) return exact;
+    for (const [k, v] of fileToNodeId.entries()) {
+      if (k === clean || k.endsWith(`/${clean}`)) return v;
+    }
+    return undefined;
+  };
+  const hasFileImportOrDepEdge = (srcId: string, tgtId: string): boolean =>
+    edges.some(
+      (e) =>
+        e.source === srcId &&
+        e.target === tgtId &&
+        (e.kind === 'imports' || e.kind === 'depends_on')
+    );
+
+  for (const bp of blueprintSections) {
+    const srcNorm = normalizePathKey(bp.file);
+    const srcNodeId = fileToNodeId.get(srcNorm);
+    if (!srcNodeId) continue;
+
+    for (const dep of bp.dependencies) {
+      const depNodeId = resolveKnownFileNodeId(dep);
+      if (!depNodeId || depNodeId === srcNodeId || hasFileImportOrDepEdge(srcNodeId, depNodeId)) continue;
+
+      const targetNode = nodeById.get(depNodeId);
+      const targetSymbols = targetNode?.symbols || [];
+      const isHtmlToScript =
+        /\.html?$/i.test(srcNorm) && /\.(?:js|ts|jsx|tsx|mjs|cjs)$/i.test(dep);
+      const hasTwoWayExchange =
+        targetSymbols.length > 0 ||
+        (targetNode?.exportDetails?.length || 0) > 0 ||
+        isHtmlToScript;
+
+      if (hasTwoWayExchange) {
+        const preview =
+          targetSymbols.length > 0
+            ? `${targetSymbols.slice(0, 2).join(', ')}${targetSymbols.length > 2 ? ` +${targetSymbols.length - 2}` : ''}`
+            : '';
+        const label = preview
+          ? `imports ⇄ exports ${preview}`
+          : isHtmlToScript
+          ? 'loads script ⇄ DOM/exports'
+          : 'imports ⇄ exports';
+        const reverseLabel = preview
+          ? `exports ${preview}`
+          : isHtmlToScript
+          ? 'DOM / exports'
+          : 'exports';
+        addEdge(srcNodeId, depNodeId, 'imports', label, targetSymbols.join(', ') || undefined, {
+          bidirectional: true,
+          reverseLabel,
+        });
+      } else {
+        addEdge(srcNodeId, depNodeId, 'depends_on', 'blueprint dep');
+      }
+    }
+  }
+
+  const archSpecText = input.specs['architecture.md'] || '';
+  if (archSpecText) {
+    const refRegex =
+      /\b([a-zA-Z0-9_./-]+\.(?:html?|tsx?|jsx?|mjs|cjs))\s+(?:loads?|imports?|includes?|references?|links?)\s+(?:the\s+)?[`'"]?([a-zA-Z0-9_./-]+\.(?:js|ts|jsx|tsx|mjs|cjs|css))[`'"]?/gi;
+    for (const m of archSpecText.matchAll(refRegex)) {
+      const srcRef = m[1];
+      const tgtRef = m[2];
+      const srcId = resolveKnownFileNodeId(srcRef);
+      const tgtId = resolveKnownFileNodeId(tgtRef);
+      if (!srcId || !tgtId || srcId === tgtId || hasFileImportOrDepEdge(srcId, tgtId)) continue;
+
+      const targetNode = nodeById.get(tgtId);
+      const isHtmlToScript =
+        /\.html?$/i.test(srcRef) && /\.(?:js|ts|jsx|tsx|mjs|cjs)$/i.test(tgtRef);
+      const isStylesheet = /\.css$/i.test(tgtRef);
+      const hasExports = (targetNode?.symbols.length || 0) > 0;
+
+      if (isHtmlToScript) {
+        addEdge(srcId, tgtId, 'imports', 'loads script ⇄ DOM/exports', `${srcRef} ↔ ${tgtRef}`, {
+          bidirectional: true,
+          reverseLabel: 'DOM / exports',
+        });
+      } else if (hasExports && !isStylesheet) {
+        addEdge(srcId, tgtId, 'imports', 'imports ⇄ exports', `${srcRef} ↔ ${tgtRef}`, {
+          bidirectional: true,
+          reverseLabel: 'exports',
+        });
+      } else {
+        addEdge(srcId, tgtId, 'imports', isStylesheet ? 'loads style' : 'imports');
       }
     }
   }
@@ -1122,16 +1261,66 @@ export function buildLogicFlowFromSnapshot(input: LogicFlowSnapshotInput): Logic
     }
   }
 
+  // Fold reciprocal opposite-direction edges of the same kind (A->B & B->A) into one clean bidirectional edge.
+  const consolidateReciprocalEdges = (rawEdges: LogicFlowEdge[]): LogicFlowEdge[] => {
+    const out: LogicFlowEdge[] = [];
+    const consumed = new Set<number>();
+
+    const indexByReverse = new Map<string, number[]>();
+    rawEdges.forEach((edge, idx) => {
+      const key = `${edge.source}=>${edge.target}:${edge.kind}`;
+      const list = indexByReverse.get(key) || [];
+      list.push(idx);
+      indexByReverse.set(key, list);
+    });
+
+    rawEdges.forEach((edge, idx) => {
+      if (consumed.has(idx)) return;
+      consumed.add(idx);
+
+      const reverseKey = `${edge.target}=>${edge.source}:${edge.kind}`;
+      const revList = indexByReverse.get(reverseKey);
+      const revIdx = revList?.find((candidateIdx) => !consumed.has(candidateIdx));
+
+      if (revIdx === undefined) {
+        out.push(edge);
+        return;
+      }
+
+      consumed.add(revIdx);
+      const rev = rawEdges[revIdx];
+      const stripExchangeSuffix = (text: string) => text.replace(/\s*⇄.*$/, '').trim();
+      const fwdPart = stripExchangeSuffix(edge.label);
+      const revPart = stripExchangeSuffix(rev.label);
+      const combinedLabel =
+        fwdPart === revPart ? `${fwdPart} ⇄` : `${fwdPart} ⇄ ${revPart}`;
+      const combinedDetail = [edge.detail, rev.detail].filter(Boolean).join(' | ') || undefined;
+
+      out.push({
+        ...edge,
+        label: combinedLabel,
+        reverseLabel: revPart,
+        detail: combinedDetail,
+        bidirectional: true,
+        live: edge.live || rev.live || undefined,
+      });
+    });
+
+    return out;
+  };
+
+  const finalEdges = consolidateReciprocalEdges(edges);
+
   return {
     conversationId: input.conversationId,
     projectTitle: input.projectTitle,
     currentStage: input.currentStage,
     pipelineStatus: input.pipelineStatus,
     nodes,
-    edges,
+    edges: finalEdges,
     stats: {
       totalNodes: nodes.length,
-      totalEdges: edges.length,
+      totalEdges: finalEdges.length,
       implementedFiles: nodes.filter((n) => n.status === 'implemented' || n.status === 'verified').length,
       plannedFiles: nodes.filter((n) => n.status === 'planned' || n.status === 'specifying').length,
       featuresCount: nodes.filter((n) => n.kind === 'feature').length,
