@@ -176,6 +176,129 @@ project-root/
       assert.strictEqual(recheck.valid, true, `Expected repaired arch to pass, got: ${recheck.errors.join('; ')}`);
     });
 
+    it('syncs Project Files inventory and claims newly added tree files when folder structure expands ahead of Project Files', () => {
+      const brokenArch = `### Tech Stack
+- **Frontend**: Plain HTML/CSS/JS
+- **Frontend Entry Point**: index.html
+- **Backend**: Node.js/Express
+- **Backend Entry Point**: server.js
+- **Database**: MongoDB
+- **ORM**: Mongoose
+- **Authentication**: Passport.js
+- **Build Tool**: None
+- **Additional**: Reseller Module
+
+### Project Folder Structure
+project-root/
+├── index.html
+├── style.css
+├── script.js
+├── README.md
+├── server.js
+├── routes/
+│   └── auth.js
+└── models/
+    └── User.js
+
+### Project Files
+- index.html
+- style.css
+- script.js
+- README.md
+
+### Modules
+
+**Frontend Application**
+- Responsibility: Handles frontend UI interactions.
+- Owned Files: index.html, style.css, script.js
+- Depends On: None
+- Supports Features: User UI
+
+### Conventions
+- **File Naming**: camelCase
+- **Function Naming**: camelCase
+- **Import Style**: ES6
+- **Entry Point**: index.html loads script.js`;
+
+      const initialCheck = validateArchitectureArtifact(brokenArch);
+      assert.strictEqual(initialCheck.valid, false);
+      assert.ok(initialCheck.errors.some((e) => e.includes('Project Files inventory is missing tree file "server.js"')));
+
+      const repair = attemptDeterministicDocumentRepair({
+        stageName: 'Architect',
+        candidateContent: brokenArch,
+        errors: initialCheck.errors,
+      });
+
+      assert.strictEqual(repair.repaired, true);
+      const recheck = validateArchitectureArtifact(repair.content);
+      assert.strictEqual(recheck.valid, true, `Expected synced arch to pass, got: ${recheck.errors.join('; ')}`);
+      assert.ok(repair.content.includes('- server.js'));
+      assert.ok(repair.content.includes('- routes/auth.js'));
+      assert.ok(repair.content.includes('- models/User.js'));
+    });
+
+    it('strips unsupported module bullet fields like Additional Routes and deduplicates Tech Stack/Conventions keys', () => {
+      const brokenArch = `### Tech Stack
+- **Frontend**: React
+- **Frontend Entry Point**: index.html
+- **Backend**: Express
+- **Backend Entry Point**: server.js
+- **Database**: PostgreSQL
+- **ORM**: Prisma
+- **Database**: PostgreSQL
+- **Authentication**: JWT
+- **Build Tool**: Webpack
+- **Additional**: None
+
+### Project Folder Structure
+project-root/
+├── index.html
+└── server.js
+
+### Project Files
+- index.html
+- server.js
+
+### Modules
+
+**Frontend Application**
+- Responsibility: Renders UI
+- Owned Files: index.html
+- Depends On: None
+- Supports Features: UI
+
+**Backend Application**
+- Responsibility: Serves backend routes
+- Owned Files: server.js
+- Depends On: None
+- Supports Features: API
+- Additional Routes: /api/roles, /api/permissions
+
+### Conventions
+- **File Naming**: camelCase
+- **Function Naming**: camelCase
+- **Import Style**: ES6
+- **Entry Point**: index.html loads server.js
+- **File Naming**: camelCase`;
+
+      const initialCheck = validateArchitectureArtifact(brokenArch);
+      assert.strictEqual(initialCheck.valid, false);
+      assert.ok(initialCheck.errors.some((e) => e.includes('Unknown module field "Additional Routes"')));
+
+      const repair = attemptDeterministicDocumentRepair({
+        stageName: 'Architect',
+        candidateContent: brokenArch,
+        errors: initialCheck.errors,
+      });
+
+      assert.strictEqual(repair.repaired, true);
+      const recheck = validateArchitectureArtifact(repair.content);
+      assert.strictEqual(recheck.valid, true, `Expected clean arch after stripping Additional Routes, got: ${recheck.errors.join('; ')}`);
+      assert.ok(!repair.content.includes('Additional Routes'));
+      assert.strictEqual(repair.content.match(/-\s*\*\*Database\*\*:\s*PostgreSQL/g)?.length, 1);
+    });
+
     it('never mutates Security or Reviewer reports', () => {
       const res = attemptDeterministicDocumentRepair({
         stageName: 'Security',

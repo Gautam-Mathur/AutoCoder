@@ -215,7 +215,7 @@ export async function generateStageCandidate(params: {
       { role: 'system', content: AGENT_DEFS[params.agentName as keyof typeof AGENT_DEFS]?.systemPrompt || '' },
       { role: 'user', content: `${params.userPromptText}\n\n[CONTEXT]\n${contextStr}` },
     ],
-    { agentName: params.agentName, mode: 'EXECUTION', signal: params.executionSignal }
+    { agentName: params.agentName, mode: 'EXECUTION', conversationId: params.conversationId, signal: params.executionSignal }
   );
 
   const content = sanitizeStageOutput(result, EXPECTED_FIRST_HEADERS[params.agentName]);
@@ -419,7 +419,10 @@ export async function runOrchestrator(
   };
 
   unsubscribeModelEvents = subscribeModelResidencyEvents((mEvt) => {
-    const actor = mEvt.agentName || activeRunStage;
+    if (mEvt.conversationId && mEvt.conversationId !== conversationId) {
+      return;
+    }
+    const actor = mEvt.agentName || (mEvt.conversationId ? activeRunStage : 'System');
     const label =
       mEvt.phase === 'unloading'
         ? `🔄 Unloading idle model "${mEvt.model}"${mEvt.targetModel ? ` before "${mEvt.targetModel}"` : ''}...`
@@ -457,7 +460,7 @@ export async function runOrchestrator(
 
     // Classification Gate (skip if resuming from mid-pipeline stage)
     if (!startStage) {
-      const classification = await classifyIsSoftwareRequest(userPrompt, executionSignal);
+      const classification = await classifyIsSoftwareRequest(userPrompt, executionSignal, conversationId);
       if (!classification.isSoftware) {
         emit({
           type: 'PIPELINE_ERROR',
@@ -491,6 +494,8 @@ export async function runOrchestrator(
               host: cfg.ollamaHost,
               installedModels: cfg.installedModels,
               autoDownload: true,
+              conversationId,
+              agentName: startStage || 'Queen',
             });
           }
           return false;
@@ -709,6 +714,8 @@ export async function runOrchestrator(
                 host: cfg.ollamaHost,
                 installedModels: cfg.installedModels,
                 autoDownload: false,
+                conversationId,
+                agentName: nextLlmStage,
               });
             })
             .catch(() => {});

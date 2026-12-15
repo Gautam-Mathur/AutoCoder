@@ -55,6 +55,7 @@ export interface ApplyPatchResult {
   mergedContent: string;
   mergedHash: string;
   touchedSections: string[];
+  noOpCount?: number;
   conflicts: PatchConflict[];
 }
 
@@ -519,6 +520,7 @@ export function applyIncrementalDocumentPatchCore(
     patch: IncrementalPatchRequest;
     allowRebaseIfUniqueAndUnchanged?: boolean;
     allowStructuralDrops?: boolean;
+    allowNoOp?: boolean;
   },
   hashFn: HashFn = defaultPreviewHash
 ): ApplyPatchResult {
@@ -527,6 +529,7 @@ export function applyIncrementalDocumentPatchCore(
     patch,
     allowRebaseIfUniqueAndUnchanged = false,
     allowStructuralDrops = false,
+    allowNoOp = false,
   } = params;
   const snapshot = createDocumentSnapshotCore(baseContent, hashFn);
   const conflicts: PatchConflict[] = [];
@@ -615,9 +618,10 @@ export function applyIncrementalDocumentPatchCore(
 
   let workingDoc = snapshot.rawContent;
   let workingSections: SnapshotSection[] = snapshot.sections.map((s) => ({ ...s }));
-  const seenTargets = new Set<string>();
+  const seenTargets = new Map<string, string>();
   const touchedSections: string[] = [];
   let usedSectionOps = false;
+  let noOpCount = 0;
 
   const rebuildDocFromSections = () => {
     const parts = [
@@ -636,7 +640,15 @@ export function applyIncrementalDocumentPatchCore(
         ? `ITEM:${normalizeHeadingKey(targetName)}::${(op.itemKey || '').trim().toLowerCase()}`
         : `SEC:${normalizeHeadingKey(targetName)}`;
 
+    const normReplace = (op.content || '').replace(/\r\n/g, '\n').trim();
+    const opSig = op.op === 'SEARCH_REPLACE' ? normReplace : `__SECTION_OP__`;
+
     if (seenTargets.has(targetKey)) {
+      // Idempotently deduplicate identical repeated SEARCH/REPLACE hunks emitted by LLMs
+      // while rejecting genuine conflicting edits that target the same anchor/section differently.
+      if (op.op === 'SEARCH_REPLACE' && seenTargets.get(targetKey) === opSig) {
+        continue;
+      }
       conflicts.push({
         code: 'OVERLAPPING_TARGET',
         target: targetName || targetKey,
@@ -644,9 +656,14 @@ export function applyIncrementalDocumentPatchCore(
       });
       continue;
     }
-    seenTargets.add(targetKey);
+    seenTargets.set(targetKey, opSig);
 
     if (op.op === 'SEARCH_REPLACE') {
+      const normSearch = (op.searchText || '').replace(/\r\n/g, '\n').trim();
+      if (normSearch && normSearch === normReplace) {
+        noOpCount++;
+        continue;
+      }
       const srRes = replaceSearchBlockInDoc(workingDoc, op.searchText || '', op.content);
       if (!srRes.ok) {
         conflicts.push({
@@ -781,6 +798,27 @@ export function applyIncrementalDocumentPatchCore(
         .join('\n\n') + (snapshot.rawContent.endsWith('\n') ? '\n' : '')
     : workingDoc;
 
+  if (!allowNoOp && (mergedContent === snapshot.rawContent || noOpCount === patch.operations.length)) {
+    return {
+      applied: false,
+      rebased,
+      mergedContent: snapshot.rawContent,
+      mergedHash: snapshot.documentHash,
+      touchedSections: [],
+      noOpCount,
+      conflicts: [
+        {
+          code: 'EMPTY_PATCH',
+          target: 'document',
+          message:
+            noOpCount > 0
+              ? `Patch emitted ${noOpCount} identical no-op SEARCH/REPLACE block(s) with zero net edits. Emit only changed lines.`
+              : 'Patch produced zero net changes to the document.',
+        },
+      ],
+    };
+  }
+
   if (!allowStructuralDrops) {
     const beforeSig = extractStructuralSignatures(snapshot.rawContent);
     const afterSig = extractStructuralSignatures(mergedContent);
@@ -823,6 +861,7 @@ export function applyIncrementalDocumentPatchCore(
     mergedContent,
     mergedHash: hashFn(mergedContent),
     touchedSections: Array.from(new Set(touchedSections)),
+    noOpCount,
     conflicts: [],
   };
 }
@@ -934,6 +973,7 @@ export function renderLiveIncrementalPreview(params: {
       },
       allowRebaseIfUniqueAndUnchanged: true,
       allowStructuralDrops: true,
+      allowNoOp: true,
     });
     if (stepRes.applied) {
       previewDoc = stepRes.mergedContent;

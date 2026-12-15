@@ -155,7 +155,8 @@ export async function handleInfrastructurePause(
 
 export async function classifyIsSoftwareRequest(
   prompt: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  conversationId?: string
 ): Promise<{ isSoftware: boolean; reason: string | null }> {
   try {
     const systemPrompt = `You are a strict software utility classifier.
@@ -171,6 +172,7 @@ Do not output any markdown code blocks, explanation text, or extra characters. R
       {
         agentName: 'Queen',
         mode: 'COLLABORATION',
+        conversationId,
         temperature: 0.1,
         format: 'json',
         maxTokens: 150,

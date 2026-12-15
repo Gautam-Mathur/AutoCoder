@@ -505,7 +505,17 @@ export function detectDeterministicFindingViolation(params: {
   }
 
   // Pattern 2: Missing explicit file path or API route cited in issue/proposedFix
-  const paths = (`${finding.issue} ${finding.proposedFix}`).match(
+  // Only auto-resolve when the finding is strictly about the missing route/file itself —
+  // never mark validation, role, authz, or security defects resolved merely because the route string exists.
+  const combinedFindingText = `${finding.issue} ${finding.proposedFix}`;
+  const isPureMissingPathClaim =
+    /\b(?:missing|absent|not\s+(?:present|defined|included|listed)|add\s+(?:a\s+)?(?:new\s+)?(?:endpoint|route|file)|implement\s+(?:the\s+)?missing)\b/i.test(
+      finding.issue
+    ) &&
+    !/\b(?:validat|exist(?:ence)?|stock|auth(?:entication|orization)?|role|admin|permission|hash|bcrypt|argon|protect|secur|sanitiz|redac|expos|rate\s*limit)\b/i.test(
+      combinedFindingText
+    );
+  const paths = combinedFindingText.match(
     /(?:\/api\/[a-zA-Z0-9_\-\/\[\]:]+|[a-zA-Z0-9_\-\/]+\.(?:ts|tsx|js|jsx|prisma))/g
   );
   if (paths && paths.length > 0) {
@@ -517,11 +527,13 @@ export function detectDeterministicFindingViolation(params: {
         evidence: `Referenced path/endpoint still absent from draft: ${missing.join(', ')}`,
       };
     }
-    return {
-      deterministicChecked: true,
-      stillViolated: false,
-      evidence: `Referenced path(s)/endpoint(s) present in draft: ${paths.join(', ')}`,
-    };
+    if (isPureMissingPathClaim) {
+      return {
+        deterministicChecked: true,
+        stillViolated: false,
+        evidence: `Referenced path(s)/endpoint(s) present in draft: ${paths.join(', ')}`,
+      };
+    }
   }
 
   return {
@@ -548,30 +560,94 @@ export function verifyFindingAgainstDraft(params: {
   const issueLower = issue.toLowerCase();
   const sections = parseDraftIntoSections(draftContent);
 
-  // 1. Reject false-positive "password not hashed / plaintext seed password" claims
-  if (/password/i.test(issueLower) && /(?:not\s+hashed|unhashed|plain\s*text|cleartext|stored\s+as\s+plain)/i.test(issueLower)) {
-    if (/seed/i.test(issueLower) || /seed/i.test(targetSection)) {
+  // 1. Reject false-positive "password not hashed / plaintext seed password / sensitive seed data" claims
+  const combinedLower = `${issue} ${proposedFix}`.toLowerCase();
+  if (
+    (/password|credential|sensitive\s+data/i.test(combinedLower) &&
+      /(?:not\s+hashed|unhashed|plain\s*text|cleartext|stored\s+as\s+plain|hashing\s+is\s+not\s+implemented|hash\s+passwords|remove\s+sensitive\s+data|exposed\s+in\s+seed)/i.test(
+        combinedLower
+      ))
+  ) {
+    if (/seed/i.test(combinedLower) || /seed/i.test(targetSection)) {
       const seedSec = sections.find((s) => /seed/i.test(s.heading));
       const seedBody = seedSec ? seedSec.content : draftContent;
       const passwordVals = Array.from(seedBody.matchAll(/password\s*:\s*["']([^"']+)["']/gi)).map((m) => m[1]);
-      if (passwordVals.length > 0 && passwordVals.every((v) => /hash|\$2[aby]\$|bcrypt|argon/i.test(v))) {
+      const hasRawSecret = /(?:sk_live|sk_test|AIza|-----BEGIN|(?:secret|apiKey|token)\s*:\s*["'](?![*<]|placeholder|redacted|hashed)[a-zA-Z0-9_\-]{8,})/i.test(seedBody);
+      if (!hasRawSecret && passwordVals.length > 0 && passwordVals.every((v) => /hash|\$2[aby]\$|bcrypt|argon|placeholder|redacted/i.test(v))) {
         return {
           verified: false,
-          rejectionReason: 'False positive: Seed Data already uses hashed password placeholders rather than plaintext.',
+          rejectionReason: 'False positive: Seed Data already uses hashed password placeholders rather than plaintext credentials.',
         };
       }
-    } else {
+    } else if (/password/i.test(issueLower)) {
       const dbSec = sections.find((s) => /database|schema|model/i.test(s.heading));
       const dbBody = dbSec ? dbSec.content : draftContent;
       const pwLines = dbBody
         .split('\n')
-        .filter((l) => /\bpassword\b/i.test(l) && !/hashed_password/i.test(l));
-      if (pwLines.length > 0 && pwLines.some((l) => /hash/i.test(l))) {
+        .filter((l) => /\bpassword/i.test(l) && !/hashed_password/i.test(l));
+      if (
+        pwLines.length > 0 &&
+        pwLines.some((l) => /\b(?:hash|hashed|passwordhash|bcrypt|argon2?)\b/i.test(l))
+      ) {
         return {
           verified: false,
-          rejectionReason: 'False positive: Database Design User model already marks password as hashed.',
+          rejectionReason: 'False positive: Database Design User model already specifies hashed password storage.',
         };
       }
+    }
+  }
+
+  // 1b. Reject logically inverted claims demanding prior authentication on public login/register endpoints
+  const mentionsAuthEndpoints = /\b(?:user\s+)?auth(?:entication)?\s+endpoints?\b|\/api\/auth\/(?:login|register|signin|signup)/i.test(
+    combinedLower
+  );
+  const demandsPriorAuth = /\b(?:not\s+secured|require\s+auth(?:entication)?|ensure\s+auth\s+endpoints\s+require\s+auth|missing\s+auth(?:entication)?)\b/i.test(
+    combinedLower
+  );
+  const mentionsRealAuthHardening = /\b(?:rate\s*limit|brute\s*force|validat|hash|bcrypt|argon|csrf|captcha|lockout|mfa|2fa|logout|\/me)\b/i.test(
+    combinedLower
+  );
+  if (mentionsAuthEndpoints && demandsPriorAuth && !mentionsRealAuthHardening) {
+    return {
+      verified: false,
+      rejectionReason: 'Contradictory auth claim: public login/registration endpoints cannot require prior JWT authentication before credentials are verified.',
+    };
+  }
+
+  // 1c. Reject findings that directly contradict upstream requirements.md / plan.md constraints
+  const upstreamCombined = Object.values(upstreamArtifacts).join('\n').toLowerCase();
+  if (upstreamCombined) {
+    const demandsAllEndpointsAuthed =
+      /\ball\s+(?:api\s+)?endpoints?\s+(?:should\s+)?require\s+auth|\bapi\s+endpoints?\s+should\s+not\s+be\s+publicly\s+accessible/i.test(
+        combinedLower
+      );
+    const upstreamAllowsAnonymousBrowse =
+      /\b(?:browse\s+products?\s+anonymously|anonymous\s+brows|publicly\s+accessible|without\s+auth(?:entication)?\s+(?:for|to)\s+browse)\b/i.test(
+        upstreamCombined
+      );
+    if (
+      demandsAllEndpointsAuthed &&
+      upstreamAllowsAnonymousBrowse &&
+      /auth required:\s*yes/i.test(draftContent)
+    ) {
+      return {
+        verified: false,
+        rejectionReason: 'Contradicts upstream requirements: public browsing and login/registration endpoints must remain accessible without prior auth while protected routes enforce JWT.',
+      };
+    }
+
+    const demandsUnauthenticatedProtectedEndpoint =
+      /\bwithout\s+auth(?:entication)?\b/i.test(combinedLower) &&
+      /\/api\/(?:cart|checkout|order|admin|profile|account)\b/i.test(combinedLower);
+    const upstreamMandatesAuthForActions =
+      /\b(?:authenticated\s+users?\s+can\s+add\s+items|must\s+be\s+authenticated\s+to\s+add\s+items|depends\s+on:\s*user\s+authentication)\b/i.test(
+        upstreamCombined
+      );
+    if (demandsUnauthenticatedProtectedEndpoint && upstreamMandatesAuthForActions) {
+      return {
+        verified: false,
+        rejectionReason: 'Contradicts upstream requirements and security invariants: cart/checkout/admin routes must require authentication.',
+      };
     }
   }
 

@@ -6,7 +6,7 @@ import {
   Message,
   runInferenceTurn,
 } from '../../inference';
-import { pipelineEvents } from '../pipeline-lifecycle';
+import { getPipelineAbortSignal, pipelineEvents } from '../pipeline-lifecycle';
 import { readVirtualFile } from '../vfs';
 import {
   isMeetingRoomEnabled,
@@ -399,6 +399,7 @@ export async function runCollaborativeIncidentRecovery(params: {
   }
 
   const turnFn = inferenceTurnFn || runInferenceTurn;
+  const effectiveSignal = getPipelineAbortSignal(failureContext.conversationId);
   const hypotheses: IncidentHypothesis[] = [];
   const seenFixFingerprints = new Set<string>();
   const allModifiedFiles = new Set<string>();
@@ -464,7 +465,14 @@ export async function runCollaborativeIncidentRecovery(params: {
             { role: 'system', content: sysMsg },
             { role: 'user', content: usrMsg },
           ],
-          { temperature: 0.2, maxTokens: 450 }
+          {
+            agentName: agent,
+            mode: 'COLLABORATION',
+            conversationId: failureContext.conversationId,
+            signal: effectiveSignal,
+            temperature: 0.2,
+            maxTokens: 450,
+          }
         );
       } catch {
         continue;
@@ -562,7 +570,14 @@ export async function runCollaborativeIncidentRecovery(params: {
             content: `Error: ${failureContext.errorMessage}\nFindings:\n${investigatorFindings.join('\n')}`,
           },
         ],
-        { temperature: 0.15, maxTokens: 450 }
+        {
+          agentName: 'Queen',
+          mode: 'COLLABORATION',
+          conversationId: failureContext.conversationId,
+          signal: effectiveSignal,
+          temperature: 0.15,
+          maxTokens: 450,
+        }
       );
       const qJson = extractJsonObject(qRes.content);
       if (qJson) {
@@ -747,7 +762,14 @@ export async function runCollaborativeIncidentRecovery(params: {
               content: `Root cause: ${confirmedCause}\nFix: ${fixExec.fixSummary}\nVerification: ${verification.summary}`,
             },
           ],
-          { temperature: 0.1, maxTokens: 220 }
+          {
+            agentName: 'Reviewer',
+            mode: 'COLLABORATION',
+            conversationId: failureContext.conversationId,
+            signal: effectiveSignal,
+            temperature: 0.1,
+            maxTokens: 220,
+          }
         );
         const revJson = extractJsonObject(revRes.content);
         if (revJson && typeof revJson.approved === 'boolean') {

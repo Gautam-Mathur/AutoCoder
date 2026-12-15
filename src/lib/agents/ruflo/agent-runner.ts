@@ -70,6 +70,7 @@ export interface RunAgentRuntimeOptions {
     directives: string;
     baselineContent?: string;
     upstreamHints?: string;
+    batchLabel?: string;
     maxOutputTokens?: number;
   };
 }
@@ -203,10 +204,11 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
     ? [
         `You are ${agentName} making DIRECT IN-PLACE TARGETED EDITS inside existing artifact "${patchMode.artifactName}".`,
         `RULES:`,
-        `- Output ONLY exact \`<<<<<<< SEARCH / ======= / >>>>>>> REPLACE\` blocks targeting the specific lines that need to change.`,
-        `- Keep all untouched lines and [LOCKED] sections completely intact — NEVER regenerate the full document.`,
-        `- Copy lines in SEARCH verbatim (exact wording and bullets) so edits apply cleanly in place.`,
-        `- Address EVERY finding in the revision directives while preserving all previously valid items.`,
+        `- Output ONLY minimal \`<<<<<<< SEARCH / ======= / >>>>>>> REPLACE\` blocks (1–4 anchor lines per hunk) targeting ONLY lines that must change or expand.`,
+        `- NEVER output unchanged blocks where SEARCH and REPLACE are identical. NEVER re-echo untouched models, endpoints, files, or sections.`,
+        `- To insert a new item/endpoint inside a section, match 1–2 neighboring anchor lines in SEARCH and return those lines plus the new entry in REPLACE.`,
+        `- Copy anchor lines in SEARCH verbatim so edits apply cleanly in place.`,
+        `- Address EVERY finding in the revision directives while keeping all [LOCKED] and untouched lines completely intact.`,
       ].join('\n')
     : getPrecompiledSystemPrompt({
         agentName,
@@ -536,27 +538,41 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
     included: userContent.includes(`=== ARTIFACT: ${art} ===`),
   }));
 
-  const inflowItemsList = [
-    ...(resolvedInflowArtifacts.filter((a) => a.included).map((a) => a.name)),
-    ...(userContent.includes('Original Request:') || !upstreamContext.trim() ? ['User Prompt'] : []),
-    ...(customUserContent ? ['Directives/Repair Feedback'] : []),
-  ];
+  const inflowItemsList = patchMode
+    ? [
+        patchMode.artifactName,
+        'Revision Directives',
+        ...(patchMode.batchLabel ? [`Sections: ${patchMode.batchLabel}`] : []),
+      ]
+    : [
+        ...(resolvedInflowArtifacts.filter((a) => a.included).map((a) => a.name)),
+        ...(userContent.includes('Original Request:') || !upstreamContext.trim() ? ['User Prompt'] : []),
+        ...(customUserContent ? ['Directives/Repair Feedback'] : []),
+      ];
+
+  const inflowCharCount = patchMode
+    ? patchMode.revisionPacket.length + patchMode.directives.length + (patchMode.upstreamHints?.length || 0)
+    : upstreamContext.length + userPromptText.length;
 
   const inflowDesc = inflowItemsList.length > 0
-    ? `[${inflowItemsList.join(', ')}] (${(upstreamContext.length + userPromptText.length).toLocaleString()} chars)`
+    ? `[${inflowItemsList.join(', ')}] (${inflowCharCount.toLocaleString()} chars)`
     : upstreamContext.trim().length > 0
     ? `Upstream specifications (${upstreamContext.length.toLocaleString()} chars)`
     : userPromptText
     ? `User Prompt (${userPromptText.length.toLocaleString()} chars)`
     : 'System Directives';
 
-  const resolvedInflowFiles = resolvedInflowArtifacts.filter((a) => a.included).map((a) => a.name);
+  const resolvedInflowFiles = patchMode
+    ? [patchMode.artifactName]
+    : resolvedInflowArtifacts.filter((a) => a.included).map((a) => a.name);
   const availableToolNames = permittedTools.map((t) => t.name);
 
   const evtReadingInflow = {
     type: 'AGENT_INFLOW_READING',
     agent: agentName,
-    message: canonicalTargetFile && runtimeOptions?.fileIndex && runtimeOptions?.totalFiles
+    message: patchMode
+      ? `📥 Reading Patch Inflow for "${canonicalTargetFile || patchMode.artifactName}"${patchMode.batchLabel ? ` (${patchMode.batchLabel})` : ''}: ${inflowDesc}`
+      : canonicalTargetFile && runtimeOptions?.fileIndex && runtimeOptions?.totalFiles
       ? `📥 Reading Inflow Context for "${canonicalTargetFile}" (${runtimeOptions.fileIndex}/${runtimeOptions.totalFiles}): ${inflowDesc}`
       : canonicalTargetFile
       ? `📥 Reading Inflow Context for "${canonicalTargetFile}": ${inflowDesc}`
@@ -707,6 +723,7 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
         signal,
         onChunk: onChunkHandler,
         correlationId: trace.correlationId,
+        conversationId,
         agentName,
         priority: 'HIGH',
       },
@@ -733,6 +750,7 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
         signal,
         onChunk: onChunkHandler,
         correlationId: trace.correlationId,
+        conversationId,
         agentName,
         priority: 'HIGH',
       }

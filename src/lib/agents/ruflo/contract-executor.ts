@@ -26,8 +26,10 @@ import {
 import {
   applyIncrementalDocumentPatch,
   createDocumentSnapshot,
+  findMissedDirectiveTargets,
   formatIncrementalRevisionPacket,
   parsePatchResponse,
+  planSectionScopedDirectives,
 } from './contracts/incremental-patcher';
 import { validateImportExportIntegrity } from './import-export-validator';
 import {
@@ -162,7 +164,7 @@ async function runIncrementalDocumentPatch(params: {
     validateMerged = true,
   } = params;
 
-  const snapshot = createDocumentSnapshot(baselineDraft);
+  const initialSnapshot = createDocumentSnapshot(baselineDraft);
   const upstreamHints = Object.entries(upstreamInputs || {})
     .slice(0, 3)
     .map(([name, body]) => {
@@ -177,126 +179,221 @@ async function runIncrementalDocumentPatch(params: {
     .join('\n\n')
     .slice(0, 1400);
 
-  let patchFeedback = '';
+  const directiveBatches = planSectionScopedDirectives(initialSnapshot, directives);
+  let workingBaseline = baselineDraft;
   const MAX_PATCH_TRIES = 2;
 
-  for (let patchTry = 1; patchTry <= MAX_PATCH_TRIES; patchTry++) {
-    const effectiveDirectives = patchFeedback
-      ? `${patchFeedback}\n\n${directives}`
-      : directives;
+  for (let bIdx = 0; bIdx < directiveBatches.length; bIdx++) {
+    const batch = directiveBatches[bIdx];
+    const isLastBatch = bIdx === directiveBatches.length - 1;
+    let batchBaseline = workingBaseline;
+    let patchFeedback = '';
+    let activeDirectives = batch.directivesText;
+    let batchPatched = false;
+    let unlockAllSectionsOnRetry = false;
 
-    const { packet: revisionPacket } = formatIncrementalRevisionPacket({
-      snapshot,
-      directives: effectiveDirectives,
-      artifactName,
-    });
+    for (let patchTry = 1; patchTry <= MAX_PATCH_TRIES; patchTry++) {
+      const snapshot = createDocumentSnapshot(batchBaseline);
+      const effectiveDirectives = patchFeedback
+        ? `${patchFeedback}\n\n${activeDirectives}`
+        : activeDirectives;
+      const scopedSections =
+        batch.sectionTitles.length > 0 && !unlockAllSectionsOnRetry
+          ? batch.sectionTitles
+          : undefined;
 
-    const revisedResult = await runAgent(
-      conversationId,
-      stageName,
-      userPromptText,
-      onEvent,
-      ledger,
-      attempt,
-      '',
-      signal,
-      undefined,
-      targetFile,
-      false,
-      {
-        ...runtimeToolOptions,
-        bufferVfsWrites: true,
-        incrementalPatchMode: {
-          artifactName,
-          baselineContent: baselineDraft,
-          revisionPacket,
-          directives: effectiveDirectives,
-          upstreamHints,
-          maxOutputTokens: 2048,
-        },
-      }
-    );
-
-    const rawPatchText = revisedResult?.content || '';
-    if (!rawPatchText.trim()) {
-      patchFeedback = `[PATCH RETRY ${patchTry}/${MAX_PATCH_TRIES}] Previous response was empty. Output valid <<<<<<< SEARCH / ======= / >>>>>>> REPLACE blocks.`;
-      continue;
-    }
-
-    const parsedPatch = parsePatchResponse({
-      rawResponse: rawPatchText,
-      snapshot,
-      allowHeadingFallback: false,
-    });
-
-    const patchAttempt = applyIncrementalDocumentPatch({
-      baseContent: baselineDraft,
-      patch: parsedPatch,
-      allowRebaseIfUniqueAndUnchanged: false,
-    });
-
-    if (!patchAttempt.applied) {
-      const conflictSummary = patchAttempt.conflicts.map((c) => `${c.code}:${c.message}`).join('; ');
-      onEvent({
-        type: 'AGENT_LOG',
-        agent: stageName,
-        message: `⚠️ Incremental patch rejected for ${artifactName} (try ${patchTry}/${MAX_PATCH_TRIES}): ${conflictSummary}`,
+      const { packet: revisionPacket } = formatIncrementalRevisionPacket({
+        snapshot,
+        directives: effectiveDirectives,
+        artifactName,
+        targetSectionFilter: scopedSections,
       });
-      patchFeedback = `[PATCH CONFLICT RETRY — DO NOT REPEAT]: Prior patch failed (${conflictSummary}). Copy lines VERBATIM into <<<<<<< SEARCH / ======= / >>>>>>> REPLACE without duplicating headings.`;
-      continue;
-    }
 
-    const repairedRevised = attemptDeterministicDocumentRepair({
-      stageName,
-      candidateContent: patchAttempt.mergedContent,
-      errors: [],
-    });
-    const finalMergedDraft = repairedRevised.repaired
-      ? repairedRevised.content
-      : patchAttempt.mergedContent;
-
-    if (validateMerged) {
-      // Validate the COMPLETE merged document before mutating VFS (atomic commit/rollback boundary)
-      const mergedValidation = await validateStageCandidate({
+      const revisedResult = await runAgent(
         conversationId,
-        pipelineRunId,
-        candidate: {
-          stage: stageName,
-          executionId: stageExecutionId,
-          attempt,
-          content: finalMergedDraft,
-          contentHash: createContentHash(finalMergedDraft),
-          generatedAt: new Date(),
-        },
-        upstreamContext: upstreamInputs,
-        evidence: {
-          currentWorkspaceHash,
-          authorized: authorizedForEvidence,
-          ...(workspaceFilesForEvidence ? { workspaceFiles: workspaceFilesForEvidence } : {}),
-        },
+        stageName,
+        userPromptText,
+        onEvent,
+        ledger,
+        attempt,
+        '',
+        signal,
+        undefined,
+        targetFile,
+        false,
+        {
+          ...runtimeToolOptions,
+          bufferVfsWrites: true,
+          incrementalPatchMode: {
+            artifactName,
+            baselineContent: batchBaseline,
+            revisionPacket,
+            directives: effectiveDirectives,
+            upstreamHints,
+            batchLabel: scopedSections?.join(' + ') || 'Full Document',
+            maxOutputTokens: scopedSections ? 1400 : 2048,
+          },
+        }
+      );
+
+      const rawPatchText = revisedResult?.content || '';
+      if (!rawPatchText.trim()) {
+        patchFeedback = `[PATCH RETRY ${patchTry}/${MAX_PATCH_TRIES}] Previous response was empty. Output minimal 1–4 line <<<<<<< SEARCH / ======= / >>>>>>> REPLACE blocks.`;
+        continue;
+      }
+
+      const parsedPatch = parsePatchResponse({
+        rawResponse: rawPatchText,
+        snapshot,
+        allowHeadingFallback: false,
       });
 
-      if (!mergedValidation.accepted) {
-        const errSummary = mergedValidation.errors.join('; ');
+      const patchAttempt = applyIncrementalDocumentPatch({
+        baseContent: batchBaseline,
+        patch: parsedPatch,
+        allowRebaseIfUniqueAndUnchanged: false,
+        allowNoOp: false,
+      });
+
+      if (!patchAttempt.applied) {
+        const conflictSummary = patchAttempt.conflicts.map((c) => `${c.code}:${c.message}`).join('; ');
         onEvent({
           type: 'AGENT_LOG',
           agent: stageName,
-          message: `⚠️ Merged patch failed full-document validation for ${artifactName} (try ${patchTry}/${MAX_PATCH_TRIES}): ${errSummary}`,
+          message: `⚠️ Incremental patch rejected for ${artifactName} (${scopedSections?.join(', ') || 'all'}, try ${patchTry}/${MAX_PATCH_TRIES}): ${conflictSummary}`,
         });
-        patchFeedback = `[VALIDATION RETRY ON PATCH]: Merged document failed validation (${errSummary}). Fix using <<<<<<< SEARCH / ======= / >>>>>>> REPLACE without dropping required sections.`;
+        patchFeedback = `[PATCH REJECTED — DO NOT ECHO UNCHANGED BLOCKS]: ${conflictSummary}. Output ONLY minimal 1–4 line anchor hunks with actual edits.`;
         continue;
       }
+
+      const repairedRevised = attemptDeterministicDocumentRepair({
+        stageName,
+        candidateContent: patchAttempt.mergedContent,
+        errors: [],
+      });
+      let finalMergedDraft = repairedRevised.repaired
+        ? repairedRevised.content
+        : patchAttempt.mergedContent;
+
+      // Validate full cross-section invariants once all batches are assembled (isLastBatch).
+      // Intermediate batches keep structural integrity without rolling back valid partial edits
+      // before later sibling batches (e.g. Project Files / Modules / APIs) can execute.
+      if (validateMerged && isLastBatch) {
+        let mergedValidation = await validateStageCandidate({
+          conversationId,
+          pipelineRunId,
+          candidate: {
+            stage: stageName,
+            executionId: stageExecutionId,
+            attempt,
+            content: finalMergedDraft,
+            contentHash: createContentHash(finalMergedDraft),
+            generatedAt: new Date(),
+          },
+          upstreamContext: upstreamInputs,
+          evidence: {
+            currentWorkspaceHash,
+            authorized: authorizedForEvidence,
+            ...(workspaceFilesForEvidence ? { workspaceFiles: workspaceFilesForEvidence } : {}),
+          },
+        });
+
+        if (!mergedValidation.accepted) {
+          const errorAwareRepair = attemptDeterministicDocumentRepair({
+            stageName,
+            candidateContent: finalMergedDraft,
+            errors: mergedValidation.errors,
+          });
+          if (errorAwareRepair.repaired) {
+            const rechecked = await validateStageCandidate({
+              conversationId,
+              pipelineRunId,
+              candidate: {
+                stage: stageName,
+                executionId: stageExecutionId,
+                attempt,
+                content: errorAwareRepair.content,
+                contentHash: createContentHash(errorAwareRepair.content),
+                generatedAt: new Date(),
+              },
+              upstreamContext: upstreamInputs,
+              evidence: {
+                currentWorkspaceHash,
+                authorized: authorizedForEvidence,
+                ...(workspaceFilesForEvidence ? { workspaceFiles: workspaceFilesForEvidence } : {}),
+              },
+            });
+            if (rechecked.accepted) {
+              finalMergedDraft = errorAwareRepair.content;
+              mergedValidation = rechecked;
+              onEvent({
+                type: 'AGENT_LOG',
+                agent: stageName,
+                message: `🛠️ Auto-synced cross-section contract for ${artifactName}: ${errorAwareRepair.appliedFixes.join('; ')}`,
+              });
+            }
+          }
+        }
+
+        if (!mergedValidation.accepted) {
+          const errSummary = mergedValidation.errors.join('; ');
+          onEvent({
+            type: 'AGENT_LOG',
+            agent: stageName,
+            message: `⚠️ Merged patch failed full-document validation for ${artifactName} (try ${patchTry}/${MAX_PATCH_TRIES}): ${errSummary}`,
+          });
+          unlockAllSectionsOnRetry = true;
+          patchFeedback = `[VALIDATION RETRY ON PATCH]: Merged document failed validation (${errSummary}). Fix using minimal <<<<<<< SEARCH / ======= / >>>>>>> REPLACE without dropping required sections.`;
+          continue;
+        }
+      }
+
+      // Accept valid delta for this batch and commit it so later batches & UI preview retain it
+      const preBatchBaseline = workingBaseline;
+      batchBaseline = finalMergedDraft;
+      batchPatched = true;
+      workingBaseline = batchBaseline;
+      if (artifactName) {
+        await writeVirtualFile(conversationId, artifactName, workingBaseline, {
+          pipelineRunId,
+          allowControlPlane: true,
+        }).catch(() => {});
+      }
+
+      // Verify whether any critical directives in this batch were skipped before finishing early
+      const missedTargets = findMissedDirectiveTargets({
+        baseContent: preBatchBaseline,
+        mergedContent: batchBaseline,
+        directives: batch.directivesText,
+      });
+      if (missedTargets.length > 0 && patchTry < MAX_PATCH_TRIES) {
+        onEvent({
+          type: 'AGENT_LOG',
+          agent: stageName,
+          message: `🎯 Partial patch applied for ${artifactName}; targeting ${missedTargets.length} missed directive(s) in follow-up hunk...`,
+        });
+        patchFeedback = `[MISSED DIRECTIVES — APPLY ONLY THESE REMAINING EDITS]:\n${missedTargets.map((m) => `- ${m}`).join('\n')}`;
+        activeDirectives = missedTargets.map((m) => `- ${m}`).join('\n');
+        continue;
+      }
+      break;
     }
 
-    // Persist merged artifact cleanly to VFS once accepted (or before outer validation when validateMerged=false)
+    if (batchPatched) {
+      workingBaseline = batchBaseline;
+    }
+  }
+
+  if (workingBaseline !== baselineDraft) {
+    // Persist merged artifact cleanly to VFS once accepted
     if (artifactName) {
-      await writeVirtualFile(conversationId, artifactName, finalMergedDraft, {
+      await writeVirtualFile(conversationId, artifactName, workingBaseline, {
         pipelineRunId,
         allowControlPlane: true,
       }).catch(() => {});
     }
 
-    return { content: finalMergedDraft, patched: true };
+    return { content: workingBaseline, patched: true };
   }
 
   onEvent({
@@ -1022,7 +1119,7 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
             importanceLevel: artifactImportance.level,
             recommendedAgents: artifactImportance.recommendedAgents,
             originalObjective: userPromptText,
-            maxRevisionCycles: 3,
+            maxRevisionCycles: 2,
             signal,
             reviseDraftFn: async (revisionDirectives, latestDraft) => {
               const baselineDraft = latestDraft || candidateContent;

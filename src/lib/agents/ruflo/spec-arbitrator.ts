@@ -135,6 +135,8 @@ Backend Spec Summary: ${params.specs['backend_spec.md']?.slice(0, 300) || 'None'
         { role: 'user', content: userMessage },
       ],
       {
+        agentName: 'Queen',
+        mode: 'COLLABORATION',
         temperature: 0.1,
         format: 'json',
         timeoutMs: 60000,
