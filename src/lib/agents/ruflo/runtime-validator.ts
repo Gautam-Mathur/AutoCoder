@@ -91,6 +91,13 @@ export function areDependenciesInstalled(projectDir: string, pkg: any): boolean 
       return false;
     }
   }
+
+  // Ensure generated Prisma client exists when Prisma schema + client are present
+  const usesPrisma = required.includes('@prisma/client') && fs.existsSync(path.join(projectDir, 'prisma', 'schema.prisma'));
+  if (usesPrisma && !fs.existsSync(path.join(nodeModulesPath, '.prisma', 'client', 'index.js'))) {
+    return false;
+  }
+
   return required.length > 0;
 }
 
@@ -188,6 +195,35 @@ export async function installProjectDependencies(
       command: commandStr,
     };
   } catch (err: any) {
+    const errCombined = `${err?.stderr || ''}\n${err?.message || ''}`;
+    const isOfflineCacheMiss =
+      isNpm &&
+      installArgs.includes('--prefer-offline') &&
+      /ENOTCACHED|ETARGET|EAI_AGAIN|not cached|No matching version found/i.test(errCombined);
+
+    if (isOfflineCacheMiss) {
+      const onlineFallbackArgs = ['install', '--ignore-scripts', '--no-audit', '--no-fund'];
+      try {
+        const { stdout, stderr } = await execFileAsync(bin, onlineFallbackArgs, {
+          cwd: projectDir,
+          timeout: timeoutMs,
+          env: sanitizedEnv,
+          windowsHide: true,
+          maxBuffer: 4 * 1024 * 1024,
+        });
+        return {
+          executed: true,
+          success: true,
+          exitCode: 0,
+          stdout: String(stdout || ''),
+          stderr: String(stderr || ''),
+          command: `${bin} ${onlineFallbackArgs.join(' ')}`,
+        };
+      } catch (retryErr: any) {
+        err = retryErr;
+      }
+    }
+
     return {
       executed: true,
       success: false,
@@ -282,6 +318,31 @@ export async function executeProjectBuild(
     TMP: process.env.TMP,
     NODE_ENV: 'production',
   };
+
+  // Run `prisma generate` directly (without enabling npm postinstall scripts) when Prisma schema is present
+  const hasPrismaSchema = fs.existsSync(path.join(projectDir, 'prisma', 'schema.prisma'));
+  const prismaBin = path.join(projectDir, 'node_modules', '.bin', process.platform === 'win32' ? 'prisma.cmd' : 'prisma');
+  if (hasPrismaSchema && fs.existsSync(prismaBin)) {
+    try {
+      await execFileAsync(prismaBin, ['generate'], {
+        cwd: projectDir,
+        timeout: 60_000,
+        env: sanitizedEnv,
+        windowsHide: true,
+        maxBuffer: 4 * 1024 * 1024,
+      });
+    } catch (prismaErr: any) {
+      return {
+        executed: true,
+        success: false,
+        exitCode: typeof prismaErr.code === 'number' ? prismaErr.code : 1,
+        stdout: String(prismaErr.stdout || ''),
+        stderr: `Prisma client generation failed prior to build:\n${prismaErr.stderr || prismaErr.message || ''}`,
+        command: `${prismaBin} generate`,
+        error: prismaErr.message,
+      };
+    }
+  }
 
   try {
     const { stdout, stderr } = await execFileAsync(bin, [...runArgs, 'build'], {

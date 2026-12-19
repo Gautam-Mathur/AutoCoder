@@ -438,29 +438,29 @@ ${testHash}`;
     );
     assert.strictEqual(resMissing.accepted, false);
 
-    // R-03: Quality score below 80 -> rejected at stage acceptance
+    // R-03: Quality score below 80 -> structurally accepted with remediation routing warning
     const lowScore = validReviewer.replace('92', '75');
     const resLowScore = await validateStageCandidate(
       dummyCtx('Reviewer', lowScore, undefined, { currentWorkspaceHash: testHash })
     );
-    assert.strictEqual(resLowScore.accepted, false);
-    assert.ok(resLowScore.errors.some((e) => e.includes('below required minimum of 80')));
+    assert.strictEqual(resLowScore.accepted, true);
+    assert.ok(resLowScore.warnings.some((w) => w.includes('below release threshold 80')));
 
-    // R-04: Architectural Conformance FAIL -> rejected
+    // R-04: Architectural Conformance FAIL -> structurally accepted with remediation warning
     const archFail = validReviewer.replace('PASS — Implementation', 'FAIL — Missing module');
     const resArchFail = await validateStageCandidate(
       dummyCtx('Reviewer', archFail, undefined, { currentWorkspaceHash: testHash })
     );
-    assert.strictEqual(resArchFail.accepted, false);
-    assert.ok(resArchFail.errors.some((e) => e.includes('Architectural conformance is false')));
+    assert.strictEqual(resArchFail.accepted, true);
+    assert.ok(resArchFail.warnings.some((w) => w.includes('Architectural conformance is FAIL')));
 
-    // R-05: Requirement Coverage FAIL -> rejected
+    // R-05: Requirement Coverage FAIL -> structurally accepted with remediation warning
     const reqFail = validReviewer.replace('PASS — All requirements', 'FAIL — Incomplete');
     const resReqFail = await validateStageCandidate(
       dummyCtx('Reviewer', reqFail, undefined, { currentWorkspaceHash: testHash })
     );
-    assert.strictEqual(resReqFail.accepted, false);
-    assert.ok(resReqFail.errors.some((e) => e.includes('Requirement coverage is false')));
+    assert.strictEqual(resReqFail.accepted, true);
+    assert.ok(resReqFail.warnings.some((w) => w.includes('Requirement coverage is FAIL')));
 
     // R-06: Stale workspace hash -> rejected
     const staleHash = 'b'.repeat(64);

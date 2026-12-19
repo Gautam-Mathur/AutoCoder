@@ -30,6 +30,7 @@ import {
   formatIncrementalRevisionPacket,
   parsePatchResponse,
   planSectionScopedDirectives,
+  type PatchConflictCode,
 } from './contracts/incremental-patcher';
 import { validateImportExportIntegrity } from './import-export-validator';
 import {
@@ -40,6 +41,7 @@ import {
   isControlPlaneArtifact,
   normalizeProjectPath,
 } from './workspace-policy';
+import { validateSecurityGate } from './security-gate';
 import {
   ContractFailureMemory,
   loadPriorStageFailures,
@@ -141,7 +143,12 @@ async function runIncrementalDocumentPatch(params: {
   authorizedForEvidence?: Awaited<ReturnType<typeof loadAuthorizedFileSet>>;
   workspaceFilesForEvidence?: Record<string, string>;
   validateMerged?: boolean;
-}): Promise<{ content: string; patched: boolean }> {
+}): Promise<{
+  content: string;
+  patched: boolean;
+  conflictCodes: PatchConflictCode[];
+  patchErrors: string[];
+}> {
   const {
     conversationId,
     pipelineRunId,
@@ -182,6 +189,8 @@ async function runIncrementalDocumentPatch(params: {
   const directiveBatches = planSectionScopedDirectives(initialSnapshot, directives);
   let workingBaseline = baselineDraft;
   const MAX_PATCH_TRIES = 2;
+  const observedConflictCodes = new Set<PatchConflictCode>();
+  const observedPatchErrors: string[] = [];
 
   for (let bIdx = 0; bIdx < directiveBatches.length; bIdx++) {
     const batch = directiveBatches[bIdx];
@@ -242,27 +251,51 @@ async function runIncrementalDocumentPatch(params: {
         continue;
       }
 
-      const parsedPatch = parsePatchResponse({
+      const directiveAllowsRenameOrRemoval =
+        /\b(?:rename|replace|remove|delete|consolidate|drop|merge)\b/i.test(effectiveDirectives);
+
+      let parsedPatch = parsePatchResponse({
         rawResponse: rawPatchText,
         snapshot,
-        allowHeadingFallback: false,
+        allowHeadingFallback: patchTry > 1,
       });
 
-      const patchAttempt = applyIncrementalDocumentPatch({
+      let patchAttempt = applyIncrementalDocumentPatch({
         baseContent: batchBaseline,
         patch: parsedPatch,
-        allowRebaseIfUniqueAndUnchanged: false,
+        allowRebaseIfUniqueAndUnchanged: patchTry > 1,
+        allowStructuralDrops: directiveAllowsRenameOrRemoval,
         allowNoOp: false,
       });
 
+      // Fallback: if Try 1 emitted heading-based replacement instead of SEARCH/REPLACE tags, parse headings immediately
+      if (!patchAttempt.applied && patchTry === 1 && patchAttempt.conflicts.some((c) => c.code === 'EMPTY_PATCH')) {
+        parsedPatch = parsePatchResponse({
+          rawResponse: rawPatchText,
+          snapshot,
+          allowHeadingFallback: true,
+        });
+        patchAttempt = applyIncrementalDocumentPatch({
+          baseContent: batchBaseline,
+          patch: parsedPatch,
+          allowRebaseIfUniqueAndUnchanged: true,
+          allowStructuralDrops: directiveAllowsRenameOrRemoval,
+          allowNoOp: false,
+        });
+      }
+
       if (!patchAttempt.applied) {
+        for (const c of patchAttempt.conflicts) {
+          observedConflictCodes.add(c.code);
+          observedPatchErrors.push(`${c.code}: ${c.message}`);
+        }
         const conflictSummary = patchAttempt.conflicts.map((c) => `${c.code}:${c.message}`).join('; ');
         onEvent({
           type: 'AGENT_LOG',
           agent: stageName,
           message: `⚠️ Incremental patch rejected for ${artifactName} (${scopedSections?.join(', ') || 'all'}, try ${patchTry}/${MAX_PATCH_TRIES}): ${conflictSummary}`,
         });
-        patchFeedback = `[PATCH REJECTED — DO NOT ECHO UNCHANGED BLOCKS]: ${conflictSummary}. Output ONLY minimal 1–4 line anchor hunks with actual edits.`;
+        patchFeedback = `[PATCH REJECTED — ${conflictSummary}]: Copy 1–3 exact anchor lines verbatim into <<<<<<< SEARCH / ======= / >>>>>>> REPLACE (or emit <<<REPLACE_SECTION section="Section Title">>> ... <<<END_PATCH>>>).`;
         continue;
       }
 
@@ -337,6 +370,7 @@ async function runIncrementalDocumentPatch(params: {
 
         if (!mergedValidation.accepted) {
           const errSummary = mergedValidation.errors.join('; ');
+          observedPatchErrors.push(`POST_PATCH_VALIDATION_FAILED: ${errSummary}`);
           onEvent({
             type: 'AGENT_LOG',
             agent: stageName,
@@ -348,16 +382,18 @@ async function runIncrementalDocumentPatch(params: {
         }
       }
 
-      // Accept valid delta for this batch and commit it so later batches & UI preview retain it
+      // Accept valid delta for this batch; keep intermediate batches in memory when full-doc validation runs at end.
       const preBatchBaseline = workingBaseline;
       batchBaseline = finalMergedDraft;
       batchPatched = true;
       workingBaseline = batchBaseline;
-      if (artifactName) {
+      if (artifactName && (!validateMerged || isLastBatch)) {
         await writeVirtualFile(conversationId, artifactName, workingBaseline, {
           pipelineRunId,
           allowControlPlane: true,
-        }).catch(() => {});
+        }).catch((err) => {
+          console.warn(`[ContractExecutor:${stageName}] Intermediate patch VFS persist failed for ${artifactName}:`, err?.message || err);
+        });
       }
 
       // Verify whether any critical directives in this batch were skipped before finishing early
@@ -390,10 +426,17 @@ async function runIncrementalDocumentPatch(params: {
       await writeVirtualFile(conversationId, artifactName, workingBaseline, {
         pipelineRunId,
         allowControlPlane: true,
-      }).catch(() => {});
+      }).catch((err) => {
+        console.warn(`[ContractExecutor:${stageName}] Final patch VFS persist failed for ${artifactName}:`, err?.message || err);
+      });
     }
 
-    return { content: workingBaseline, patched: true };
+    return {
+      content: workingBaseline,
+      patched: true,
+      conflictCodes: Array.from(observedConflictCodes),
+      patchErrors: observedPatchErrors,
+    };
   }
 
   onEvent({
@@ -401,7 +444,12 @@ async function runIncrementalDocumentPatch(params: {
     agent: stageName,
     message: `⚠️ Incremental patch exhausted ${MAX_PATCH_TRIES} tries for ${artifactName}; retaining previous valid draft.`,
   });
-  return { content: baselineDraft, patched: false };
+  return {
+    content: baselineDraft,
+    patched: false,
+    conflictCodes: Array.from(observedConflictCodes),
+    patchErrors: observedPatchErrors,
+  };
 }
 
 export async function executeContractStage(params: ExecuteContractStageParams) {
@@ -886,11 +934,56 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
         const evidenceBundle = await buildWorkspaceEvidenceBundle(conversationId, authorizedFilesForEvidence);
         currentWorkspaceHash = evidenceBundle.workspaceHash;
 
+        // Pre-compute deterministic AST + regex SecurityGate findings so the 7B Security model
+        // never guesses blindly against post-hoc validateSecurity parity checks.
+        const vfsRecordsForGate = await prisma.virtualFile.findMany({
+          where: { conversationId },
+          orderBy: { filePath: 'asc' },
+        });
+        const vfsMapForSecurityPrompt: Record<string, string> = {};
+        for (const vf of vfsRecordsForGate) {
+          const norm = normalizeProjectPath(vf.filePath);
+          if (!isControlPlaneArtifact(norm)) {
+            vfsMapForSecurityPrompt[norm] = vf.content || '';
+          }
+        }
+        const preGate = validateSecurityGate(vfsMapForSecurityPrompt, authorizedFilesForEvidence);
+        const deterministicGateBlock =
+          preGate.blocking.length > 0 || preGate.warnings.length > 0
+            ? [
+                '=== AUTHORITATIVE DETERMINISTIC SECURITY GATE SCAN (MANDATORY PARITY) ===',
+                preGate.blocking.length > 0
+                  ? `BLOCKING FINDINGS (${preGate.blocking.length}) — You MUST report these under "### Vulnerabilities Found", set "### Overall Status" to VULNERABLE or CRITICAL (NEVER SECURE or SECURE_WITH_WARNINGS), and set "### Security Score" strictly below 80:\n` +
+                    preGate.blocking
+                      .map((b) => `- [${b.ruleId}] File: ${b.file} | Line: Line ${b.line} — ${b.message}`)
+                      .join('\n')
+                  : 'BLOCKING FINDINGS: None.',
+                preGate.warnings.length > 0
+                  ? `WARNING FINDINGS (${preGate.warnings.length}):\n` +
+                    preGate.warnings
+                      .map((w) => `- [${w.ruleId}] File: ${w.file} | Line: Line ${w.line} — ${w.message}`)
+                      .join('\n')
+                  : '',
+              ]
+                .filter(Boolean)
+                .join('\n\n')
+            : '=== AUTHORITATIVE DETERMINISTIC SECURITY GATE SCAN ===\nZero deterministic blocking or warning findings detected.';
+
+        const validFileListBlock =
+          `Authorized Workspace Files (cite ONLY exact paths from this list in "### Vulnerabilities Found"):\n` +
+          Object.keys(vfsMapForSecurityPrompt)
+            .map((p) => `- ${p}`)
+            .join('\n');
+
         const securityContext = [
           rawCustomUserContent,
+          deterministicGateBlock,
+          validFileListBlock,
           formatEvidenceBundleForPrompt(evidenceBundle),
           `Current Workspace Fingerprint Hash:\n${currentWorkspaceHash}`,
-        ].filter(Boolean).join('\n\n');
+        ]
+          .filter(Boolean)
+          .join('\n\n');
 
         const agentResult = await runAgent(
           conversationId,
@@ -1001,7 +1094,11 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
             signal,
             retryFeedback || undefined,
             targetFile,
-            true
+            false,
+            {
+              ...runtimeToolOptions,
+              bufferVfsWrites: true,
+            }
           );
           candidateContent = agentResult?.content || '';
         }
@@ -1100,6 +1197,9 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
         ? computeChangedSections(previousCandidateContent, candidateContent)
         : undefined;
 
+      let failedInDraftReview = false;
+      let lastPatchFailure: { conflictCodes: string[]; patchErrors: string[] } | undefined;
+
       if (validationResult.accepted) {
         const artifactImportance = evaluateTaskImportance({
           stageName,
@@ -1144,6 +1244,12 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
                 workspaceFilesForEvidence,
                 validateMerged: true,
               });
+              if (!patchRes.patched && (patchRes.conflictCodes.length > 0 || patchRes.patchErrors.length > 0)) {
+                lastPatchFailure = {
+                  conflictCodes: patchRes.conflictCodes,
+                  patchErrors: patchRes.patchErrors,
+                };
+              }
               return patchRes.content;
             },
           });
@@ -1177,13 +1283,18 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
 
           if (readyToFinalize && !reviewRes.finalized) {
             readyToFinalize = false;
+            failedInDraftReview = true;
             const draftBlockers =
               reviewRes.unresolvedConcerns && reviewRes.unresolvedConcerns.length > 0
                 ? reviewRes.unresolvedConcerns
                 : [reviewRes.blockingReason || `Foundational artifact "${contract.outputArtifact.name}" requires collaborative rework.`];
+            const patchDiagnostic =
+              lastPatchFailure && lastPatchFailure.conflictCodes.length > 0
+                ? [`[INCREMENTAL_PATCH_REJECTED: ${lastPatchFailure.conflictCodes.join(', ')}] ${lastPatchFailure.patchErrors.slice(0, 2).join('; ')}`]
+                : [];
             validationResult = {
               accepted: false,
-              errors: draftBlockers,
+              errors: [...draftBlockers, ...patchDiagnostic],
               warnings: validationResult.warnings || [],
             };
             onEvent({
@@ -1232,13 +1343,14 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
       }
 
       // Attempt deterministic document auto-repair before burning another LLM retry
+      // (unless draft failed semantic collective review, so syntactic fix cannot bypass unresolved blockers)
       const repairAttempt = attemptDeterministicDocumentRepair({
         stageName,
         candidateContent,
         errors: validationResult.errors,
       });
 
-      if (repairAttempt.repaired) {
+      if (repairAttempt.repaired && !failedInDraftReview) {
         const repairedHash = createContentHash(repairAttempt.content);
         const revalidation = await validateStageCandidate({
           conversationId,
@@ -1380,6 +1492,7 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
         maxRetries: MAX_STAGE_ATTEMPTS,
         previouslyPassedChecks: Array.from(previouslyPassedChecks),
         skipAutonomousLLM: Boolean(runtimeToolOptions?.inferenceTurnFn),
+        patchFailure: lastPatchFailure,
       }).catch(() => null);
 
       await recordArtifactRevision({

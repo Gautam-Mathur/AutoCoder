@@ -92,6 +92,8 @@ export interface InferenceOptions {
   format?: 'json' | 'text';
   maxTokens?: number;
   timeoutMs?: number;
+  firstTokenTimeoutMs?: number;
+  streamIdleTimeoutMs?: number;
   signal?: AbortSignal;
   onChunk?: (text: string) => void;
   tools?: any[];
@@ -910,11 +912,19 @@ function combineAbortSignals(...signals: AbortSignal[]): AbortSignal {
 
   let routedTier: string | null = null;
   let effectiveInstalledModels = config.installedModels;
+  const hasOverrideTierModels = Boolean(
+    options.configOverride?.ollamaModel7b ||
+    options.configOverride?.ollamaModel14b ||
+    options.configOverride?.ollamaModel30b
+  );
   const useTierRouting =
     config.provider === 'ollama' &&
     !options.model &&
-    (options.configOverride?.tierRoutingEnabled === true || !options.configOverride?.ollamaModel) &&
-    config.tierRoutingEnabled !== false;
+    config.tierRoutingEnabled !== false &&
+    (options.configOverride?.tierRoutingEnabled === true ||
+      !options.configOverride?.ollamaModel ||
+      hasOverrideTierModels ||
+      !options.fetchImpl);
   const tierModels = useTierRouting
     ? {
         '7B': config.ollamaModel7b,
@@ -1021,7 +1031,21 @@ function combineAbortSignals(...signals: AbortSignal[]): AbortSignal {
     }
   }
 
-  const effectiveTimeout = options.timeoutMs ? Math.max(options.timeoutMs, 600_000) : 1440000000; // Minimum 10 minutes timeout for inference operations
+  const defaultWallTimeoutMs = Math.max(
+    60_000,
+    parseInt(process.env.OLLAMA_TOTAL_TIMEOUT_MS || '1800000', 10) || 1_800_000
+  );
+  const effectiveTimeout = options.timeoutMs ?? defaultWallTimeoutMs;
+  const firstTokenTimeoutMs = Math.min(
+    effectiveTimeout,
+    options.firstTokenTimeoutMs ??
+      (Math.max(15_000, parseInt(process.env.OLLAMA_FIRST_TOKEN_TIMEOUT_MS || '600000', 10) || 600_000))
+  );
+  const streamIdleTimeoutMs = Math.min(
+    effectiveTimeout,
+    options.streamIdleTimeoutMs ??
+      (Math.max(5_000, parseInt(process.env.OLLAMA_STREAM_IDLE_MS || '90000', 10) || 90_000))
+  );
   const timeoutSignal = typeof AbortSignal.timeout === 'function'
     ? AbortSignal.timeout(effectiveTimeout)
     : (() => { const c = new AbortController(); setTimeout(() => c.abort(), effectiveTimeout); return c.signal; })();
@@ -1144,11 +1168,13 @@ function combineAbortSignals(...signals: AbortSignal[]): AbortSignal {
           : 3072;
       const expectedOutputTokens = Math.min(options.maxTokens || stageOutCap, stageOutCap);
       const neededCtx = promptTokens + expectedOutputTokens + 512;
+      const hostSnap = sampleHostResources();
       const hwEnvelope = computeHardwareInferenceEnvelope({
         modelName: config.ollamaModel,
         neededContextTokens: neededCtx,
         config: perfCfg,
-        hostAvailableRamMb: sampleHostResources().ramAvailableMb,
+        hostAvailableRamMb: hostSnap.ramAvailableMb,
+        hostSwapUsedMb: hostSnap.swapUsedMb,
       });
 
       if (!options.fetchImpl) {
@@ -1161,6 +1187,7 @@ function combineAbortSignals(...signals: AbortSignal[]): AbortSignal {
           targetModel: config.ollamaModel,
           targetCtxTokens: hwEnvelope.numCtx,
           maxRamBudgetMb: perfCfg.maxRamBudgetMb,
+          hostSwapUsedMb: hostSnap.swapUsedMb,
           allowDuringSlotPreparation: true,
           fetchImpl: ollamaFetchFn,
         }).catch(() => null);
@@ -1231,24 +1258,64 @@ function combineAbortSignals(...signals: AbortSignal[]): AbortSignal {
 
       while (attempt < maxAttempts) {
         attempt++;
+        const attemptController = new AbortController();
+        const attemptSignal = combineAbortSignals(combinedSignal, attemptController.signal);
+        let receivedAnyOutput = false;
+        let headerTimer: NodeJS.Timeout | undefined;
+        let ingestionTicker: NodeJS.Timeout | undefined;
+        const ingestionStartTime = Date.now();
         try {
           let res: any;
           try {
+            if (firstTokenTimeoutMs >= 30_000) {
+              emitModelResidencyEvent({
+                phase: 'ingesting',
+                model: config.ollamaModel,
+                agentName: options.agentName,
+                promptTokens,
+                elapsedMs: 0,
+                reason: `Starting prompt ingestion (~${promptTokens} tokens) on ${config.ollamaModel}`,
+              });
+              ingestionTicker = setInterval(() => {
+                const elapsedMs = Date.now() - ingestionStartTime;
+                const elapsedSec = Math.round(elapsedMs / 1000);
+                console.log(
+                  `[Inference] Ingesting prompt (~${promptTokens} tokens, ${elapsedSec}s elapsed) for ${options.agentName || 'Agent'} (${config.ollamaModel})...`
+                );
+                emitModelResidencyEvent({
+                  phase: 'ingesting',
+                  model: config.ollamaModel,
+                  agentName: options.agentName,
+                  promptTokens,
+                  elapsedMs,
+                  reason: `Ingesting prompt (~${promptTokens} tokens, ${elapsedSec}s elapsed)`,
+                });
+              }, 30_000);
+            }
+            headerTimer = setTimeout(() => {
+              attemptController.abort(new Error(`PROMPT_INGESTION_TIMEOUT awaiting headers/first-token (${firstTokenTimeoutMs}ms, ~${promptTokens} prompt tokens)`));
+            }, firstTokenTimeoutMs);
             res = await ollamaFetchFn(`${host}/api/chat`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               cache: 'no-store',
               body: JSON.stringify(payload),
-              signal: combinedSignal,
+              signal: attemptSignal,
               ...(!options.fetchImpl && longTimeoutDispatcher ? { dispatcher: longTimeoutDispatcher } : {} as any),
             });
           } catch (fetchErr: any) {
-            if (attempt < maxAttempts && isSocketError(fetchErr)) {
-              console.warn(`[Inference] Transient fetch error on attempt ${attempt}/${maxAttempts}, retrying in 2s...`);
+            const isIdleErr =
+              attemptController.signal.aborted &&
+              !combinedSignal.aborted;
+            if (attempt < maxAttempts && (isSocketError(fetchErr) || isIdleErr)) {
+              console.warn(`[Inference] Transient fetch/ingestion timeout on attempt ${attempt}/${maxAttempts}, retrying in 2s...`);
               await new Promise(r => setTimeout(r, 2000));
               continue;
             }
             throw fetchErr;
+          } finally {
+            if (headerTimer) clearTimeout(headerTimer);
+            if (ingestionTicker) clearInterval(ingestionTicker);
           }
 
           if (!res.ok) {
@@ -1265,6 +1332,7 @@ function combineAbortSignals(...signals: AbortSignal[]): AbortSignal {
           const processOllamaLine = (parsed: any) => {
             const content = parsed.message?.content || '';
             if (content) {
+              receivedAnyOutput = true;
               if (ttftMs === undefined) {
                 ttftMs = Date.now() - requestStartTime;
                 markTraceTimestamp(options.correlationId, 'firstTokenAt');
@@ -1276,6 +1344,7 @@ function combineAbortSignals(...signals: AbortSignal[]): AbortSignal {
               }
             }
             if (Array.isArray(parsed.message?.tool_calls) && parsed.message.tool_calls.length > 0) {
+              receivedAnyOutput = true;
               if (ttftMs === undefined) {
                 ttftMs = Date.now() - requestStartTime;
                 markTraceTimestamp(options.correlationId, 'firstTokenAt');
@@ -1297,11 +1366,30 @@ function combineAbortSignals(...signals: AbortSignal[]): AbortSignal {
             }
           };
 
+          const readWithIdleWatchdog = async (streamReader: ReadableStreamDefaultReader<Uint8Array>) => {
+            const waitMs = receivedAnyOutput ? streamIdleTimeoutMs : firstTokenTimeoutMs;
+            let timer: NodeJS.Timeout | undefined;
+            try {
+              return await Promise.race([
+                streamReader.read(),
+                new Promise<never>((_, reject) => {
+                  timer = setTimeout(() => {
+                    const err = new Error(`STREAM_IDLE_TIMEOUT: no Ollama chunks for ${waitMs}ms`);
+                    attemptController.abort(err);
+                    reject(err);
+                  }, waitMs);
+                }),
+              ]);
+            } finally {
+              if (timer) clearTimeout(timer);
+            }
+          };
+
           if (reader) {
             try {
               let buffer = '';
               while (true) {
-                const { done, value } = await reader.read();
+                const { done, value } = await readWithIdleWatchdog(reader);
                 if (done) break;
                 buffer += decoder.decode(value, { stream: true });
                 const lines = buffer.split('\n');
@@ -1318,6 +1406,9 @@ function combineAbortSignals(...signals: AbortSignal[]): AbortSignal {
                   processOllamaLine(JSON.parse(buffer));
                 } catch {}
               }
+            } catch (readErr) {
+              await reader.cancel().catch(() => {});
+              throw readErr;
             } finally {
               reader.releaseLock();
             }
@@ -1339,8 +1430,13 @@ function combineAbortSignals(...signals: AbortSignal[]): AbortSignal {
           if (combinedSignal?.aborted) {
             throw streamErr;
           }
-          if (attempt < maxAttempts && isSocketError(streamErr)) {
-            console.warn(`[Inference] Mid-stream socket drop (${streamErr.message}) on attempt ${attempt}/${maxAttempts}. Reconnecting in 3s...`);
+          const isStallBeforeOutput =
+            !receivedAnyOutput &&
+            (attemptController.signal.aborted ||
+              String(streamErr?.message || '').includes('STREAM_IDLE_TIMEOUT') ||
+              String(streamErr?.message || '').includes('PROMPT_INGESTION_TIMEOUT'));
+          if (attempt < maxAttempts && ((!receivedAnyOutput && isSocketError(streamErr)) || isStallBeforeOutput)) {
+            console.warn(`[Inference] Stream drop/stall (${streamErr.message}) on attempt ${attempt}/${maxAttempts}. Reconnecting in 3s...`);
             await new Promise(r => setTimeout(r, 3000));
             continue;
           }

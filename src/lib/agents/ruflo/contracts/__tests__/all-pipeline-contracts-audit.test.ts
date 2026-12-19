@@ -782,26 +782,26 @@ ${testWorkspaceHash}`;
   // ─── Reviewer Worst-Case Invariants ───────────────────────────────────────
 
   describe('Reviewer Contract Worst-Case Scenarios', () => {
-    it('rejects Reviewer candidate with quality score below 80', async () => {
+    it('accepts Reviewer candidate with quality score below 80 structurally and emits remediation warning', async () => {
       const lowScoreReviewer = validReviewer.replace('### Quality Score\n92', '### Quality Score\n72');
       const res = await auditStageCandidateContract({
         stage: 'Reviewer',
         content: lowScoreReviewer,
         evidence: { currentWorkspaceHash: testWorkspaceHash },
       });
-      assert.strictEqual(res.valid, false);
-      assert.ok(res.errors.some((e) => e.includes('below required minimum of 80')));
+      assert.strictEqual(res.valid, true);
+      assert.ok(res.warnings.some((w) => w.includes('below release threshold 80')));
     });
 
-    it('rejects Reviewer candidate when Architectural Conformance or Requirement Coverage is FAIL', async () => {
+    it('accepts Reviewer candidate when Architectural Conformance is FAIL structurally for repair routing', async () => {
       const failingReviewer = validReviewer.replace('### Architectural Conformance\nPASS', '### Architectural Conformance\nFAIL');
       const res = await auditStageCandidateContract({
         stage: 'Reviewer',
         content: failingReviewer,
         evidence: { currentWorkspaceHash: testWorkspaceHash },
       });
-      assert.strictEqual(res.valid, false);
-      assert.ok(res.errors.some((e) => e.includes('Architectural conformance is false')));
+      assert.strictEqual(res.valid, true);
+      assert.ok(res.warnings.some((w) => w.includes('Architectural conformance is FAIL')));
     });
 
     it('rejects Reviewer report with stale workspace hash', async () => {

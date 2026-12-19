@@ -38,12 +38,16 @@ Define reusable components (avoid trivial micro-wrappers). For each:
 - **Async Feedback**: [Loading spinner/skeleton + toast notifications for CRUD mutations]
 - **Destructive Actions**: [Require modal confirmation before API call]
 
+### Non-UI Requirements
+List any backend-only, database-only, security-hashing, or API-rate-limit Feature/FR IDs from requirements.md that have NO dedicated UI surface (or write "None" if every requirement has UI):
+- [FR-xxx / Feature-xxx]: [1-line rationale explaining why no UI element is needed]
+
 === STRICT RULES ===
 - Do NOT generate HTML, CSS, or JS code.
 - Do NOT invent unrequested features or backend endpoints (reference ONLY upstream specs).
-- Do NOT invent fake UI for backend-only requirements.
+- Do NOT invent fake UI for backend-only requirements — list backend-only FR-xxx / Feature-xxx IDs under "### Non-UI Requirements" instead.
 - Do NOT introduce unapproved file paths or implementation modules. Components described here must map to files already declared by architecture.md or blueprint.md.
-- Never write text before "### Design System" or after "### Global Feedback".`;
+- Never write text before "### Design System" or after "### Non-UI Requirements" (or "### Global Feedback" if Non-UI Requirements is omitted).`;
 
 // export const schema = {
 //   type: 'object',

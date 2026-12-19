@@ -350,6 +350,7 @@ export async function runChallengeResolutionCycle(params: {
   previouslyPassedChecks?: DependencyCheckId[];
   skipAutonomousLLM?: boolean;
   inferenceTurnFn?: ChallengeInferenceFn;
+  patchFailure?: { conflictCodes: string[]; patchErrors: string[] };
 }): Promise<ChallengeResolutionCycleResult> {
   const {
     conversationId,
@@ -364,6 +365,7 @@ export async function runChallengeResolutionCycle(params: {
     previouslyPassedChecks = [],
     skipAutonomousLLM = false,
     inferenceTurnFn,
+    patchFailure,
   } = params;
 
   const challengeFingerprint = computeChallengeFingerprint(stageName, validationErrors);
@@ -408,7 +410,15 @@ export async function runChallengeResolutionCycle(params: {
   const nextRetryCount = previousRetryCount + 1;
 
   // Duplicate unchanged artifact + identical challenge guard (Section 5)
-  const isExactUnchangedRepeat = hashHistory.length > 0 && hashHistory[hashHistory.length - 1] === candidateHash;
+  // Do NOT misclassify a rejected incremental patch (EMPTY_PATCH / MISSING_TARGET / UNEXPECTED_DELETION)
+  // as a blind semantic duplicate when retry budget still remains.
+  const causedByRejectedPatch =
+    Boolean(patchFailure) &&
+    ((patchFailure?.conflictCodes?.length ?? 0) > 0 || (patchFailure?.patchErrors?.length ?? 0) > 0);
+  const isExactUnchangedRepeat =
+    !causedByRejectedPatch &&
+    hashHistory.length > 0 &&
+    hashHistory[hashHistory.length - 1] === candidateHash;
   hashHistory.push(candidateHash);
 
   const room = isMeetingRoomEnabled()

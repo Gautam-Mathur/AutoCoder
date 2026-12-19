@@ -77,6 +77,8 @@ import { commitAcceptedArtifact, findReusableAcceptedArtifact, refreshCoderWorks
 import { validateStageCandidate } from './stage-acceptance';
 import { createContentHash } from './contracts/fingerprints';
 import { normalizeProjectPath } from './workspace-policy';
+import { parseSecurityOutput } from './contracts/schemas/security';
+import { parseReviewerOutput } from './contracts/schemas/reviewer';
 
 
 // Re-export modularized pipeline subsystems (strangler barrel preserves backward compatibility)
@@ -393,6 +395,15 @@ export async function runOrchestrator(
 
   // Single Event Emission: Emits to global EventEmitter for browser SSE streams & persists to DB
   let lastProgressDbSaveTime = 0;
+  let cachedRunId: string | null = null;
+  let lastPersistenceWarnTime = 0;
+  const logNonFatalPersistence = (scope: string, err: any) => {
+    const now = Date.now();
+    if (now - lastPersistenceWarnTime >= 5000) {
+      lastPersistenceWarnTime = now;
+      console.warn(`[Orchestrator:${scope}] Non-fatal persistence error (${conversationId}):`, err?.message || err);
+    }
+  };
   const emit = (event: any) => {
     pipelineEvents.emit(`event:${conversationId}`, event);
 
@@ -405,17 +416,26 @@ export async function runOrchestrator(
       lastProgressDbSaveTime = now;
     }
 
-    prisma.pipelineRun.findUnique({ where: { conversationId } }).then((run) => {
-      if (run) {
-        appendPipelineEvent({
-          conversationId,
-          pipelineRunId: run.id,
-          eventType: event.type || 'AGENT_LOG',
-          stageName: event.agent || event.stage,
-          payload: event,
-        }).catch(() => {});
-      }
-    }).catch(() => {});
+    const resolveRunId = cachedRunId
+      ? Promise.resolve(cachedRunId)
+      : prisma.pipelineRun.findUnique({ where: { conversationId }, select: { id: true } }).then((run) => {
+          if (run?.id) cachedRunId = run.id;
+          return cachedRunId;
+        });
+
+    resolveRunId
+      .then((resolvedId) => {
+        if (resolvedId) {
+          return appendPipelineEvent({
+            conversationId,
+            pipelineRunId: resolvedId,
+            eventType: event.type || 'AGENT_LOG',
+            stageName: event.agent || event.stage,
+            payload: event,
+          });
+        }
+      })
+      .catch((err) => logNonFatalPersistence('appendPipelineEvent', err));
   };
 
   unsubscribeModelEvents = subscribeModelResidencyEvents((mEvt) => {
@@ -432,6 +452,8 @@ export async function runOrchestrator(
         ? `⚠️ Failed unloading "${mEvt.model}"`
         : mEvt.phase === 'loading'
         ? `⏳ Loading model "${mEvt.model}" for ${actor}...`
+        : mEvt.phase === 'ingesting'
+        ? `🧠 Ingesting prompt (~${mEvt.promptTokens ?? '?'} tokens${mEvt.elapsedMs ? `, ${(mEvt.elapsedMs / 1000).toFixed(0)}s elapsed` : ''}) on "${mEvt.model}" for ${actor}...`
         : `✅ Model "${mEvt.model}" loaded${mEvt.durationMs && mEvt.durationMs >= 200 ? ` (${(mEvt.durationMs / 1000).toFixed(1)}s)` : ' (resident)'}`;
     pipelineEvents.emit(`event:${conversationId}`, {
       type: 'MODEL_RESIDENCY_EVENT',
@@ -479,44 +501,19 @@ export async function runOrchestrator(
       message: startStage ? `Resuming AutoCoder Hybrid v2 Pipeline at stage ${startStage}...` : 'Starting AutoCoder Hybrid v2 11-Stage Pipeline...',
     });
 
-    // Start active background Keep-Alive daemon + single-flight background model prewarm
-    startOllamaKeepAlive();
-    if (process.env.MOCK_INFERENCE !== 'true') {
-      getLLMConfig()
-        .then((cfg) => {
-          if (cfg.provider === 'ollama') {
-            const startupModel =
-              cfg.tierRoutingEnabled !== false && cfg.ollamaModel7b
-                ? cfg.ollamaModel7b
-                : cfg.ollamaModel;
-            return prewarmSharedModel({
-              modelName: startupModel,
-              host: cfg.ollamaHost,
-              installedModels: cfg.installedModels,
-              autoDownload: true,
-              conversationId,
-              agentName: startStage || 'Queen',
-            });
-          }
-          return false;
-        })
-        .catch(() => {});
-    }
-
-    stopHeartbeat = startLeaseHeartbeat(conversationId, leaseOwnerId, () => {
-      internalController.abort();
-    });
-
     // ─── 11 STAGES DEFINITION (Derived from Canonical Stage Graph) ───────────
 
     const STAGES: StageName[] = getCanonicalStageOrder() as StageName[];
 
     const startIndex = startStage ? STAGES.indexOf(startStage as StageName) : 0;
     const executionStages = startIndex >= 0 ? STAGES.slice(startIndex) : STAGES;
+    const firstLlmStage = executionStages.find((s) => AGENT_DEFS[s]?.modelTier !== null) || executionStages[0];
 
     const pipelineRun = await prisma.pipelineRun.findUnique({ where: { conversationId } });
     const runId = pipelineRun?.id || '';
+    if (runId) cachedRunId = runId;
 
+    // 1) Start with the Meeting Room Rollcall FIRST so all 11 agents & their routed tiers are registered immediately
     await syncMeetingRoomForPipelineEvent({
       conversationId,
       pipelineRunId: runId || undefined,
@@ -525,24 +522,63 @@ export async function runOrchestrator(
       detail: userPrompt,
     });
 
+    // 2) Start active background Keep-Alive daemon + single-flight prewarm for the ACTUAL first LLM stage's model
+    startOllamaKeepAlive();
+    if (process.env.MOCK_INFERENCE !== 'true') {
+      getLLMConfig()
+        .then((cfg) => {
+          if (cfg.provider !== 'ollama') return false;
+          const firstRoute = resolveAgentModelRoute({
+            agentName: firstLlmStage,
+            provider: cfg.provider,
+            configuredModel: cfg.ollamaModel,
+            tierModels:
+              cfg.tierRoutingEnabled !== false
+                ? { '7B': cfg.ollamaModel7b, '14B': cfg.ollamaModel14b, '30B': cfg.ollamaModel30b }
+                : undefined,
+            enableTierRouting: cfg.tierRoutingEnabled !== false,
+          });
+          const startupModel = firstRoute.deterministicOnly
+            ? (cfg.tierRoutingEnabled !== false && cfg.ollamaModel7b ? cfg.ollamaModel7b : cfg.ollamaModel)
+            : firstRoute.modelTag;
+          return prewarmSharedModel({
+            modelName: startupModel,
+            host: cfg.ollamaHost,
+            installedModels: cfg.installedModels,
+            autoDownload: true,
+            conversationId,
+            agentName: firstLlmStage,
+          });
+        })
+        .catch(() => {});
+    }
+
+    stopHeartbeat = startLeaseHeartbeat(conversationId, leaseOwnerId, () => {
+      internalController.abort();
+    });
+
     let debuggerExecutedInRun = false;
 
     for (const stageName of executionStages) {
       if (executionSignal.aborted) throw new Error('Pipeline compilation aborted by user.');
-      await prisma.pipelineRun.updateMany({ where: { conversationId }, data: { currentStage: stageName } }).catch(() => {});
 
       // Update currentStage in database so state and UI remain 100% in sync
       activeRunStage = stageName;
       await prisma.conversation.update({
         where: { id: conversationId },
         data: { currentStage: stageName },
-      }).catch(() => {});
+      }).catch((err) => logNonFatalPersistence('conversation.currentStage', err));
 
       if (runId) {
         await prisma.pipelineRun.update({
           where: { id: runId },
           data: { currentStage: stageName },
-        }).catch(() => {});
+        }).catch((err) => logNonFatalPersistence('pipelineRun.currentStage', err));
+      } else {
+        await prisma.pipelineRun.updateMany({
+          where: { conversationId },
+          data: { currentStage: stageName },
+        }).catch((err) => logNonFatalPersistence('pipelineRun.updateMany.currentStage', err));
       }
 
       await syncMeetingRoomForPipelineEvent({
@@ -671,11 +707,112 @@ export async function runOrchestrator(
           }),
       });
 
+      let finalStageContent = contractResult.content;
+
+      // Bounded remediation routing when Security or Reviewer reports legitimate product defects
+      if (stageName === 'Security' || stageName === 'Reviewer') {
+        const MAX_AUDIT_REPAIR_ROUNDS = 2;
+        for (let auditRound = 1; auditRound <= MAX_AUDIT_REPAIR_ROUNDS; auditRound++) {
+          let needsAuditRepair = false;
+          let auditFindingsDirective = '';
+
+          if (stageName === 'Security') {
+            const { output: secOut } = parseSecurityOutput(finalStageContent);
+            if (secOut && (secOut.status === 'VULNERABLE' || secOut.status === 'CRITICAL' || secOut.securityScore < 80)) {
+              needsAuditRepair = true;
+              auditFindingsDirective =
+                `=== SECURITY AUDIT REMEDIATION (Round ${auditRound}/${MAX_AUDIT_REPAIR_ROUNDS}) ===\n` +
+                `Security reported status=${secOut.status} (score=${secOut.securityScore}). Fix all concrete workspace vulnerabilities below without altering control-plane artifacts:\n\n` +
+                `${secOut.vulnerabilities}\n\n${secOut.recommendations}`;
+            }
+          } else {
+            const { output: revOut } = parseReviewerOutput(finalStageContent);
+            if (revOut && (revOut.qualityScore < 80 || !revOut.architecturalConformance || !revOut.requirementCoverage)) {
+              needsAuditRepair = true;
+              auditFindingsDirective =
+                `=== REVIEWER AUDIT REMEDIATION (Round ${auditRound}/${MAX_AUDIT_REPAIR_ROUNDS}) ===\n` +
+                `Reviewer reported qualityScore=${revOut.qualityScore}, architecturalConformance=${revOut.architecturalConformance}, requirementCoverage=${revOut.requirementCoverage}.\n` +
+                `Repair all concrete findings below:\n\n${revOut.findings.join('\n')}`;
+            }
+          }
+
+          if (!needsAuditRepair) break;
+
+          debuggerExecutedInRun = true;
+          const dbgRes = await executeContractStage({
+            conversationId,
+            pipelineRunId: runId,
+            stageName: 'Debugger',
+            userPromptText: userPrompt,
+            onEvent: emit,
+            ledger,
+            leaseOwnerId,
+            signal: executionSignal,
+            customUserContent: auditFindingsDirective,
+          });
+          await refreshCoderWorkspaceManifest(conversationId, runId, dbgRes.stageExecution.id);
+
+          // Re-verify workspace deterministically via Tester after Debugger edits
+          await verifyAndRepairWorkspace(
+            conversationId,
+            runId,
+            async (targetStage: string, customInput?: string, targetFile?: string) => {
+              const res = await executeContractStage({
+                conversationId,
+                pipelineRunId: runId,
+                stageName: targetStage as StageName,
+                userPromptText: userPrompt,
+                onEvent: emit,
+                ledger,
+                leaseOwnerId,
+                signal: executionSignal,
+                customUserContent: customInput,
+                targetFile,
+              });
+              if (targetStage === 'Debugger') {
+                await refreshCoderWorkspaceManifest(conversationId, runId, res.stageExecution.id);
+              }
+              return res;
+            },
+            emit,
+            { requirePersistedVerification: true }
+          );
+          await flushVfsToDisk(conversationId);
+
+          // If Reviewer mutated the workspace, Security's embedded workspaceHash is now stale; re-run Security first.
+          if (stageName === 'Reviewer') {
+            await executeContractStage({
+              conversationId,
+              pipelineRunId: runId,
+              stageName: 'Security',
+              userPromptText: userPrompt,
+              onEvent: emit,
+              ledger,
+              leaseOwnerId,
+              signal: executionSignal,
+            });
+          }
+
+          // Re-run current auditor on the updated workspace hash
+          const reAudit = await executeContractStage({
+            conversationId,
+            pipelineRunId: runId,
+            stageName,
+            userPromptText: userPrompt,
+            onEvent: emit,
+            ledger,
+            leaseOwnerId,
+            signal: executionSignal,
+          });
+          finalStageContent = reAudit.content;
+        }
+      }
+
       emit({
         type: 'AGENT_COMPLETE',
         agent: stageName,
         message: `Stage ${stageName} completed successfully.`,
-        data: contractResult.content,
+        data: finalStageContent,
       });
 
       await syncMeetingRoomForPipelineEvent({
@@ -683,7 +820,7 @@ export async function runOrchestrator(
         pipelineRunId: runId || undefined,
         stageName,
         event: 'STAGE_COMPLETE',
-        detail: contractResult.content,
+        detail: finalStageContent,
       });
 
       // Overlap next-stage model switch/prewarm inside 20GB RAM budget while VFS flush & deterministic validation run
@@ -1064,9 +1201,28 @@ export async function runOrchestrator(
         failingComponent: convSnap?.currentStage || 'Orchestrator',
         error: err,
       });
-      await runCollaborativeIncidentRecovery({
-        failureContext: telemetry,
-        maxRecoveryAttempts: 1,
+      // Avoid multi-agent LLM post-mortem churn ("[FIX NOT APPLIED] No applyFixFn bound")
+      // during terminal pipeline teardown when no live mutation callback is bound;
+      // persist a deterministic escalated IncidentRecord directly instead.
+      await prisma.incidentRecord.create({
+        data: {
+          conversationId: telemetry.conversationId,
+          pipelineRunId: telemetry.pipelineRunId || null,
+          severityLevel: 'LEVEL_3_FOUNDATIONAL',
+          status: 'ESCALATED',
+          failingStage: telemetry.failingStage,
+          failingComponent: telemetry.failingComponent,
+          errorType: telemetry.errorType,
+          errorMessage: telemetry.errorMessage.slice(0, 2000),
+          stackTrace: telemetry.stackTrace.slice(0, 4000),
+          sourceFile: telemetry.sourceFile || null,
+          sourceLine: telemetry.sourceLine || null,
+          artifactId: telemetry.artifactId || null,
+          recentEventsJson: JSON.stringify(telemetry.recentEvents),
+          recoveryAttempt: 0,
+          maxRecoveryAttempts: 0,
+          verificationSummary: 'Terminal pipeline failure recorded deterministically (no live applyFixFn bound at teardown).',
+        },
       });
     } catch {
       // Non-fatal incident capture guard
@@ -1093,6 +1249,16 @@ export async function runOrchestrator(
     activePipelines.delete(conversationId);
     if (leaseOwnerId) {
       await releasePipelineLease(conversationId, leaseOwnerId, finalPipelineState).catch(() => {});
+    }
+    if (activePipelines.size === 0 && process.env.MOCK_INFERENCE !== 'true') {
+      import('./runtime/model-runtime')
+        .then(async ({ unloadAllResidentModels }) => {
+          const cfg = await getLLMConfig();
+          if (cfg.provider === 'ollama') {
+            await unloadAllResidentModels({ host: cfg.ollamaHost, conversationId });
+          }
+        })
+        .catch(() => {});
     }
   }
 }

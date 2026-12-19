@@ -514,24 +514,7 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
       : `Agent ${agentName} started (Attempt ${attempt}/3)... Estimated tokens: ${budget}`
   );
 
-  if (canonicalTargetFile && !runtimeOptions?.bufferVfsWrites && (persistOutput || agentName === 'Coder')) {
-    const runId =
-      runtimeOptions?.pipelineRunId ||
-      (await prisma.pipelineRun.findUnique({ where: { conversationId } }))?.id ||
-      'system-run';
-    const existing = await readVirtualFile(conversationId, canonicalTargetFile).catch(() => null);
-    if (!existing || existing.trim().length === 0) {
-      await writeVirtualFile(
-        conversationId,
-        canonicalTargetFile,
-        `<!-- Stage: ${agentName} (${canonicalTargetFile}) in progress... -->\n`,
-        {
-          pipelineRunId: runId,
-          allowControlPlane: true,
-        }
-      ).catch(() => {});
-    }
-  }
+  // Live progress streams exclusively via AGENT_STREAM_PROGRESS events; keep VirtualFile untouched until validated commit.
 
   const resolvedInflowArtifacts = requiredArtifactNames.map((art) => ({
     name: art,
@@ -640,19 +623,7 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
       : extractLiveStreamingCode(fullAccumulatedText, canonicalTargetFile || targetFile);
 
     const now = Date.now();
-    if (canonicalTargetFile && !runtimeOptions?.bufferVfsWrites && (persistOutput || agentName === 'Coder') && now - lastVfsFlushTime > 2500) {
-      lastVfsFlushTime = now;
-      const runId =
-        runtimeOptions?.pipelineRunId ||
-        'system-run';
-      const flushContent = liveCode.trim().length > 0 ? liveCode : '';
-      if (flushContent) {
-        writeVirtualFile(conversationId, canonicalTargetFile, flushContent, {
-          pipelineRunId: runId,
-          allowControlPlane: true,
-        }).catch(() => {});
-      }
-    }
+    // Note: mid-stream live previews travel via AGENT_STREAM_PROGRESS; avoid writing partial unvalidated drafts into VirtualFile.
 
     if (now - lastEmittedTime > 80) {
       lastEmittedTime = now;

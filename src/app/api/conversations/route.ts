@@ -1,9 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getAuthenticatedSession } from '@/lib/auth';
+import { ensureProjectsDeletionWatcher } from '@/lib/agents/ruflo/project-cleanup';
 
 export async function GET(request?: NextRequest) {
   try {
+    ensureProjectsDeletionWatcher();
     const session = await getAuthenticatedSession(request);
     if (!session?.user?.id) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });

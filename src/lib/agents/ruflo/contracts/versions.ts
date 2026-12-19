@@ -11,9 +11,12 @@ export const CONTRACT_VERSIONS = {
     requiredHeadings: [
       "### Project Name",
       "### Project Goal",
-      "### MVP Scope",
+      "### Operational Scope",
       "### Technical Constraints",
       "### Risks",
+    ],
+    alternativeHeadings: [
+      "### MVP Scope",
     ],
   },
   Planner: {

@@ -310,18 +310,46 @@ function validateDesigner(content: string, ctx?: StageAcceptanceContext): Accept
   if (!components) errors.push('Designer Components section is empty.');
   if (!globalFeedback) errors.push('Designer Global Feedback section is empty.');
 
-  // Check Feature-NNN traceability from Planner
+  // Check Feature-NNN / FR-NNN traceability from Planner (allowing explicit Non-UI exemptions)
   if (ctx?.upstreamContext?.['requirements.md']) {
     const reqContent = ctx.upstreamContext['requirements.md'];
     const declaredFeatures = Array.from(new Set(reqContent.match(/\b(?:Feature|FR)-\d{1,4}\b/g) || []));
+    const nonUiSection =
+      countHeading(content, '### Non-UI Requirements') > 0
+        ? extractRequiredSection(content, 'Non-UI Requirements') || ''
+        : '';
 
-    const designerText = `${pages}\n${components}`;
+    const reqLines = reqContent.split('\n');
+    const isPureBackendRequirement = (fid: string): boolean => {
+      const matchingLines = reqLines.filter((l) => l.includes(fid));
+      if (matchingLines.length === 0) return false;
+      const lineText = matchingLines.join(' ');
+      const hasBackendSignal =
+        /\b(?:bcrypt|argon2?|password\s+hash|jwt\s+(?:secret|signing|expiry)|rate[- ]?limit|sql\s+index|foreign\s+key|database\s+migration|prisma\s+schema|cors\s+header|http[- ]only\s+cookie|helmet|csrf\s+token)\b/i.test(
+          lineText
+        );
+      const hasUiSignal =
+        /\b(?:ui|page|screen|button|form|modal|input|display|view|click|toast|table|chart|layout|component|redirect)\b/i.test(
+          lineText
+        );
+      return hasBackendSignal && !hasUiSignal;
+    };
+
+    const designerText = `${pages}\n${components}\n${nonUiSection}`;
     for (const fid of declaredFeatures) {
       const numMatch = fid.match(/\d+/);
       const num = numMatch ? numMatch[0] : '';
       const altFid = fid.startsWith('Feature-') ? `FR-${num}` : `Feature-${num}`;
       if (!designerText.includes(fid) && !designerText.includes(altFid)) {
-        errors.push(`Designer Contract Error: Feature ID "${fid}" declared in requirements.md is missing from Designer pages/components.`);
+        if (isPureBackendRequirement(fid)) {
+          warnings.push(
+            `Designer Traceability Note: Backend-only requirement "${fid}" omitted from Pages/Components (prefer listing under "### Non-UI Requirements").`
+          );
+          continue;
+        }
+        errors.push(
+          `Designer Contract Error: Feature ID "${fid}" declared in requirements.md is missing from Designer pages/components (or ### Non-UI Requirements).`
+        );
       }
     }
   }
@@ -580,15 +608,22 @@ function validateReviewer(content: string, ctx?: StageAcceptanceContext): Accept
   }
 
   const extraErrors: string[] = [];
+  const warnings: string[] = [];
 
   if (output.qualityScore < 80) {
-    extraErrors.push(`Reviewer Contract Error: Quality score (${output.qualityScore}) is below required minimum of 80.`);
+    warnings.push(
+      `Reviewer report accepted for remediation routing only: Quality score (${output.qualityScore}) is below release threshold 80.`
+    );
   }
   if (!output.architecturalConformance) {
-    extraErrors.push('Reviewer Contract Error: Architectural conformance is false.');
+    warnings.push(
+      'Reviewer report accepted for remediation routing only: Architectural conformance is FAIL.'
+    );
   }
   if (!output.requirementCoverage) {
-    extraErrors.push('Reviewer Contract Error: Requirement coverage is false.');
+    warnings.push(
+      'Reviewer report accepted for remediation routing only: Requirement coverage is FAIL.'
+    );
   }
 
   if (ctx?.evidence?.currentWorkspaceHash && output.workspaceHash !== ctx.evidence.currentWorkspaceHash) {
@@ -597,7 +632,7 @@ function validateReviewer(content: string, ctx?: StageAcceptanceContext): Accept
     );
   }
 
-  return { accepted: extraErrors.length === 0, errors: extraErrors, warnings: [] };
+  return { accepted: extraErrors.length === 0, errors: extraErrors, warnings };
 }
 
 export async function validateStageCandidate(

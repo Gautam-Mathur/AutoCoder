@@ -360,7 +360,7 @@ describe('AutoCoder Ultra-Low Latency Runtime, Context Engine & Benchmarks (Sect
           },
         }
       );
-      assert.strictEqual(capturedBody?.keep_alive, -1);
+      assert.strictEqual(capturedBody?.keep_alive, 600);
       assert.strictEqual(typeof capturedBody?.keep_alive, 'number');
       assert.strictEqual(res.telemetry?.promptEvalCount, 140);
       assert.strictEqual(res.telemetry?.promptEvalDurationMs, 28);

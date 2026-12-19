@@ -420,6 +420,16 @@ export function putSsdCacheEntry<T>(params: {
   const absPath = path.resolve(cacheDir, relPath);
   if (!absPath.startsWith(cacheDir + path.sep)) return false;
 
+  // Safety guard: never write SSD cache entries when real free disk space drops below 1 GB
+  if (!params.maxBytesOverride) {
+    try {
+      const stat = (fs as unknown as { statfsSync?: (p: string) => { bavail: number; bsize: number } }).statfsSync?.(cacheDir);
+      if (stat && Number(stat.bavail) * Number(stat.bsize) < 1024 * 1024 * 1024) {
+        return false;
+      }
+    } catch {}
+  }
+
   enforceSsdStorageBudget({
     memoryRootDir: root,
     maxBytes,

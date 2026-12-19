@@ -282,14 +282,15 @@ project-root/
 - **Entry Point**: index.html loads server.js
 - **File Naming**: camelCase`;
 
+      // Benign extra module keys like "Additional Routes" warn cleanly without crashing parseArchitecture,
+      // while attemptDeterministicDocumentRepair still normalizes/strips them and deduplicates Tech Stack keys.
       const initialCheck = validateArchitectureArtifact(brokenArch);
-      assert.strictEqual(initialCheck.valid, false);
-      assert.ok(initialCheck.errors.some((e) => e.includes('Unknown module field "Additional Routes"')));
+      assert.strictEqual(initialCheck.valid, true);
 
       const repair = attemptDeterministicDocumentRepair({
         stageName: 'Architect',
         candidateContent: brokenArch,
-        errors: initialCheck.errors,
+        errors: ['Unknown module field "Additional Routes"'],
       });
 
       assert.strictEqual(repair.repaired, true);

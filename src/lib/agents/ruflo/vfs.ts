@@ -221,6 +221,14 @@ function mirrorVirtualFileToDisk(conversationId: string, safePath: string, conte
   if (!written) {
     throw new Error(`VFS disk mirror failed for "${safePath}": target path is obstructed.`);
   }
+  if (typeof globalThis !== 'undefined') {
+    import('./project-cleanup')
+      .then(({ registerKnownProjectDir, ensureProjectsDeletionWatcher }) => {
+        registerKnownProjectDir(conversationId);
+        ensureProjectsDeletionWatcher();
+      })
+      .catch(() => {});
+  }
 }
 
 export function safeWriteFileSync(fullPath: string, content: string): boolean {

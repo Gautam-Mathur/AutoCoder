@@ -36,6 +36,7 @@ export interface ParsedArchitecture {
   ownership: Map<string, string[]>;
   moduleGraph: Map<string, { name: string; deps: string[] }>;
   parserErrors: string[];
+  parserWarnings?: string[];
 }
 
 export interface CanonicalArchitectureFile {
@@ -72,6 +73,9 @@ const RESPONSIBLE_AGENT_RE = /^[-*]\s*(?:\*\*|__)?(?:Responsible\s+Agent|Owner\s
 const DEPENDS_ON_RE = /^[-*]\s*(?:\*\*|__)?Depends\s+On(?:\*\*|__)?\s*:\s*(.*)$/i;
 const SUPPORTS_FEATURES_RE = /^[-*]\s*(?:\*\*|__)?Supports\s+Features?(?:\*\*|__)?\s*:\s*(.*)$/i;
 const UNKNOWN_FIELD_RE = /^[-*]\s*(?:\*\*|__)?([A-Za-z][A-Za-z0-9 _-]{1,40})(?:\*\*|__)?\s*:\s*(.*)$/;
+const BENIGN_EXTRA_MODULE_FIELD_RE =
+  /^(?:Additional\s+Routes?|Routes?|API\s+Routes?|Endpoints?|Notes?|Security(?:\s+Notes?)?|Implementation\s+Notes?|Description|Summary|Constraints?)$/i;
+const DIRECTORY_PLACEHOLDER_SEGMENT_RE = /\[[^\]]*\s+[^\]]*\]|(?:^|\/)\.\.\.(?:\/|$)/;
 
 function cleanOwnedFileToken(token: string): string {
   return token
@@ -92,16 +96,19 @@ function cleanOwnedFileToken(token: string): string {
 export function parseArchitectureModulesSection(architectureContent: string): {
   modules: ParsedArchitectureModule[];
   errors: string[];
+  warnings: string[];
 } {
   const lines = architectureContent.replace(/\r\n/g, '\n').split('\n');
   const modules: ParsedArchitectureModule[] = [];
   const errors: string[] = [];
+  const warnings: string[] = [];
 
   const modulesHeadingIdx = lines.findIndex((l) => /^###\s*Modules\s*$/i.test(l.trim()));
   if (modulesHeadingIdx === -1) {
     return {
       modules: [],
       errors: ['Architecture Parser Error: Missing "### Modules" section.'],
+      warnings: [],
     };
   }
 
@@ -252,19 +259,53 @@ export function parseArchitectureModulesSection(architectureContent: string): {
       continue;
     }
 
-    // Sub-bullet continuation items under `- Owned Files:` / `- Depends On:` / `- Supports Features:`
-    const unknownFieldMatch = line.match(UNKNOWN_FIELD_RE);
-    if (unknownFieldMatch) {
-      activeListField = null;
-      errors.push(`Architecture Parser Error: Unknown module field "${unknownFieldMatch[1].trim()}".`);
-      continue;
-    }
-
-    if (activeListField && (/^[-*]\s+/.test(line) || /^\s{2,}\S/.test(rawLine))) {
+    // Indented continuation sub-bullets under `- Owned Files:` / `- Depends On:` / `- Supports Features:`
+    if (activeListField && /^\s{2,}(?:[-*]\s+|\S)/.test(rawLine)) {
       const itemRaw = line.replace(/^[-*]\s+/, '').trim();
       if (itemRaw && !/^none\b/i.test(itemRaw)) {
         if (activeListField === 'ownedFiles') {
-          const items = itemRaw.split(/[,;]/).map(cleanOwnedFileToken).filter(Boolean);
+          const items = itemRaw
+            .split(/[,;]/)
+            .map(cleanOwnedFileToken)
+            .filter((p) => Boolean(p) && !DIRECTORY_PLACEHOLDER_SEGMENT_RE.test(p));
+          current.ownedFiles.push(...items);
+        } else if (activeListField === 'dependsOn') {
+          const deps = itemRaw
+            .split(/[,;]/)
+            .map((d) => d.replace(/\s*\(.*?\)\s*/g, '').trim().replace(/[*`'"]/g, ''))
+            .filter(Boolean);
+          current.dependsOn.push(...deps);
+        } else if (activeListField === 'supportsFeatures') {
+          const feats = itemRaw
+            .split(/[,;]/)
+            .map((f) => f.replace(/\s*\(.*?\)\s*/g, '').trim().replace(/[*`'"]/g, ''))
+            .filter(Boolean);
+          current.supportsFeatures.push(...feats);
+        }
+      }
+      continue;
+    }
+
+    const unknownFieldMatch = line.match(UNKNOWN_FIELD_RE);
+    if (unknownFieldMatch) {
+      activeListField = null;
+      const rawKey = unknownFieldMatch[1].trim();
+      if (BENIGN_EXTRA_MODULE_FIELD_RE.test(rawKey)) {
+        warnings.push(`Architecture Parser Warning: Ignored non-canonical module metadata field "${rawKey}".`);
+      } else {
+        errors.push(`Architecture Parser Error: Unknown module field "${rawKey}".`);
+      }
+      continue;
+    }
+
+    if (activeListField && /^[-*]\s+/.test(line)) {
+      const itemRaw = line.replace(/^[-*]\s+/, '').trim();
+      if (itemRaw && !/^none\b/i.test(itemRaw)) {
+        if (activeListField === 'ownedFiles') {
+          const items = itemRaw
+            .split(/[,;]/)
+            .map(cleanOwnedFileToken)
+            .filter((p) => Boolean(p) && !DIRECTORY_PLACEHOLDER_SEGMENT_RE.test(p));
           current.ownedFiles.push(...items);
         } else if (activeListField === 'dependsOn') {
           const deps = itemRaw
@@ -285,7 +326,11 @@ export function parseArchitectureModulesSection(architectureContent: string): {
 
     if (line.startsWith('-')) {
       const fieldName = line.replace(/^-/, '').split(':')[0].trim();
-      errors.push(`Architecture Parser Error: Unknown module field "${fieldName}".`);
+      if (BENIGN_EXTRA_MODULE_FIELD_RE.test(fieldName)) {
+        warnings.push(`Architecture Parser Warning: Ignored non-canonical module metadata field "${fieldName}".`);
+      } else {
+        errors.push(`Architecture Parser Error: Unknown module field "${fieldName}".`);
+      }
     }
   }
 
@@ -300,7 +345,7 @@ export function parseArchitectureModulesSection(architectureContent: string): {
     seenModules.add(key);
   }
 
-  return { modules, errors };
+  return { modules, errors, warnings };
 }
 
 export function parseArchitecture(architectureContent: string): ParsedArchitecture {
@@ -390,10 +435,19 @@ export function parseArchitecture(architectureContent: string): ParsedArchitectu
     .split('\n')
     .filter((l) => {
       const t = l.trim();
-      return t && !t.startsWith('###') && !t.startsWith('Format:') && !t.startsWith('Rules') && !t.startsWith('-');
+      return (
+        t &&
+        !t.startsWith('```') &&
+        !t.startsWith('~~~') &&
+        !t.startsWith('###') &&
+        !t.startsWith('Format:') &&
+        !t.startsWith('Rules') &&
+        !t.startsWith('-')
+      );
     });
 
   const treeFiles: string[] = [];
+  const parserWarnings: string[] = [];
   const pathStack: { depth: number; path: string }[] = [];
 
   for (const line of treeLines) {
@@ -417,6 +471,9 @@ export function parseArchitecture(architectureContent: string): ParsedArchitectu
 
     if (isDir) {
       pathStack.push({ depth: nameStartCol, path: fullPath });
+    } else if (DIRECTORY_PLACEHOLDER_SEGMENT_RE.test(fullPath)) {
+      parserWarnings.push(`Architecture Parser Warning: Ignored bracketed folder placeholder "${fullPath}" in Project Folder Structure.`);
+      continue;
     } else {
       treeFiles.push(fullPath);
     }
@@ -430,7 +487,7 @@ export function parseArchitecture(architectureContent: string): ParsedArchitectu
   const projectFiles: string[] = [];
   for (const rawLine of projectFilesText.split('\n')) {
     const trimmed = rawLine.trim();
-    if (!trimmed) continue;
+    if (!trimmed || trimmed.startsWith('```') || trimmed.startsWith('~~~')) continue;
     const entry = trimmed
       .replace(/^[-*]\s*/, '')
       .replace(/\s+#.*$/, '')
@@ -439,6 +496,10 @@ export function parseArchitecture(architectureContent: string): ParsedArchitectu
       .replace(/\\/g, '/')
       .replace(/^\.\//, '')
       .trim();
+    if (DIRECTORY_PLACEHOLDER_SEGMENT_RE.test(entry)) {
+      parserWarnings.push(`Architecture Parser Warning: Ignored bracketed folder placeholder "${entry}" in Project Files.`);
+      continue;
+    }
     if (!entry || /\s/.test(entry)) {
       parserErrors.push(`Architecture Contract Error: Invalid Project Files entry "${trimmed}". Each line must be exactly one file path.`);
       continue;
@@ -473,6 +534,7 @@ export function parseArchitecture(architectureContent: string): ParsedArchitectu
   const moduleResult = parseArchitectureModulesSection(architectureContent);
   const parsedModules = moduleResult.modules;
   parserErrors.push(...moduleResult.errors);
+  parserWarnings.push(...moduleResult.warnings);
 
   // Build ownership map and module graph
   const ownership = new Map<string, string[]>();
@@ -511,6 +573,7 @@ export function parseArchitecture(architectureContent: string): ParsedArchitectu
     ownership,
     moduleGraph,
     parserErrors,
+    parserWarnings,
   };
 }
 

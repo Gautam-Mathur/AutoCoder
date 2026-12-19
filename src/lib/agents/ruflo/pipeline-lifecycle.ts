@@ -1,7 +1,8 @@
 import { EventEmitter } from 'events';
 import fs from 'fs';
+import net from 'net';
 import path from 'path';
-import { execFile } from 'child_process';
+import { execFile, spawn, type ChildProcess } from 'child_process';
 import { prisma } from '../../db';
 import {
   runInference,
@@ -9,6 +10,7 @@ import {
   cleanJsonResponse,
 } from '../inference';
 import { flushVfsToDisk } from './vfs';
+import { allocateIsolatedPort } from './runtime-validator';
 
 export type PipelineEventCallback = (event: {
   type: string;
@@ -25,6 +27,7 @@ const globalLifecycle = global as unknown as {
     activePipelines: Set<string>;
     pipelineAbortControllers: Map<string, AbortController>;
     abortedBeforeRegistration: Set<string>;
+    previewProcesses: Map<string, { proc: ChildProcess; port: number }>;
   };
 };
 
@@ -33,12 +36,54 @@ if (!globalLifecycle.__autocoderPipelineLifecycle) {
     activePipelines: new Set<string>(),
     pipelineAbortControllers: new Map<string, AbortController>(),
     abortedBeforeRegistration: new Set<string>(),
+    previewProcesses: new Map<string, { proc: ChildProcess; port: number }>(),
   };
+}
+if (!globalLifecycle.__autocoderPipelineLifecycle.previewProcesses) {
+  globalLifecycle.__autocoderPipelineLifecycle.previewProcesses = new Map();
 }
 
 export const activePipelines = globalLifecycle.__autocoderPipelineLifecycle.activePipelines;
 export const pipelineAbortControllers = globalLifecycle.__autocoderPipelineLifecycle.pipelineAbortControllers;
 export const abortedBeforeRegistration = globalLifecycle.__autocoderPipelineLifecycle.abortedBeforeRegistration;
+export const previewProcesses = globalLifecycle.__autocoderPipelineLifecycle.previewProcesses;
+
+export function stopPreviewProcess(conversationId: string): void {
+  const entry = previewProcesses.get(conversationId);
+  if (!entry) return;
+  previewProcesses.delete(conversationId);
+  try {
+    if (!entry.proc.killed) {
+      entry.proc.kill('SIGTERM');
+      const timer = setTimeout(() => {
+        try {
+          if (!entry.proc.killed) entry.proc.kill('SIGKILL');
+        } catch {}
+      }, 1000);
+      if (typeof (timer as any).unref === 'function') (timer as any).unref();
+    }
+  } catch {}
+}
+
+async function findFreePreviewPort(preferredPort: number): Promise<number> {
+  const tryBind = (port: number) =>
+    new Promise<number | null>((resolve) => {
+      const srv = net.createServer();
+      srv.unref();
+      srv.once('error', () => resolve(null));
+      srv.listen(port, '127.0.0.1', () => {
+        const addr = srv.address();
+        const bound = typeof addr === 'object' && addr ? addr.port : port;
+        srv.close(() => resolve(bound));
+      });
+    });
+
+  for (let offset = 0; offset < 20; offset++) {
+    const found = await tryBind(preferredPort + offset);
+    if (found) return found;
+  }
+  return (await tryBind(0)) || preferredPort;
+}
 
 export function getPipelineAbortSignal(conversationId: string): AbortSignal | undefined {
   return pipelineAbortControllers.get(conversationId)?.signal;
@@ -52,6 +97,7 @@ export function isPipelineAborted(conversationId: string, signal?: AbortSignal):
 
 export async function abortPipelineExecution(conversationId: string): Promise<void> {
   abortedBeforeRegistration.add(conversationId);
+  stopPreviewProcess(conversationId);
   const controller = pipelineAbortControllers.get(conversationId);
   if (controller) {
     controller.abort();
@@ -300,10 +346,12 @@ export function evaluateComplexity(
 
 export async function launchVSCodePreview(conversationId: string, onEvent: PipelineEventCallback) {
   try {
+    stopPreviewProcess(conversationId);
     await flushVfsToDisk(conversationId);
     const projectPath = path.join(process.cwd(), 'projects', conversationId);
     if (!fs.existsSync(projectPath)) return;
 
+    const previewPort = await findFreePreviewPort(allocateIsolatedPort(conversationId));
     const sanitizedEnv: NodeJS.ProcessEnv = {
       PATH: process.env.PATH,
       SystemRoot: process.env.SystemRoot,
@@ -312,6 +360,8 @@ export async function launchVSCodePreview(conversationId: string, onEvent: Pipel
       TEMP: process.env.TEMP,
       TMP: process.env.TMP,
       NODE_ENV: 'development',
+      PORT: String(previewPort),
+      HOST: '127.0.0.1',
     };
 
     const potentialEntries = ['main.js', 'app.js', 'server.js', 'index.js'];
@@ -323,36 +373,50 @@ export async function launchVSCodePreview(conversationId: string, onEvent: Pipel
       }
     }
 
+    const trackPreviewChild = (child: ChildProcess, label: string) => {
+      previewProcesses.set(conversationId, { proc: child, port: previewPort });
+      child.once('exit', () => {
+        const cur = previewProcesses.get(conversationId);
+        if (cur?.proc === child) {
+          previewProcesses.delete(conversationId);
+        }
+      });
+      child.once('error', (error) => {
+        onEvent({
+          type: 'AGENT_LOG',
+          message: `⚠️ ${label} Runtime Error (port ${previewPort}): ${error.message}`,
+        });
+      });
+      if (typeof child.unref === 'function') {
+        child.unref();
+      }
+    };
+
     if (entryFile) {
       onEvent({
         type: 'AGENT_LOG',
-        message: `⚡ Automatic Local Execution: Launching Node.js backend server (${entryFile})...`,
+        message: `⚡ Automatic Local Execution: Launching Node.js backend server (${entryFile}) on port ${previewPort}...`,
       });
-      execFile(
-        process.execPath,
-        [entryFile],
-        { cwd: projectPath, env: sanitizedEnv, timeout: 60000, windowsHide: true },
-        (error) => {
-          if (error) {
-            onEvent({
-              type: 'AGENT_LOG',
-              message: `⚠️ Node.js Runtime Error: ${error.message}`,
-            });
-          }
-        }
-      );
+      const child = spawn(process.execPath, [entryFile], {
+        cwd: projectPath,
+        env: sanitizedEnv,
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+      trackPreviewChild(child, 'Node.js');
     } else if (fs.existsSync(path.join(projectPath, 'index.html'))) {
       onEvent({
         type: 'AGENT_LOG',
-        message: `⚡ Automatic Local Execution: Launching local web preview server (npx serve)...`,
+        message: `⚡ Automatic Local Execution: Launching local web preview server on port ${previewPort}...`,
       });
       const npxBin = process.platform === 'win32' ? 'npx.cmd' : 'npx';
-      execFile(
-        npxBin,
-        ['serve', '-s', '.', '-l', '8080'],
-        { cwd: projectPath, env: sanitizedEnv, timeout: 60000, windowsHide: true },
-        () => {}
-      );
+      const child = spawn(npxBin, ['serve', '-s', '.', '-l', String(previewPort)], {
+        cwd: projectPath,
+        env: sanitizedEnv,
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+      trackPreviewChild(child, 'Preview');
     }
   } catch (err: any) {
     console.error('Failed to launch preview:', err);

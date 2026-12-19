@@ -104,7 +104,8 @@ export const DEFAULT_HARDWARE_AWARE_CONFIG: PerformanceConfig = {
   ),
   modelKeepAlive: (() => {
     const raw = process.env.OLLAMA_KEEP_ALIVE;
-    if (!raw || raw.trim() === '-1') return -1;
+    if (!raw || !raw.trim()) return 600;
+    if (raw.trim() === '-1') return -1;
     const asNum = Number(raw);
     return Number.isFinite(asNum) ? asNum : raw;
   })(),
@@ -277,6 +278,7 @@ export function computeHardwareInferenceEnvelope(params: {
   neededContextTokens: number;
   config?: PerformanceConfig;
   hostAvailableRamMb?: number;
+  hostSwapUsedMb?: number;
 }): HardwareInferenceEnvelope {
   const cfg = params.config || getPerformanceConfig();
   const weightMb = estimateModelWeightsMb(params.modelName);
@@ -295,14 +297,16 @@ export function computeHardwareInferenceEnvelope(params: {
 
   const maxSafeCtxByRam = Math.max(2048, Math.floor((kvHeadroomMb / mbPer1k) * 1024 / 512) * 512);
   let cappedMaxCtx = Math.min(cfg.maxContextTokens, maxSafeCtxByRam);
-  // Measured on this host: 14B @ 16384 ctx expands to ~12GB in Ollama; cap at 8192 when tight on free RAM
-  // or allowing co-residency unless the current call genuinely needs >8192 context tokens.
+  // Measured on this host: 14B @ 16384 ctx expands to ~12GB in Ollama; cap at 8192 (or 6144 under heavy swap)
+  // to keep weights + KV cache in physical RAM and prevent 0.3 tok/s swap thrashing.
+  const heavySwapPressure = typeof params.hostSwapUsedMb === 'number' && params.hostSwapUsedMb >= 8192;
   if (
     /1[245]b/.test(lower) &&
-    params.neededContextTokens <= 8192 &&
-    (cfg.maxCoResidentModels > 1 || (typeof params.hostAvailableRamMb === 'number' && params.hostAvailableRamMb < 10240))
+    (heavySwapPressure ||
+      (params.neededContextTokens <= 8192 &&
+        (cfg.maxCoResidentModels > 1 || (typeof params.hostAvailableRamMb === 'number' && params.hostAvailableRamMb < 10240))))
   ) {
-    cappedMaxCtx = Math.min(cappedMaxCtx, 8192);
+    cappedMaxCtx = Math.min(cappedMaxCtx, heavySwapPressure ? 6144 : 8192);
   }
   const numCtx = Math.max(
     Math.min(cfg.defaultContextTokens, cappedMaxCtx),

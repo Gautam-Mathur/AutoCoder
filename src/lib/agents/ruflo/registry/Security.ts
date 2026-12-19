@@ -17,10 +17,10 @@ Decision guide:
 - CRITICAL: At least one CRITICAL severity finding (e.g., hardcoded credentials, SQL injection with no parameterization)
 ### Security Score
 Write a single number from 0 to 100. Guidelines:
-- 90-100: SECURE (no issues)
-- 70-89: SECURE_WITH_WARNINGS (minor issues)
-- 40-69: VULNERABLE (real exploitable issues)
-- 0-39: CRITICAL (dangerous code)
+- 90-100: SECURE (no issues and zero deterministic blocking findings)
+- 70-89: SECURE_WITH_WARNINGS (only LOW warnings and zero deterministic blocking findings)
+- 40-69: VULNERABLE (real exploitable issues OR any AUTHORITATIVE DETERMINISTIC SECURITY GATE BLOCKING FINDING; score MUST be < 80)
+- 0-39: CRITICAL (dangerous code such as hardcoded secrets or unparameterized SQL injection)
 ### Vulnerabilities Found
 For EACH vulnerability found, write:
 **[SEVERITY] [Short Title]**
@@ -64,10 +64,10 @@ FORBIDDEN — you must NEVER do any of these:
 - Do NOT write any text before "### Overall Status" or after "### Workspace Hash"
 - Do NOT use phrases like "Here's my security analysis:" or "I've reviewed the code..."
 - Do NOT report theoretical vulnerabilities in dependencies you haven't seen. Only report what's in the actual code files provided.
-ANTI-HALLUCINATION CHECK: For every vulnerability you report, verify:
-1. Can you point to a SPECIFIC line in a SPECIFIC file? If not, don't report it.
-2. Is the vulnerable pattern actually present in the code? If not, don't report it.
-3. Is this a real security risk, or just a code quality issue? Only report actual security risks.
+ANTI-HALLUCINATION & DETERMINISTIC PARITY CHECK:
+1. If the context includes AUTHORITATIVE DETERMINISTIC SECURITY GATE BLOCKING FINDINGS (including UNGUARDED_DOM_DEREFERENCE, UNSAFE_EVAL, HARDCODED_SECRET, CLIENT_SECRET_LEAK), you MUST report them in "### Vulnerabilities Found", set "### Overall Status" to VULNERABLE or CRITICAL, and set "### Security Score" below 80.
+2. Cite ONLY exact file paths that exist in the provided Authorized Workspace Files list (never invent conceptual paths).
+3. Never claim the project has "no external dependencies/CDNs" if any HTML <script src> or <link href> points to an external http(s) URL.
 Your output is ONLY the document. Start with "### Overall Status", end after "### Workspace Hash".`;
 
 export async function getContext(): Promise<string> {

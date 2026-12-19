@@ -86,8 +86,8 @@ Format:
 
 Rules for Project Files:
 - Every file listed in Project Folder Structure MUST appear here.
-- Every path must be exact, normalized (forward slashes), and contain no markdown styling or comments.
-- Do not list directories (paths ending with /), only files.
+- Every path must be exact, normalized (forward slashes), contain NO whitespace, and contain NO markdown styling or comments.
+- Do not list directories (paths ending with /) or bracketed directory-summary placeholders (NEVER write "prisma/migrations/[migration files]" or "src/components/[component files]" — list concrete files only).
 
 ### Modules
 
@@ -99,6 +99,7 @@ Every declared module must own legitimate files in Project Folder Structure (min
 - Owned Files: [REQUIRED] Exact file paths from the folder structure above (comma-separated or indented sub-bullets; plain or bold labels like \`- **Owned Files**:\` are both valid)
 - Depends On: [OPTIONAL — defaults to None if omitted] ONLY names of modules declared in the "### Modules" section, or "None"
 - Supports Features: [OPTIONAL] Feature names from requirements.md that this module enables
+(STRICT MODULE GRAMMAR: Use ONLY the 4 bullet keys above — NEVER add extra bullet keys such as "Additional Routes:", "Endpoints:", or "Dependencies:".)
 
 MODULE DEPENDENCY RULE:
 - "Depends On" is an architecture-module graph, not a general usage list.

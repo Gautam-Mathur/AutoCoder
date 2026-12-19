@@ -63,6 +63,27 @@ export const ROLE_SOLUTION_MANDATES: Record<string, string> = {
     'Coordinate contributions, ask targeted actionable questions, evaluate solutions against user requirements, resolve disagreements, and record binding decisions.',
 };
 
+export function getStageScopedRoleMandate(agentName: string, currentStage?: string): string {
+  const base = ROLE_SOLUTION_MANDATES[agentName] || '';
+  if (!currentStage || currentStage === agentName) return base;
+
+  if (currentStage === 'Queen' || currentStage === 'Planner') {
+    return `${base} (ACTIVE STAGE SCOPE = ${currentStage}: Focus ONLY on product requirements, scope clarity, and high-level risks — defer file trees, DB schemas, and API route payloads to downstream stages.)`;
+  }
+  if (currentStage === 'Architect') {
+    if (agentName === 'System') {
+      return 'Verify that architecture.md declares coherent Backend/Database/ORM choices and owns the necessary backend/schema files — defer concrete SQL/Prisma fields and CRUD payloads to backend_spec.md.';
+    }
+    if (agentName === 'Security') {
+      return 'Verify that architecture.md Tech Stack Authentication and auth/middleware module ownership match upstream auth requirements — defer concrete bcrypt/JWT code controls to System/Blueprinter/Coder.';
+    }
+    if (agentName === 'Designer') {
+      return 'Verify that architecture.md owns the necessary frontend pages/components/stylesheets — defer visual tokens and layouts to ui_spec.md.';
+    }
+  }
+  return base;
+}
+
 const VAGUE_BUZZWORD_PATTERNS: Array<{ re: RegExp; reason: string }> = [
   {
     re: /^(?:implement\s+)?security\s+best\s+practices\.?$/i,

@@ -589,14 +589,26 @@ export async function runContinuousDeliberativeConsensus(
         rejected,
       });
 
+      const inferredStage = referencedFiles.includes('architecture.md')
+        ? 'Architect'
+        : referencedFiles.includes('requirements.md')
+        ? 'Planner'
+        : referencedFiles.includes('plan.md') || room.phase === 'Planning'
+        ? 'Queen'
+        : '';
+      const activeStageScope = STAGE_SCOPE_GUIDANCE[inferredStage] || '';
       const sysMsg = [
         `You are ${agentName} (${meta.role}) in AutoCoder's Continuous Deliberative Consensus (CDC).`,
         `STRICT ROLE BOUNDARY: ${meta.specialization}. Stay strictly within your assigned role — do NOT invent deliverables or demand out-of-stage details owned by other agents. @Queen enforces role discipline and caps discussion rounds.`,
+        activeStageScope ? `DETERMINISTIC STAGE CONTRACT BOUNDARY (NON-NEGOTIABLE): ${activeStageScope}` : '',
+        `DETERMINISTIC PIPELINE INVARIANTS (DO NOT DEBATE OR CONTRADICT): Client/browser modules must never import server/DB/Prisma modules directly; Next.js App Router and Pages Router must not collide; Authentication must match upstream scope ("Authentication: None" forbids protected endpoints, server auth requires an owning auth module).`,
         `You may propose, challenge another agent (or @Queen if flawed), clarify, revise your earlier position, withdraw an error, or acknowledge a superior solution.`,
         `Do NOT repeat arguments already in memory. Distinguish VERIFIED_FACT, TECHNICAL_REASONING, ASSUMPTION, PREFERENCE, and UNVERIFIED_CLAIM. Never fabricate evidence.`,
         `Respond STRICTLY with JSON: { "message": string, "directedTo": string, "stance": "PROPOSE"|"CHALLENGE"|"CLARIFY"|"REVISE_POSITION"|"WITHDRAW"|"ACKNOWLEDGE"|"SUPPORT", "epistemicType": "VERIFIED_FACT"|"TECHNICAL_REASONING"|"ASSUMPTION"|"PREFERENCE"|"UNVERIFIED_CLAIM", "challengesQueenInterpretation": boolean, "revisedFrom": string|null, "revisedTo": string|null, "revisionReason": string|null, "newDisagreement": string|null, "resolvedDisagreementId": string|null, "newQuestion": string|null, "alternativeProposal": { "title": string, "summary": string }|null, "nextNeededAgent": string|null }`,
         SECURITY_BOUNDARY_NOTICE,
-      ].join('\n\n');
+      ]
+        .filter(Boolean)
+        .join('\n\n');
 
       const usrMsg = [
         memoryText,
@@ -794,11 +806,11 @@ export async function runContinuousDeliberativeConsensus(
     const isFinalBudgetRound = round >= maxRounds;
     const queenSys = [
       `You are Queen, central interpretation and decision authority of AutoCoder's Continuous Deliberative Consensus.`,
-      `Do NOT blindly follow majority vote or treat agreement as correctness. Reconsider your own interpretation if an agent identifies a genuine flaw.`,
-      `Evaluate ALL 5 Decision Gate criteria strictly: (A) objectiveAlignment, (B) technicalCoherence, (C) feasibility, (D) qualityAndSafety, (E) reasonedAgreement.`,
-      `You may output action="CONCLUDE" ONLY if ALL 5 criteria are true and meaningful objections are addressed. Otherwise output action="CONTINUE" with specific nextAgents (who may speak again) and a targeted directive question, OR action="NEEDS_CLARIFICATION" if critical user info is missing.`,
+      `Do NOT blindly follow majority vote or treat agreement as correctness. Reject any proposal that violates deterministic stage contracts (e.g., client-to-DB imports, unowned modules, out-of-stage deliverables, or auth scope mismatches).`,
+      `Evaluate ALL 5 Decision Gate criteria strictly within the active stage scope: (A) objectiveAlignment, (B) technicalCoherence, (C) feasibility, (D) qualityAndSafety, (E) reasonedAgreement. Stylistic preferences or downstream-stage details do NOT block Criteria A–E.`,
+      `You may output action="CONCLUDE" ONLY if ALL 5 criteria are true and meaningful in-scope objections are addressed. Otherwise output action="CONTINUE" with specific nextAgents (who may speak again) and a targeted directive question, OR action="NEEDS_CLARIFICATION" if critical user info is missing.`,
       isFinalBudgetRound
-        ? `FINAL BUDGET ASSESSMENT (Round ${round}/${maxRounds}): You are at the iteration limit. Do NOT auto-accept unresolved critical flaws; choose CONCLUDE only if justified, otherwise NEEDS_CLARIFICATION with unresolved risks.`
+        ? `FINAL BUDGET ASSESSMENT (Round ${round}/${maxRounds}): You are at the iteration limit. Choose CONCLUDE if all in-scope deterministic constraints are satisfied, otherwise NEEDS_CLARIFICATION with unresolved risks.`
         : '',
       `Respond STRICTLY in JSON: { "action": "CONTINUE"|"CONCLUDE"|"NEEDS_CLARIFICATION", "updatedInterpretation": string, "assessmentReason": string, "criteria": { "objectiveAlignment": boolean, "technicalCoherence": boolean, "feasibility": boolean, "qualityAndSafety": boolean, "reasonedAgreement": boolean }, "resolvedDisagreementIds": string[], "rejectedAlternatives": [{"proposal": string, "reason": string}], "nextAgents": string[], "nextDirective": string, "finalOutcome": { "decision": string, "interpretation": string, "rationale": string, "collectiveContributions": string[], "rejectedAlternatives": [{"proposal": string, "reason": string}], "unresolvedRisks": string[], "implementationPlan": string[], "validationCriteria": string[] } | null }`,
       SECURITY_BOUNDARY_NOTICE,
@@ -1147,13 +1159,13 @@ const STAGE_SCOPE_GUIDANCE: Record<string, string> = {
   Planner:
     'requirements.md ONLY defines Features, Functional Requirements (FR-xxx), Non-Functional Requirements, Acceptance Criteria, and Constraints. Do NOT demand Prisma/SQL table schemas, API endpoint payloads, CSS layouts, or source code.',
   Architect:
-    'architecture.md ONLY defines Tech Stack, Project Folder Structure, Project Files, Modules (Owned Files + Depends On), and Conventions. Architect is FORBIDDEN from defining database SQL/Prisma schemas, API CRUD endpoint contracts, Express middleware code, or implementation code (those belong to System, Blueprinter, and Coder). Raise CRITICAL objections ONLY for missing major modules/files, Tech Stack contradictions (e.g. Authentication), cycle/ownership errors, or folder topology defects.',
+    'architecture.md ONLY defines Tech Stack, Project Folder Structure, Project Files, Modules (Responsibility, Owned Files, Depends On, Supports Features — NO extra module keys like "Additional Routes"), and Conventions. Every file path must be concrete with zero spaces or bracketed folder placeholders (never "[migration files]"), and any added file MUST appear in Project Folder Structure, Project Files, and exactly one Module Owned Files list. Architect is FORBIDDEN from defining database SQL/Prisma schemas, API CRUD endpoint contracts, Express middleware code, or implementation code (those belong to System, Blueprinter, and Coder).',
   System:
-    'backend_spec.md defines Database Design, Seed Data, Middleware, and API Endpoints mapped to approved architecture.md files. Do NOT demand frontend React JSX/CSS styling, implemented JS source files, or automated unit/E2E tests (those belong to Designer, Coder, and Tester).',
+    'backend_spec.md defines Database Design, Seed Data, Middleware, and API Endpoints mapped strictly to file paths already approved in architecture.md. Do NOT demand frontend React JSX/CSS styling, implemented JS source files, or automated unit/E2E tests.',
   Designer:
-    'ui_spec.md defines Design System, Page Layouts, Component Hierarchy, and Frontend-to-Backend API Interactions. Do NOT demand SQL/Prisma schemas, Express backend controllers, bcrypt/JWT server verification code, or runtime tests.',
+    'ui_spec.md defines Design System, Pages, Components, Global Feedback, and Non-UI Requirements (for backend-only FR-xxx IDs). Do NOT demand SQL/Prisma schemas, Express backend controllers, bcrypt/JWT server verification code, or fake UI for backend-only requirements.',
   Blueprinter:
-    'blueprint.md defines per-file interfaces, exports, and dependencies strictly for files authorized in architecture.md. Do NOT invent unauthorized files or demand CSS styling or executed test suites.',
+    'blueprint.md defines per-file interfaces, exports, and dependencies strictly for files authorized in architecture.md (1:1 parity, exact Owner Module match). Do NOT invent unauthorized files absent from architecture.md.',
   Coder:
     'Coder implements complete, syntactically valid workspace source files matching blueprint.md contracts.',
   Debugger:
@@ -1536,7 +1548,7 @@ export async function reviewDraftArtifactBeforeFinalization(
           modelTier: AGENT_DEFS[reviewer]?.modelTier ?? null,
         });
 
-        const pass2ReviewerBudget = Math.min(1150, Math.max(700, 560 + trackedFindings.length * 45));
+        const pass2ReviewerBudget = Math.min(1500, Math.max(1024, 720 + trackedFindings.length * 60));
 
         let res: InferenceTurnResult;
         try {
@@ -1555,7 +1567,7 @@ export async function reviewDraftArtifactBeforeFinalization(
               conversationId,
               signal: effectiveSignal,
               temperature: 0.2,
-              maxTokens: isLiveDraftTurn ? (cycle === 1 ? 680 : pass2ReviewerBudget) : 680,
+              maxTokens: isLiveDraftTurn ? (cycle === 1 ? 1200 : pass2ReviewerBudget) : 1024,
             }
           );
           markTraceTimestamp(revTrace.correlationId, 'completedAt');
@@ -1598,7 +1610,7 @@ export async function reviewDraftArtifactBeforeFinalization(
                 conversationId,
                 signal: effectiveSignal,
                 temperature: 0.1,
-                maxTokens: 850,
+                maxTokens: 1200,
               }
             );
             markTraceTimestamp(repairTrace.correlationId, 'completedAt');
@@ -1960,28 +1972,35 @@ export async function reviewDraftArtifactBeforeFinalization(
         f.requirementRef.startsWith('SEC-INV-') ||
         detectDeterministicFindingViolation({ finding: f, draftContent: currentDraft }).stillViolated
     );
-    const queenCanCapOnFinalCycle =
-      cycle === maxRevisionCycles &&
+    const queenCanCapParseNoise =
       !hasReintroduced &&
-      (!hasHardDeterministicCritical && activeCriticals.length === 0 && cycleParseFailures.length > 0);
+      !hasHardDeterministicCritical &&
+      activeCriticals.length === 0 &&
+      cycleParseFailures.length > 0 &&
+      participatingSet.size > 2; // At least one peer reviewer succeeded cleanly alongside stage author + Queen
 
-    if ((activeCriticals.length > 0 || (cycleParseFailures.length > 0 && !queenCanCapOnFinalCycle)) && qApprove) {
+    if ((activeCriticals.length > 0 || (cycleParseFailures.length > 0 && !queenCanCapParseNoise)) && qApprove) {
       qApprove = false;
     }
-    if (queenCanCapOnFinalCycle && !qApprove && activeCriticals.length === 0) {
+    if (queenCanCapParseNoise && !qApprove) {
       qApprove = true;
-      qRationale = `[QUEEN CYCLE CAP] Approved ${artifactName} at cycle ${cycle}/${maxRevisionCycles}: zero grounded critical defects remain (${cycleParseFailures.length} non-blocking reviewer parse warning(s) capped by Queen).`;
+      qRationale = `[QUEEN PARSE-NOISE CAP] Approved ${artifactName} at cycle ${cycle}/${maxRevisionCycles}: zero grounded critical defects remain (${cycleParseFailures.length} non-blocking reviewer JSON truncation warning(s) recorded).`;
     }
-    if (!qApprove && (activeCriticals.length > 0 || cycleParseFailures.length > 0)) {
-      const formattedAll = [
-        ...activeCriticals.map(
+    if (!qApprove && activeCriticals.length > 0) {
+      // Send ONLY grounded artifact findings to the stage author — never ask the author to revise over a reviewer's truncated JSON.
+      const formattedCriticals = activeCriticals
+        .map(
           (f) =>
             `- [${f.id}]${f.status === 'REINTRODUCED' ? ' [REINTRODUCED]' : ''} [${f.targetSection}] (ref: ${f.requirementRef}): ${f.issue}${f.proposedFix ? ` -> Fix: ${f.proposedFix}` : ''}${f.reintroductionEvidence ? ` (${f.reintroductionEvidence})` : ''}`
-        ),
-        ...cycleParseFailures.map((p) => `- [REVIEW_PARSE_INCOMPLETE] ${p}`),
-      ].join('\n');
-      qRevisionDirectives = qRevisionDirectives ? `${qRevisionDirectives}\n${formattedAll}` : formattedAll;
-    } else if (activeCriticals.length === 0 && cycleParseFailures.length === 0 && !qApprove && trackedFindings.filter((f) => f.status !== 'RESOLVED').length === 0) {
+        )
+        .join('\n');
+      qRevisionDirectives = qRevisionDirectives ? `${qRevisionDirectives}\n${formattedCriticals}` : formattedCriticals;
+    } else if (
+      activeCriticals.length === 0 &&
+      cycleParseFailures.length === 0 &&
+      !qApprove &&
+      trackedFindings.filter((f) => f.status !== 'RESOLVED').length === 0
+    ) {
       qApprove = true;
       qRationale =
         downstreamHandoffs.length > 0
