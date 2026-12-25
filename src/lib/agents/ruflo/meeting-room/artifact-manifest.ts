@@ -2,7 +2,7 @@ import { prisma } from '../../../db';
 import { normalizeProjectPath, isControlPlaneArtifact } from '../workspace-policy';
 import { parseArchitecture } from '../architecture-parser';
 
-export type ManifestFileState =
+type ManifestFileState =
   | 'PLANNED'
   | 'SPECIFIED'
   | 'CREATED'
@@ -10,9 +10,9 @@ export type ManifestFileState =
   | 'VERIFIED'
   | 'DEPRECATED';
 
-export type ManifestArtifactType = 'spec' | 'source' | 'schema' | 'config' | 'test' | 'style' | 'doc';
+type ManifestArtifactType = 'spec' | 'source' | 'schema' | 'config' | 'test' | 'style' | 'doc';
 
-export interface CanonicalManifestItemInput {
+interface CanonicalManifestItemInput {
   filePath: string;
   artifactId?: string;
   artifactType?: ManifestArtifactType;

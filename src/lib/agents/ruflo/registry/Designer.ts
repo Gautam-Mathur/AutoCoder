@@ -1,5 +1,3 @@
-import { StageLedger } from "../memory";
-
 export const name = "Designer";
 export const temperature = 0.3;
 export const maxTokens = 2048;
@@ -48,13 +46,3 @@ List any backend-only, database-only, security-hashing, or API-rate-limit Featur
 - Do NOT invent fake UI for backend-only requirements — list backend-only FR-xxx / Feature-xxx IDs under "### Non-UI Requirements" instead.
 - Do NOT introduce unapproved file paths or implementation modules. Components described here must map to files already declared by architecture.md or blueprint.md.
 - Never write text before "### Design System" or after "### Non-UI Requirements" (or "### Global Feedback" if Non-UI Requirements is omitted).`;
-
-// export const schema = {
-//   type: 'object',
-//   properties: { content: { type: 'string' } },
-//   required: ['content']
-// };
-
-export async function getContext(): Promise<string> {
-  return "";
-}

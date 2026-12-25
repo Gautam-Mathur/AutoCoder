@@ -1,12 +1,19 @@
-import { prisma } from '../../../db';
+import {
+  findActiveOrLatestMeetingRoom,
+  findLatestDeliberationState,
+  findMeetingDecisionsByStatuses,
+  findRecentMeetingMessages,
+  findRequirementTraceItems,
+} from '../meeting-room/room-repo';
+import { findAcceptedArtifactSummaries } from '../pipeline-state-repo';
 import { AGENT_DEFS } from '../agents';
 import { getStageContract } from '../contracts/registry';
 import { createContentHash } from '../contracts/fingerprints';
-import { getPrecompiledSystemPrompt } from '../runtime/context-engine';
+import { getPrecompiledSystemPrompt } from './prompt-prefix-cache';
 import { getPerformanceConfig } from '../runtime/perf-config';
 import { markTraceTimestamp, recordTraceMetrics } from '../runtime/telemetry';
 import { readVirtualFilesBatch, onVfsFileMutated } from '../vfs';
-import { extractMdSection } from '../coder-context';
+import { extractMdSection } from '../markdown-utils';
 import { SECURITY_BOUNDARY_NOTICE } from '../meeting-room/config';
 import {
   getOrRebuildAgentContinuity,
@@ -58,12 +65,8 @@ export interface BuildAgentContextInput {
   bypassCache?: boolean;
 }
 
-export interface ContextSourceRef {
-  kind: 'CONTRACT' | 'ARTIFACT' | 'VFS_FILE' | 'DECISION' | 'MEETING_MESSAGE';
-  id: string;
-  version?: number;
-  contentHash?: string;
-}
+import type { ContextSourceRef } from './context-types';
+export type { ContextSourceRef };
 
 export interface BuiltAgentContext {
   systemContext: string;
@@ -187,24 +190,11 @@ export async function buildAgentContext(
     ])
   );
 
-  const [vfsContents, requirements, room, acceptedArtifacts, continuity, ssdMemory] = await Promise.all([
+  const [vfsContents, requirements, room, acceptedArtifacts, continuity, ssdMemory, concludedDeliberation] = await Promise.all([
     readVirtualFilesBatch(conversationId, candidateFilePaths),
-    prisma.requirementTraceItem
-      .findMany({ where: { conversationId }, orderBy: { reqCode: 'asc' } })
-      .catch(() => []),
-    prisma.meetingRoom
-      .findFirst({
-        where: { conversationId },
-        orderBy: [{ status: 'asc' }, { updatedAt: 'desc' }],
-      })
-      .catch(() => null),
-    prisma.artifactVersion
-      .findMany({
-        where: { conversationId, ...(pipelineRunId ? { pipelineRunId } : {}), state: 'ACCEPTED' },
-        select: { id: true, filePath: true, version: true, contentHash: true },
-        orderBy: { version: 'desc' },
-      })
-      .catch(() => []),
+    findRequirementTraceItems(conversationId).catch(() => []),
+    findActiveOrLatestMeetingRoom(conversationId).catch(() => null),
+    findAcceptedArtifactSummaries(conversationId, pipelineRunId).catch(() => []),
     getOrRebuildAgentContinuity({
       conversationId,
       pipelineRunId,
@@ -222,30 +212,22 @@ export async function buildAgentContext(
       targetFile,
       limit: 5,
     }).catch(() => ({ block: '', matchedKeys: [] })),
+    mode === 'EXECUTION'
+      ? findLatestDeliberationState(conversationId, 'CONCLUDED').catch(() => null)
+      : Promise.resolve(null),
   ]);
 
   const [decisions, threadMessages] = room
     ? await Promise.all([
-        prisma.meetingDecisionRecord
-          .findMany({
-            where: {
-              roomId: room.id,
-              ...(mode === 'EXECUTION'
-                ? { status: 'COMMITTED' }
-                : { status: { in: ['PROPOSED', 'UNDER_DISCUSSION', 'ACCEPTED', 'COMMITTED'] } }),
-            },
-            orderBy: { updatedAt: 'desc' },
-            take: 10,
-          })
-          .catch(() => []),
+        findMeetingDecisionsByStatuses(
+          room.id,
+          mode === 'EXECUTION'
+            ? ['COMMITTED']
+            : ['PROPOSED', 'UNDER_DISCUSSION', 'ACCEPTED', 'COMMITTED'],
+          10
+        ).catch(() => []),
         mode === 'COLLABORATION'
-          ? prisma.meetingMessage
-              .findMany({
-                where: { roomId: room.id, ...(threadId ? { threadId } : {}) },
-                orderBy: { createdAt: 'desc' },
-                take: 12,
-              })
-              .catch(() => [])
+          ? findRecentMeetingMessages(room.id, threadId, 12).catch(() => [])
           : Promise.resolve([]),
       ])
     : [[], []];
@@ -266,9 +248,13 @@ export async function buildAgentContext(
       .map((k) => `${k}:${liveArtifactHashes[k]}`)
       .join('|')
   );
-  const decisionStateVersion = decisions
-    .map((d) => `${d.id}:${d.status}:v${(d as { version?: number }).version || 1}`)
-    .join(',');
+  const concludedDeliberationVersion = concludedDeliberation
+    ? `;cdc:${concludedDeliberation.id}:${concludedDeliberation.updatedAt.getTime()}`
+    : '';
+  const decisionStateVersion =
+    decisions
+      .map((d) => `${d.id}:${d.status}:v${(d as { version?: number }).version || 1}`)
+      .join(',') + concludedDeliberationVersion;
   const threadVersion =
     mode === 'COLLABORATION'
       ? threadMessages.map((m) => `${m.id}:${m.createdAt.getTime()}`).join(',')
@@ -440,6 +426,20 @@ export async function buildAgentContext(
       `=== COMMITTED DECISIONS (BINDING EXECUTION AUTHORITY) ===\n` +
         committedDecisions.map((d) => `- [COMMITTED] ${d.title}: ${d.decision}`).join('\n')
     );
+  }
+  if (mode === 'EXECUTION' && concludedDeliberation?.finalOutcomeJson) {
+    try {
+      const outcome = JSON.parse(concludedDeliberation.finalOutcomeJson);
+      if (outcome && typeof outcome.decision === 'string' && outcome.decision.trim()) {
+        addRef({ kind: 'DECISION', id: `cdc-${concludedDeliberation.id}` });
+        p2Lines.push(
+          `=== CONCLUDED DELIBERATION CONSENSUS (BINDING EXECUTION AUTHORITY) ===\n` +
+            `- [CONCLUDED] ${outcome.decision.trim()}`
+        );
+      }
+    } catch {
+      // Ignore malformed deliberation JSON
+    }
   }
   if (p2Lines.length > 0) {
     prioritySections.push({

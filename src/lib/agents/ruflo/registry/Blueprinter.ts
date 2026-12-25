@@ -1,5 +1,3 @@
-import { StageLedger } from "../memory";
-
 export const name = "Blueprinter";
 export const temperature = 0.1;
 export const maxTokens = 4096;
@@ -97,13 +95,3 @@ FORBIDDEN — you must NEVER do any of these:
 - Do NOT list external npm packages in Dependencies — only list project files
 
 Your output is ONLY the file sections.`;
-
-export const schema = {
-  type: "object",
-  properties: { content: { type: "string" } },
-  required: ["content"],
-};
-
-export async function getContext(): Promise<string> {
-  return "";
-}

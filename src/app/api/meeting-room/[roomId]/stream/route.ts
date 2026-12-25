@@ -1,7 +1,7 @@
 import { NextRequest } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getAuthenticatedSession, verifyConversationOwnership } from '@/lib/auth';
-import { pipelineEvents } from '@/lib/agents/ruflo/pipeline-lifecycle';
+import { pipelineEvents } from '@/lib/agents/ruflo/pipeline-event-bus';
 
 export async function GET(
   request: NextRequest,

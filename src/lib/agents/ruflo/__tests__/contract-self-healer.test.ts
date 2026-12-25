@@ -176,7 +176,7 @@ project-root/
       assert.strictEqual(recheck.valid, true, `Expected repaired arch to pass, got: ${recheck.errors.join('; ')}`);
     });
 
-    it('syncs Project Files inventory and claims newly added tree files when folder structure expands ahead of Project Files', () => {
+    it('syncs Project Files inventory while refusing to poison Frontend Application with unclaimed backend files', () => {
       const brokenArch = `### Tech Stack
 - **Frontend**: Plain HTML/CSS/JS
 - **Frontend Entry Point**: index.html
@@ -231,11 +231,84 @@ project-root/
       });
 
       assert.strictEqual(repair.repaired, true);
-      const recheck = validateArchitectureArtifact(repair.content);
-      assert.strictEqual(recheck.valid, true, `Expected synced arch to pass, got: ${recheck.errors.join('; ')}`);
       assert.ok(repair.content.includes('- server.js'));
       assert.ok(repair.content.includes('- routes/auth.js'));
       assert.ok(repair.content.includes('- models/User.js'));
+
+      // Must NOT poison Frontend Application Owned Files with backend paths when no backend module matches cleanly
+      const frontendOwnedLine = repair.content.match(/- Owned Files:[^\n]*/)?.[0] || '';
+      assert.strictEqual(frontendOwnedLine.includes('server.js'), false);
+      assert.strictEqual(frontendOwnedLine.includes('routes/auth.js'), false);
+      assert.strictEqual(frontendOwnedLine.includes('models/User.js'), false);
+
+      const recheck = validateArchitectureArtifact(repair.content);
+      assert.strictEqual(recheck.valid, false);
+      assert.ok(recheck.errors.some((e) => e.includes('not claimed by any module')));
+    });
+
+    it('cleanly assigns unclaimed backend files when a matching Backend Application module exists', () => {
+      const brokenArch = `### Tech Stack
+- **Frontend**: Plain HTML/CSS/JS
+- **Frontend Entry Point**: index.html
+- **Backend**: Node.js/Express
+- **Backend Entry Point**: server.js
+- **Database**: MongoDB
+- **ORM**: Mongoose
+- **Authentication**: Passport.js
+- **Build Tool**: None
+
+### Project Folder Structure
+project-root/
+├── index.html
+├── style.css
+├── script.js
+├── README.md
+├── server.js
+├── routes/
+│   └── auth.js
+└── models/
+    └── User.js
+
+### Project Files
+- index.html
+- style.css
+- script.js
+- README.md
+
+### Modules
+
+**Frontend Application**
+- Responsibility: Handles frontend UI interactions.
+- Owned Files: index.html, style.css, script.js
+- Depends On: None
+- Supports Features: User UI
+
+**Backend Application**
+- Responsibility: Serves API routes and persistence models.
+- Owned Files: server.js
+- Depends On: None
+- Supports Features: API & Auth
+
+### Conventions
+- **File Naming**: camelCase
+- **Function Naming**: camelCase
+- **Import Style**: ES6
+- **Entry Point**: index.html loads script.js`;
+
+      const initialCheck = validateArchitectureArtifact(brokenArch);
+      assert.strictEqual(initialCheck.valid, false);
+
+      const repair = attemptDeterministicDocumentRepair({
+        stageName: 'Architect',
+        candidateContent: brokenArch,
+        errors: initialCheck.errors,
+      });
+
+      assert.strictEqual(repair.repaired, true);
+      const recheck = validateArchitectureArtifact(repair.content);
+      assert.strictEqual(recheck.valid, true, `Expected synced arch with Backend Application to pass, got: ${recheck.errors.join('; ')}`);
+      assert.ok(repair.content.includes('routes/auth.js'));
+      assert.ok(repair.content.includes('models/User.js'));
     });
 
     it('strips unsupported module bullet fields like Additional Routes and deduplicates Tech Stack/Conventions keys', () => {

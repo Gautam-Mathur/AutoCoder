@@ -1,5 +1,3 @@
-import { StageLedger } from "../memory";
-
 export const name = "Queen";
 export const temperature = 0.2;
 export const maxTokens = 4096;
@@ -67,13 +65,3 @@ FORBIDDEN — you must NEVER do any of these:
 - Do NOT wrap your output in markdown code fences.
 
 Your output is ONLY the document. Start with "### Project Name", end after "### Risks".`;
-
-export const schema = {
-  type: "object",
-  properties: { content: { type: "string" } },
-  required: ["content"],
-};
-
-export async function getContext(): Promise<string> {
-  return "";
-}

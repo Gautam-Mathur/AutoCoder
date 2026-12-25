@@ -1,12 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getAuthenticatedSession, verifyConversationOwnership } from '@/lib/auth';
+import { isMeetingRoomEnabled } from '@/lib/agents/ruflo/meeting-room/config';
+import { getRegisteredAgentDirectory } from '@/lib/agents/ruflo/meeting-room/directory';
 import {
   getOrCreateMeetingRoom,
-  getRegisteredAgentDirectory,
-  isMeetingRoomEnabled,
   joinMeetingRoom,
-} from '@/lib/agents/ruflo/meeting-room';
+} from '@/lib/agents/ruflo/meeting-room/room-service';
 
 export async function GET(request: NextRequest) {
   try {

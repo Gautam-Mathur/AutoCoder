@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { validateStageCandidate, StageAcceptanceContext } from '../../stage-acceptance';
 import { validateArchitectureArtifact, extractProjectContract, validateProjectContract } from '../../spec-contract';
 import { computeAuthorizedFileSet } from '../../workspace-policy';
-import { sanitizeCoderOutputForFile } from '../../orchestrator';
+import { sanitizeCoderOutputForFile } from '../../code-sanitizer';
 import { createContentHash } from '../fingerprints';
 import { STAGE_CONTRACTS, getStageContract } from '../registry';
 import { CONTRACT_VERSIONS, StageName } from '../versions';

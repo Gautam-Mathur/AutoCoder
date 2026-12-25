@@ -1,7 +1,7 @@
 import { AGENT_DEFS } from '../agents';
 import { getStageContract } from '../contracts/registry';
 import { SECURITY_BOUNDARY_NOTICE } from '../meeting-room/config';
-import type { ContextSourceRef } from './agent-context-builder';
+import type { ContextSourceRef } from './context-types';
 import type { InteractionMode } from '../continuity/agent-continuity';
 
 export type ContextGateStatus =
@@ -162,12 +162,14 @@ export function evaluateContextIntegrity(
     checksPassed.push('security_instructions_and_boundaries_intact');
   }
 
-  // 13. No uncommitted PROPOSAL labeled as BINDING EXECUTION AUTHORITY
+  // 13. No uncommitted PROPOSAL or raw meeting discussion leaks into EXECUTION authority
   if (
     input.mode === 'EXECUTION' &&
-    /\[(?:PROPOSED|UNDER_DISCUSSION)[^\]]*BINDING EXECUTION AUTHORITY\]/i.test(input.userContext)
+    (/\[(?:PROPOSED|UNDER_DISCUSSION)[^\]]*BINDING EXECUTION AUTHORITY\]/i.test(input.userContext) ||
+      /\[(?:PROPOSED|UNDER_DISCUSSION)\s*[—-]\s*ADVISORY DISCUSSION ONLY\]/i.test(input.userContext) ||
+      /^Relevant Recent Discussion:/m.test(input.userContext))
   ) {
-    blockers.push('Authority leak: uncommitted proposal labeled as binding execution authority.');
+    blockers.push('Authority leak: uncommitted proposal or raw meeting discussion injected into EXECUTION context.');
   } else {
     checksPassed.push('decision_authority_clean');
   }

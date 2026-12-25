@@ -1,5 +1,3 @@
-import { StageLedger } from '../memory';
-
 export const name = 'Coder';
 export const temperature = 0.1;
 export const maxTokens = 4096;
@@ -125,13 +123,3 @@ FORBIDDEN — you must NEVER do any of these:
 - Do NOT add features or functionality not specified in the blueprint
 
 Your output is raw source code. First character to last character — nothing but code.`;
-
-export const schema = {
-  type: 'object',
-  properties: { content: { type: 'string' } },
-  required: ['content']
-};
-
-export async function getContext(): Promise<string> {
-  return "";
-}

@@ -43,7 +43,7 @@ import { DEBUGGER_SCHEMA } from '../schemas/debugger';
 import { REVIEWER_SCHEMA } from '../schemas/reviewer';
 import { SECURITY_SCHEMA } from '../schemas/security';
 import { writeVirtualFile, generateWorkspaceManifest } from '../../vfs';
-import { abortPipelineExecution } from '../../orchestrator';
+import { abortPipelineExecution } from '../../pipeline-lifecycle';
 
 describe('Open Issues & Contract Convergence Remediation Suite (F-01–F-14, C-10–C-22)', () => {
   const testPrefix = `open-remediation-${Date.now()}`;

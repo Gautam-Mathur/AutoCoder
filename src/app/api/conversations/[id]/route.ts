@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getAuthenticatedSession, verifyConversationOwnership } from '@/lib/auth';
-import { abortPipelineExecution, recoverStalledActivePipelines } from '@/lib/agents/ruflo/orchestrator';
+import { recoverStalledActivePipelines } from '@/lib/agents/ruflo/orchestrator';
+import { abortPipelineExecution } from '@/lib/agents/ruflo/pipeline-lifecycle';
 import fs from 'fs';
 import path from 'path';
 

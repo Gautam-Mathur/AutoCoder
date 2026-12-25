@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import type { ContextSourceRef } from './agent-context-builder';
+import type { ContextSourceRef } from './context-types';
 import type { InteractionMode } from '../continuity/agent-continuity';
 import { getPerformanceConfig } from '../runtime/perf-config';
 import {

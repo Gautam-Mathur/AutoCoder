@@ -819,3 +819,15 @@ export async function deleteAuthorizedProjectFile(params: {
     stageExecutionId,
   });
 }
+
+export async function listAllVirtualFileRecords(conversationId: string) {
+  return prisma.virtualFile.findMany({
+    where: { conversationId },
+    orderBy: { filePath: 'asc' },
+  });
+}
+
+export async function listProjectVirtualFileRecords(conversationId: string) {
+  const records = await listAllVirtualFileRecords(conversationId);
+  return records.filter((f) => !isControlPlaneArtifact(normalizeProjectPath(f.filePath)));
+}

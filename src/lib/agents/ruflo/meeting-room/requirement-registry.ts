@@ -1,6 +1,6 @@
 import { prisma } from '../../../db';
 
-export type AuthoritativeRequirementCategory =
+type AuthoritativeRequirementCategory =
   | 'EXPLICIT'
   | 'DERIVED'
   | 'ASSUMPTION'
@@ -8,7 +8,7 @@ export type AuthoritativeRequirementCategory =
   | 'OPTIONAL'
   | 'DEFERRED';
 
-export type RequirementSourceTier =
+type RequirementSourceTier =
   | 'LATEST_USER_INSTRUCTION'
   | 'USER_PROMPT'
   | 'QUEEN_DECISION'
@@ -20,7 +20,7 @@ export type RequirementSourceTier =
 /**
  * Section 1.2: Authoritative source hierarchy (1 = highest authority, 7 = lowest).
  */
-export const REQUIREMENT_SOURCE_PRECEDENCE: Record<RequirementSourceTier, number> = {
+const REQUIREMENT_SOURCE_PRECEDENCE: Record<RequirementSourceTier, number> = {
   LATEST_USER_INSTRUCTION: 1,
   USER_PROMPT: 2,
   QUEEN_DECISION: 3,
@@ -60,17 +60,17 @@ const CATEGORY_ALIAS_MAP: Record<string, AuthoritativeRequirementCategory> = {
   DEFERRED: 'DEFERRED',
 };
 
-export function normalizeSourceTier(source: string): RequirementSourceTier {
+function normalizeSourceTier(source: string): RequirementSourceTier {
   const key = (source || '').trim();
   return SOURCE_ALIAS_MAP[key] || SOURCE_ALIAS_MAP[key.toUpperCase()] || 'AGENT_RECOMMENDATION';
 }
 
-export function normalizeRequirementCategory(category: string): AuthoritativeRequirementCategory {
+function normalizeRequirementCategory(category: string): AuthoritativeRequirementCategory {
   const key = (category || '').trim().toUpperCase();
   return CATEGORY_ALIAS_MAP[key] || 'ASSUMPTION';
 }
 
-export function getSourcePrecedenceRank(source: string): number {
+function getSourcePrecedenceRank(source: string): number {
   return REQUIREMENT_SOURCE_PRECEDENCE[normalizeSourceTier(source)];
 }
 
@@ -83,7 +83,7 @@ function safeParseJson<T>(raw: string | null | undefined, fallback: T): T {
   }
 }
 
-export interface RegisterRequirementParams {
+interface RegisterRequirementParams {
   conversationId: string;
   pipelineRunId?: string;
   reqCode?: string;
@@ -335,14 +335,14 @@ export async function proposeRequirementChange(params: {
   };
 }
 
-export interface SourceDocumentClaim {
+interface SourceDocumentClaim {
   source: RequirementSourceTier | string;
   topic: string;
   value: string;
   evidence: string;
 }
 
-export interface SourceConflictResolutionResult {
+interface SourceConflictResolutionResult {
   hasConflict: boolean;
   topic: string;
   conflictingClaims: SourceDocumentClaim[];

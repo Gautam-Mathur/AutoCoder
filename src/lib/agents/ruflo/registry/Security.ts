@@ -1,5 +1,3 @@
-import { StageLedger } from "../memory";
-
 export const name = "Security";
 export const temperature = 0.2;
 export const maxTokens = 8192;
@@ -69,7 +67,3 @@ ANTI-HALLUCINATION & DETERMINISTIC PARITY CHECK:
 2. Cite ONLY exact file paths that exist in the provided Authorized Workspace Files list (never invent conceptual paths).
 3. Never claim the project has "no external dependencies/CDNs" if any HTML <script src> or <link href> points to an external http(s) URL.
 Your output is ONLY the document. Start with "### Overall Status", end after "### Workspace Hash".`;
-
-export async function getContext(): Promise<string> {
-  return "";
-}

@@ -17,23 +17,52 @@ export interface AgentDef {
   temperature: number;
   maxTokens: number;
   systemPrompt: string;
-  schema?: any;
-  getContext?: (ledger: any, targetFile?: string) => Promise<string>;
   tools: string[];
   model?: string;
   modelTier?: ModelTier;
 }
 
+const MUTATING_OR_EXEC_TOOLS = new Set([
+  'write_file',
+  'apply_diff',
+  'delete_file',
+  'npm_install',
+  'build_project',
+  'run_tests',
+]);
+
+export function resolveStageTools(
+  stageName: string,
+  declared: readonly string[] = [],
+  opts?: { deterministic?: boolean; readOnly?: boolean }
+): string[] {
+  const cloned = [...declared];
+  if (opts?.deterministic && cloned.length > 0) {
+    throw new Error(
+      `Registry Policy Error: Deterministic stage "${stageName}" cannot declare tools (${cloned.join(', ')}).`
+    );
+  }
+  if (opts?.readOnly) {
+    const forbidden = cloned.filter((t) => MUTATING_OR_EXEC_TOOLS.has(t));
+    if (forbidden.length > 0) {
+      throw new Error(
+        `Registry Policy Error: Read-only stage "${stageName}" cannot declare mutating or execution tools (${forbidden.join(', ')}).`
+      );
+    }
+  }
+  return cloned;
+}
+
 export const AGENT_DEFS: Record<string, AgentDef> = {
-  Queen:       { ...Queen, tools: [], modelTier: '7B' },
-  Planner:     { ...Planner, tools: [], modelTier: '7B' },
-  Architect:   { ...Architect, tools: [], modelTier: '14B' },
-  System:      { ...System, tools: [], modelTier: '14B' },
-  Designer:    { ...Designer, tools: [], modelTier: '14B' },
-  Blueprinter: { ...Blueprinter, tools: [], modelTier: '14B' },
-  Coder:       { ...Coder, tools: Coder.allowedTools, modelTier: '30B' },
-  Tester:      { ...Tester, tools: [], modelTier: null },
-  Debugger:    { ...Debugger, tools: Debugger.allowedTools, modelTier: '14B' },
-  Security:    { ...Security, tools: [], modelTier: '7B' },
-  Reviewer:    { ...Reviewer, tools: [], modelTier: '7B' },
+  Queen:       { ...Queen, tools: resolveStageTools('Queen', (Queen as { allowedTools?: string[] }).allowedTools, { readOnly: true }), modelTier: '7B' },
+  Planner:     { ...Planner, tools: resolveStageTools('Planner', (Planner as { allowedTools?: string[] }).allowedTools, { readOnly: true }), modelTier: '7B' },
+  Architect:   { ...Architect, tools: resolveStageTools('Architect', (Architect as { allowedTools?: string[] }).allowedTools, { readOnly: true }), modelTier: '14B' },
+  System:      { ...System, tools: resolveStageTools('System', (System as { allowedTools?: string[] }).allowedTools, { readOnly: true }), modelTier: '14B' },
+  Designer:    { ...Designer, tools: resolveStageTools('Designer', (Designer as { allowedTools?: string[] }).allowedTools, { readOnly: true }), modelTier: '14B' },
+  Blueprinter: { ...Blueprinter, tools: resolveStageTools('Blueprinter', (Blueprinter as { allowedTools?: string[] }).allowedTools, { readOnly: true }), modelTier: '14B' },
+  Coder:       { ...Coder, tools: resolveStageTools('Coder', Coder.allowedTools), modelTier: '30B' },
+  Tester:      { ...Tester, tools: resolveStageTools('Tester', Tester.allowedTools, { deterministic: true }), modelTier: null },
+  Debugger:    { ...Debugger, tools: resolveStageTools('Debugger', Debugger.allowedTools), modelTier: '14B' },
+  Security:    { ...Security, tools: resolveStageTools('Security', Security.allowedTools, { readOnly: true }), modelTier: '7B' },
+  Reviewer:    { ...Reviewer, tools: resolveStageTools('Reviewer', Reviewer.allowedTools, { readOnly: true }), modelTier: '7B' },
 };

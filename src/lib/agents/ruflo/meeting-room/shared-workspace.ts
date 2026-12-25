@@ -7,7 +7,7 @@ import {
   writeVirtualFile,
 } from '../vfs';
 import { normalizeProjectPath } from '../workspace-policy';
-import { pipelineEvents } from '../pipeline-lifecycle';
+import { pipelineEvents } from '../pipeline-event-bus';
 import { postMeetingMessage } from './room-service';
 import { isRegisteredAgent } from './directory';
 

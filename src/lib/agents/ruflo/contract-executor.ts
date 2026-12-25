@@ -12,26 +12,26 @@ import { validateStageCandidate } from './stage-acceptance';
 import { assertPipelineLease } from './pipeline-lease';
 import { isAbortError, isPipelineAborted } from './pipeline-lifecycle';
 import { appendPipelineEvent } from './pipeline-events';
-import { runAgent, RunAgentRuntimeOptions, sanitizeCoderOutputForFile } from './orchestrator';
+import { runAgent, type RunAgentRuntimeOptions } from './agent-runner';
+import { sanitizeCoderOutputForFile } from './code-sanitizer';
 import { computeCoderExecutionOrder } from './blueprint-graph';
-import { StageLedger } from './memory';
+import { writeAgentOutput } from '../sml';
+import { StageLedger, OWNERSHIP, writeExecutiveMemoryRecord } from './memory';
+import { clearStagingDraft } from './draft-staging';
 import {
   generateWorkspaceManifest,
+  listAllVirtualFileRecords,
   listVirtualFiles,
   loadAuthorizedFileSet,
   readVirtualFile,
   writeAuthorizedProjectFile,
-  writeVirtualFile,
 } from './vfs';
 import {
-  applyIncrementalDocumentPatch,
-  createDocumentSnapshot,
-  findMissedDirectiveTargets,
-  formatIncrementalRevisionPacket,
-  parsePatchResponse,
-  planSectionScopedDirectives,
-  type PatchConflictCode,
-} from './contracts/incremental-patcher';
+  isValidBaselineDraft,
+  runIncrementalDocumentPatch,
+  shouldAttemptIncrementalBaselinePatch,
+} from './contracts/incremental-patch-runner';
+export { isValidBaselineDraft, shouldAttemptIncrementalBaselinePatch };
 import { validateImportExportIntegrity } from './import-export-validator';
 import {
   computeWorkspaceFingerprint,
@@ -69,7 +69,7 @@ import {
   syncManifestFromArchitecture,
   synthesizeResolutionBrief,
   updateManifestFileState,
-} from './meeting-room';
+} from './meeting-room/stage-hooks';
 
 export interface ExecuteContractStageParams {
   conversationId: string;
@@ -84,372 +84,6 @@ export interface ExecuteContractStageParams {
   customUserContent?: string;
   targetFile?: string;
   runtimeToolOptions?: Partial<RunAgentRuntimeOptions>;
-}
-
-const DOC_PATCHABLE_STAGES = new Set<StageName>([
-  'Queen',
-  'Planner',
-  'Architect',
-  'System',
-  'Designer',
-  'Blueprinter',
-]);
-
-export function isValidBaselineDraft(content: string | null | undefined): content is string {
-  if (!content || !content.trim()) return false;
-  return !/^<!--\s*Stage:[\s\S]*?in progress/i.test(content.trim());
-}
-
-export function shouldAttemptIncrementalBaselinePatch(params: {
-  stageName: StageName;
-  artifactName?: string | null;
-  genAttempt: number;
-  stageAttempt: number;
-  retryFeedback?: string;
-  customUserContent?: string;
-}): boolean {
-  const { stageName, artifactName, genAttempt, stageAttempt, retryFeedback, customUserContent } = params;
-  if (!DOC_PATCHABLE_STAGES.has(stageName) || !artifactName) return false;
-  return (
-    genAttempt > 1 ||
-    stageAttempt > 1 ||
-    Boolean(retryFeedback?.trim()) ||
-    Boolean(customUserContent?.trim())
-  );
-}
-
-/**
- * Generates and applies an incremental in-place patch against an existing
- * baseline markdown artifact (with a single conflict-repair retry before rollback),
- * optionally validating the merged draft before atomically persisting it to VFS.
- */
-async function runIncrementalDocumentPatch(params: {
-  conversationId: string;
-  pipelineRunId: string;
-  stageExecutionId: string;
-  stageName: StageName;
-  artifactName: string;
-  attempt: number;
-  baselineDraft: string;
-  directives: string;
-  upstreamInputs: Record<string, string>;
-  userPromptText: string;
-  onEvent: (event: Record<string, unknown>) => void;
-  ledger: StageLedger;
-  signal?: AbortSignal;
-  targetFile?: string;
-  runtimeToolOptions?: Partial<RunAgentRuntimeOptions>;
-  currentWorkspaceHash: string;
-  authorizedForEvidence?: Awaited<ReturnType<typeof loadAuthorizedFileSet>>;
-  workspaceFilesForEvidence?: Record<string, string>;
-  validateMerged?: boolean;
-}): Promise<{
-  content: string;
-  patched: boolean;
-  conflictCodes: PatchConflictCode[];
-  patchErrors: string[];
-}> {
-  const {
-    conversationId,
-    pipelineRunId,
-    stageExecutionId,
-    stageName,
-    artifactName,
-    attempt,
-    baselineDraft,
-    directives,
-    upstreamInputs,
-    userPromptText,
-    onEvent,
-    ledger,
-    signal,
-    targetFile,
-    runtimeToolOptions,
-    currentWorkspaceHash,
-    authorizedForEvidence,
-    workspaceFilesForEvidence,
-    validateMerged = true,
-  } = params;
-
-  const initialSnapshot = createDocumentSnapshot(baselineDraft);
-  const upstreamHints = Object.entries(upstreamInputs || {})
-    .slice(0, 3)
-    .map(([name, body]) => {
-      const relevantLines = String(body || '')
-        .split('\n')
-        .filter((l) => /\b(?:FR-\d+|REQ-\d+|Authentication|Database|Tech Stack|Owned Files|File:)\b/i.test(l))
-        .slice(0, 12)
-        .join('\n');
-      return relevantLines ? `--- ${name} (key lines) ---\n${relevantLines}` : '';
-    })
-    .filter(Boolean)
-    .join('\n\n')
-    .slice(0, 1400);
-
-  const directiveBatches = planSectionScopedDirectives(initialSnapshot, directives);
-  let workingBaseline = baselineDraft;
-  const MAX_PATCH_TRIES = 2;
-  const observedConflictCodes = new Set<PatchConflictCode>();
-  const observedPatchErrors: string[] = [];
-
-  for (let bIdx = 0; bIdx < directiveBatches.length; bIdx++) {
-    const batch = directiveBatches[bIdx];
-    const isLastBatch = bIdx === directiveBatches.length - 1;
-    let batchBaseline = workingBaseline;
-    let patchFeedback = '';
-    let activeDirectives = batch.directivesText;
-    let batchPatched = false;
-    let unlockAllSectionsOnRetry = false;
-
-    for (let patchTry = 1; patchTry <= MAX_PATCH_TRIES; patchTry++) {
-      const snapshot = createDocumentSnapshot(batchBaseline);
-      const effectiveDirectives = patchFeedback
-        ? `${patchFeedback}\n\n${activeDirectives}`
-        : activeDirectives;
-      const scopedSections =
-        batch.sectionTitles.length > 0 && !unlockAllSectionsOnRetry
-          ? batch.sectionTitles
-          : undefined;
-
-      const { packet: revisionPacket } = formatIncrementalRevisionPacket({
-        snapshot,
-        directives: effectiveDirectives,
-        artifactName,
-        targetSectionFilter: scopedSections,
-      });
-
-      const revisedResult = await runAgent(
-        conversationId,
-        stageName,
-        userPromptText,
-        onEvent,
-        ledger,
-        attempt,
-        '',
-        signal,
-        undefined,
-        targetFile,
-        false,
-        {
-          ...runtimeToolOptions,
-          bufferVfsWrites: true,
-          incrementalPatchMode: {
-            artifactName,
-            baselineContent: batchBaseline,
-            revisionPacket,
-            directives: effectiveDirectives,
-            upstreamHints,
-            batchLabel: scopedSections?.join(' + ') || 'Full Document',
-            maxOutputTokens: scopedSections ? 1400 : 2048,
-          },
-        }
-      );
-
-      const rawPatchText = revisedResult?.content || '';
-      if (!rawPatchText.trim()) {
-        patchFeedback = `[PATCH RETRY ${patchTry}/${MAX_PATCH_TRIES}] Previous response was empty. Output minimal 1–4 line <<<<<<< SEARCH / ======= / >>>>>>> REPLACE blocks.`;
-        continue;
-      }
-
-      const directiveAllowsRenameOrRemoval =
-        /\b(?:rename|replace|remove|delete|consolidate|drop|merge)\b/i.test(effectiveDirectives);
-
-      let parsedPatch = parsePatchResponse({
-        rawResponse: rawPatchText,
-        snapshot,
-        allowHeadingFallback: patchTry > 1,
-      });
-
-      let patchAttempt = applyIncrementalDocumentPatch({
-        baseContent: batchBaseline,
-        patch: parsedPatch,
-        allowRebaseIfUniqueAndUnchanged: patchTry > 1,
-        allowStructuralDrops: directiveAllowsRenameOrRemoval,
-        allowNoOp: false,
-      });
-
-      // Fallback: if Try 1 emitted heading-based replacement instead of SEARCH/REPLACE tags, parse headings immediately
-      if (!patchAttempt.applied && patchTry === 1 && patchAttempt.conflicts.some((c) => c.code === 'EMPTY_PATCH')) {
-        parsedPatch = parsePatchResponse({
-          rawResponse: rawPatchText,
-          snapshot,
-          allowHeadingFallback: true,
-        });
-        patchAttempt = applyIncrementalDocumentPatch({
-          baseContent: batchBaseline,
-          patch: parsedPatch,
-          allowRebaseIfUniqueAndUnchanged: true,
-          allowStructuralDrops: directiveAllowsRenameOrRemoval,
-          allowNoOp: false,
-        });
-      }
-
-      if (!patchAttempt.applied) {
-        for (const c of patchAttempt.conflicts) {
-          observedConflictCodes.add(c.code);
-          observedPatchErrors.push(`${c.code}: ${c.message}`);
-        }
-        const conflictSummary = patchAttempt.conflicts.map((c) => `${c.code}:${c.message}`).join('; ');
-        onEvent({
-          type: 'AGENT_LOG',
-          agent: stageName,
-          message: `⚠️ Incremental patch rejected for ${artifactName} (${scopedSections?.join(', ') || 'all'}, try ${patchTry}/${MAX_PATCH_TRIES}): ${conflictSummary}`,
-        });
-        patchFeedback = `[PATCH REJECTED — ${conflictSummary}]: Copy 1–3 exact anchor lines verbatim into <<<<<<< SEARCH / ======= / >>>>>>> REPLACE (or emit <<<REPLACE_SECTION section="Section Title">>> ... <<<END_PATCH>>>).`;
-        continue;
-      }
-
-      const repairedRevised = attemptDeterministicDocumentRepair({
-        stageName,
-        candidateContent: patchAttempt.mergedContent,
-        errors: [],
-      });
-      let finalMergedDraft = repairedRevised.repaired
-        ? repairedRevised.content
-        : patchAttempt.mergedContent;
-
-      // Validate full cross-section invariants once all batches are assembled (isLastBatch).
-      // Intermediate batches keep structural integrity without rolling back valid partial edits
-      // before later sibling batches (e.g. Project Files / Modules / APIs) can execute.
-      if (validateMerged && isLastBatch) {
-        let mergedValidation = await validateStageCandidate({
-          conversationId,
-          pipelineRunId,
-          candidate: {
-            stage: stageName,
-            executionId: stageExecutionId,
-            attempt,
-            content: finalMergedDraft,
-            contentHash: createContentHash(finalMergedDraft),
-            generatedAt: new Date(),
-          },
-          upstreamContext: upstreamInputs,
-          evidence: {
-            currentWorkspaceHash,
-            authorized: authorizedForEvidence,
-            ...(workspaceFilesForEvidence ? { workspaceFiles: workspaceFilesForEvidence } : {}),
-          },
-        });
-
-        if (!mergedValidation.accepted) {
-          const errorAwareRepair = attemptDeterministicDocumentRepair({
-            stageName,
-            candidateContent: finalMergedDraft,
-            errors: mergedValidation.errors,
-          });
-          if (errorAwareRepair.repaired) {
-            const rechecked = await validateStageCandidate({
-              conversationId,
-              pipelineRunId,
-              candidate: {
-                stage: stageName,
-                executionId: stageExecutionId,
-                attempt,
-                content: errorAwareRepair.content,
-                contentHash: createContentHash(errorAwareRepair.content),
-                generatedAt: new Date(),
-              },
-              upstreamContext: upstreamInputs,
-              evidence: {
-                currentWorkspaceHash,
-                authorized: authorizedForEvidence,
-                ...(workspaceFilesForEvidence ? { workspaceFiles: workspaceFilesForEvidence } : {}),
-              },
-            });
-            if (rechecked.accepted) {
-              finalMergedDraft = errorAwareRepair.content;
-              mergedValidation = rechecked;
-              onEvent({
-                type: 'AGENT_LOG',
-                agent: stageName,
-                message: `🛠️ Auto-synced cross-section contract for ${artifactName}: ${errorAwareRepair.appliedFixes.join('; ')}`,
-              });
-            }
-          }
-        }
-
-        if (!mergedValidation.accepted) {
-          const errSummary = mergedValidation.errors.join('; ');
-          observedPatchErrors.push(`POST_PATCH_VALIDATION_FAILED: ${errSummary}`);
-          onEvent({
-            type: 'AGENT_LOG',
-            agent: stageName,
-            message: `⚠️ Merged patch failed full-document validation for ${artifactName} (try ${patchTry}/${MAX_PATCH_TRIES}): ${errSummary}`,
-          });
-          unlockAllSectionsOnRetry = true;
-          patchFeedback = `[VALIDATION RETRY ON PATCH]: Merged document failed validation (${errSummary}). Fix using minimal <<<<<<< SEARCH / ======= / >>>>>>> REPLACE without dropping required sections.`;
-          continue;
-        }
-      }
-
-      // Accept valid delta for this batch; keep intermediate batches in memory when full-doc validation runs at end.
-      const preBatchBaseline = workingBaseline;
-      batchBaseline = finalMergedDraft;
-      batchPatched = true;
-      workingBaseline = batchBaseline;
-      if (artifactName && (!validateMerged || isLastBatch)) {
-        await writeVirtualFile(conversationId, artifactName, workingBaseline, {
-          pipelineRunId,
-          allowControlPlane: true,
-        }).catch((err) => {
-          console.warn(`[ContractExecutor:${stageName}] Intermediate patch VFS persist failed for ${artifactName}:`, err?.message || err);
-        });
-      }
-
-      // Verify whether any critical directives in this batch were skipped before finishing early
-      const missedTargets = findMissedDirectiveTargets({
-        baseContent: preBatchBaseline,
-        mergedContent: batchBaseline,
-        directives: batch.directivesText,
-      });
-      if (missedTargets.length > 0 && patchTry < MAX_PATCH_TRIES) {
-        onEvent({
-          type: 'AGENT_LOG',
-          agent: stageName,
-          message: `🎯 Partial patch applied for ${artifactName}; targeting ${missedTargets.length} missed directive(s) in follow-up hunk...`,
-        });
-        patchFeedback = `[MISSED DIRECTIVES — APPLY ONLY THESE REMAINING EDITS]:\n${missedTargets.map((m) => `- ${m}`).join('\n')}`;
-        activeDirectives = missedTargets.map((m) => `- ${m}`).join('\n');
-        continue;
-      }
-      break;
-    }
-
-    if (batchPatched) {
-      workingBaseline = batchBaseline;
-    }
-  }
-
-  if (workingBaseline !== baselineDraft) {
-    // Persist merged artifact cleanly to VFS once accepted
-    if (artifactName) {
-      await writeVirtualFile(conversationId, artifactName, workingBaseline, {
-        pipelineRunId,
-        allowControlPlane: true,
-      }).catch((err) => {
-        console.warn(`[ContractExecutor:${stageName}] Final patch VFS persist failed for ${artifactName}:`, err?.message || err);
-      });
-    }
-
-    return {
-      content: workingBaseline,
-      patched: true,
-      conflictCodes: Array.from(observedConflictCodes),
-      patchErrors: observedPatchErrors,
-    };
-  }
-
-  onEvent({
-    type: 'AGENT_LOG',
-    agent: stageName,
-    message: `⚠️ Incremental patch exhausted ${MAX_PATCH_TRIES} tries for ${artifactName}; retaining previous valid draft.`,
-  });
-  return {
-    content: baselineDraft,
-    patched: false,
-    conflictCodes: Array.from(observedConflictCodes),
-    patchErrors: observedPatchErrors,
-  };
 }
 
 export async function executeContractStage(params: ExecuteContractStageParams) {
@@ -549,6 +183,10 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
 
   try {
     let candidateContent = '';
+    let candidateDurationMs = 0;
+    let candidateEstimatedTokens = 0;
+    let candidateModelTag = 'deterministic';
+    let candidateAttemptUsed = attempt;
     let currentWorkspaceHash = await computeWorkspaceFingerprint(conversationId);
     const MAX_STAGE_ATTEMPTS = 3;
     let validationResult: any = null;
@@ -725,11 +363,12 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
             signal,
             retryFeedback || undefined,
             tf,
-            false, // persistOutput = false (we persist via writeAuthorizedProjectFile or verify tool write below)
+            false, // persistOutput = false (unified Commit-on-Accept persists after file validation below)
             {
               ...runtimeToolOptions,
               pipelineRunId,
               stageExecutionId: stageExecution.id,
+              bufferVfsWrites: true,
               isSetupOperation: isSetupFile,
               allowedMutationPaths: [tf],
               fileIndex,
@@ -745,8 +384,15 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
             rawVfsContent.trim().length > 0 &&
             sanitizedVfs.trim().length > 0;
 
+          let committedContent = sanitizedVfs;
+          let fileDurationMs: number = agentResult?.durationMs ?? 0;
+          let fileEstimatedTokens: number = agentResult?.estimatedTokens ?? Math.round(committedContent.length / 4);
+          let fileModelTag: string = agentResult?.model ?? 'unknown';
+          let fileAttemptUsed: number = agentResult?.attempt ?? genAttempt;
+
           if (!alreadyPersistedViaTool) {
             let codeContent = sanitizeCoderOutputForFile(agentResult?.content || '', tf);
+            let persistedOnRetry = false;
 
             if (!codeContent || codeContent.trim().length === 0) {
               onEvent({
@@ -771,6 +417,7 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
                   ...runtimeToolOptions,
                   pipelineRunId,
                   stageExecutionId: stageExecution.id,
+                  bufferVfsWrites: true,
                   isSetupOperation: isSetupFile,
                   allowedMutationPaths: [tf],
                   fileIndex,
@@ -779,45 +426,73 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
                 }
               );
 
+              fileDurationMs = retryResult?.durationMs ?? fileDurationMs;
+              fileEstimatedTokens = retryResult?.estimatedTokens ?? fileEstimatedTokens;
+              fileModelTag = retryResult?.model ?? fileModelTag;
+              fileAttemptUsed = retryResult?.attempt ?? (genAttempt + 1);
+
               const rawRetryVfs = (await readVirtualFile(conversationId, tf)) || '';
               const sanitizedRetryVfs = sanitizeCoderOutputForFile(rawRetryVfs, tf);
-              const persistedOnRetry =
+              persistedOnRetry =
                 Boolean(retryResult?.mutatedViaTool) &&
                 rawRetryVfs.trim().length > 0 &&
                 sanitizedRetryVfs.trim().length > 0;
 
               if (persistedOnRetry) {
-                onEvent({
-                  type: 'CODER_FILE_COMPLETE',
-                  agent: 'Coder',
-                  message: `✅ [Coder] Completed file: "${tf}" (${fileIndex} of ${totalFiles})`,
-                  data: {
-                    targetFile: tf,
-                    fileIndex,
-                    totalFiles,
-                    allFiles: targetFilesToBuild,
-                  },
-                });
-                continue;
+                committedContent = sanitizedRetryVfs;
+              } else {
+                codeContent = sanitizeCoderOutputForFile(retryResult?.content || '', tf);
+              }
+            }
+
+            if (!persistedOnRetry) {
+              if (!codeContent || codeContent.trim().length === 0) {
+                throw new Error(
+                  `Coder failed to produce valid source code for "${tf}". Output was empty or contained pseudo-tool syntax.`
+                );
               }
 
-              codeContent = sanitizeCoderOutputForFile(retryResult?.content || '', tf);
+              await writeAuthorizedProjectFile({
+                conversationId,
+                pipelineRunId,
+                stageExecutionId: stageExecution.id,
+                filePath: tf,
+                content: codeContent,
+                isSetupOperation: isSetupFile,
+              });
+              committedContent = codeContent;
             }
+          }
 
-            if (!codeContent || codeContent.trim().length === 0) {
-              throw new Error(
-                `Coder failed to produce valid source code for "${tf}". Output was empty or contained pseudo-tool syntax.`
-              );
-            }
-
-            await writeAuthorizedProjectFile({
+          // Unified Coder per-file Commit-on-Accept across all 3 success paths
+          await Promise.all([
+            writeAgentOutput({
               conversationId,
-              pipelineRunId,
-              stageExecutionId: stageExecution.id,
+              agentName: 'Coder',
+              stage: tf,
+              schemaVersion: '2.0.0',
+              model: fileModelTag,
+              validatedJson: { file: tf, code: committedContent, content: committedContent },
+              executionTime: fileDurationMs,
+              tokenUsage: fileEstimatedTokens,
+              attempt: fileAttemptUsed,
+            }).catch(() => {}),
+            writeExecutiveMemoryRecord({
+              conversationId,
+              agentName: 'Coder',
+              contentMd: committedContent,
               filePath: tf,
-              content: codeContent,
-              isSetupOperation: isSetupFile,
-            });
+              tokenCount: fileEstimatedTokens,
+              durationMs: fileDurationMs,
+              consumedInferenceIds: [],
+            }).catch(() => {}),
+            clearStagingDraft(conversationId, tf).catch(() => {}),
+          ]);
+
+          if (ledger) {
+            const currentCoder = ledger.read('coder') || {};
+            currentCoder[tf] = { content: committedContent };
+            (ledger.getState() as any).coder = currentCoder;
           }
 
           await updateManifestFileState({
@@ -911,11 +586,12 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
           signal,
           retryFeedback || undefined,
           targetFile,
-          true,
+          false,
           {
             ...runtimeToolOptions,
             pipelineRunId,
             stageExecutionId: stageExecution.id,
+            bufferVfsWrites: true,
             ...(authorizedFilesForMutation ? { allowedMutationPaths: authorizedFilesForMutation } : {}),
           }
         );
@@ -923,6 +599,10 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
           currentWorkspaceHash = await computeWorkspaceFingerprint(conversationId);
         }
         candidateContent = agentResult?.content || '';
+        candidateDurationMs = agentResult?.durationMs ?? 0;
+        candidateEstimatedTokens = agentResult?.estimatedTokens ?? Math.round(candidateContent.length / 4);
+        candidateModelTag = agentResult?.model ?? candidateModelTag;
+        candidateAttemptUsed = agentResult?.attempt ?? genAttempt;
       } else if (stageName === 'Security') {
         let authorizedFilesForEvidence: string[] | undefined;
         try {
@@ -936,10 +616,7 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
 
         // Pre-compute deterministic AST + regex SecurityGate findings so the 7B Security model
         // never guesses blindly against post-hoc validateSecurity parity checks.
-        const vfsRecordsForGate = await prisma.virtualFile.findMany({
-          where: { conversationId },
-          orderBy: { filePath: 'asc' },
-        });
+        const vfsRecordsForGate = await listAllVirtualFileRecords(conversationId);
         const vfsMapForSecurityPrompt: Record<string, string> = {};
         for (const vf of vfsRecordsForGate) {
           const norm = normalizeProjectPath(vf.filePath);
@@ -996,9 +673,19 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
           signal,
           retryFeedback || undefined,
           targetFile,
-          true
+          false,
+          {
+            ...runtimeToolOptions,
+            pipelineRunId,
+            stageExecutionId: stageExecution.id,
+            bufferVfsWrites: true,
+          }
         );
         candidateContent = agentResult?.content || '';
+        candidateDurationMs = agentResult?.durationMs ?? 0;
+        candidateEstimatedTokens = agentResult?.estimatedTokens ?? Math.round(candidateContent.length / 4);
+        candidateModelTag = agentResult?.model ?? candidateModelTag;
+        candidateAttemptUsed = agentResult?.attempt ?? genAttempt;
       } else if (stageName === 'Reviewer') {
         let authorizedFilesForEvidence: string[] | undefined;
         try {
@@ -1027,9 +714,19 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
           signal,
           retryFeedback || undefined,
           targetFile,
-          true
+          false,
+          {
+            ...runtimeToolOptions,
+            pipelineRunId,
+            stageExecutionId: stageExecution.id,
+            bufferVfsWrites: true,
+          }
         );
         candidateContent = agentResult?.content || '';
+        candidateDurationMs = agentResult?.durationMs ?? 0;
+        candidateEstimatedTokens = agentResult?.estimatedTokens ?? Math.round(candidateContent.length / 4);
+        candidateModelTag = agentResult?.model ?? candidateModelTag;
+        candidateAttemptUsed = agentResult?.attempt ?? genAttempt;
       } else {
         const artifactName = contract.outputArtifact.name;
         const canAttemptOuterPatch = shouldAttemptIncrementalBaselinePatch({
@@ -1097,10 +794,16 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
             false,
             {
               ...runtimeToolOptions,
+              pipelineRunId,
+              stageExecutionId: stageExecution.id,
               bufferVfsWrites: true,
             }
           );
           candidateContent = agentResult?.content || '';
+          candidateDurationMs = agentResult?.durationMs ?? 0;
+          candidateEstimatedTokens = agentResult?.estimatedTokens ?? Math.round(candidateContent.length / 4);
+          candidateModelTag = agentResult?.model ?? candidateModelTag;
+          candidateAttemptUsed = agentResult?.attempt ?? genAttempt;
         }
       }
 
@@ -1134,10 +837,7 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
       let workspaceFilesForEvidence: Record<string, string> | undefined;
       if (stageName === 'Security' || stageName === 'Reviewer' || stageName === 'Debugger') {
         try {
-          const vfsRecords = await prisma.virtualFile.findMany({
-            where: { conversationId },
-            orderBy: { filePath: 'asc' },
-          });
+          const vfsRecords = await listAllVirtualFileRecords(conversationId);
           workspaceFilesForEvidence = {};
           for (const vf of vfsRecords) {
             const norm = normalizeProjectPath(vf.filePath);
@@ -1643,6 +1343,38 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
       parentArtifactIds: resolvedInputs.artifactIds,
       dependencyFingerprint: resolvedInputs.dependencyFingerprint,
     });
+
+    // Commit-on-Accept for non-Coder stages: persist AgentOutput, ExecutiveMemory, StageLedger & clear staging draft
+    if (stageName !== 'Coder') {
+      await Promise.all([
+        writeAgentOutput({
+          conversationId,
+          agentName: stageName,
+          stage: stageName,
+          schemaVersion: '2.0.0',
+          model: candidateModelTag,
+          validatedJson: { content: candidateContent },
+          executionTime: candidateDurationMs,
+          tokenUsage: candidateEstimatedTokens || Math.round(candidateContent.length / 4),
+          attempt: candidateAttemptUsed,
+        }).catch(() => {}),
+        writeExecutiveMemoryRecord({
+          conversationId,
+          agentName: stageName,
+          contentMd: candidateContent,
+          filePath: acceptedArtifact.filePath,
+          tokenCount: candidateEstimatedTokens || Math.round(candidateContent.length / 4),
+          durationMs: candidateDurationMs,
+          consumedInferenceIds: [],
+        }).catch(() => {}),
+        clearStagingDraft(conversationId, acceptedArtifact.filePath).catch(() => {}),
+      ]);
+
+      const fieldName = (OWNERSHIP as any)[stageName]?.[0];
+      if (fieldName && ledger) {
+        (ledger.getState() as any)[fieldName] = { content: candidateContent };
+      }
+    }
 
     // Invalidate descendant artifacts since a new version was accepted
     await invalidateDescendants(conversationId, stageName, pipelineRunId);

@@ -1,11 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getAuthenticatedSession, verifyConversationOwnership } from '@/lib/auth';
+import { isMeetingRoomEnabled } from '@/lib/agents/ruflo/meeting-room/config';
 import {
-  isMeetingRoomEnabled,
   runInflowAuditAndDiscussion,
   runQueenDirectiveTeamDiscussion,
-} from '@/lib/agents/ruflo/meeting-room';
+} from '@/lib/agents/ruflo/meeting-room/collaboration-engine';
 
 export async function POST(
   request: NextRequest,

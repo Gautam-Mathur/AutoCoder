@@ -20,7 +20,7 @@ import {
   extractTextToolCalls,
   stripRawToolCallMarkup,
 } from '../tool-loop';
-import { sanitizeCoderOutputForFile } from '../orchestrator';
+import { sanitizeCoderOutputForFile } from '../code-sanitizer';
 import {
   getToolsForAgent,
   toolToAnthropicFormat,

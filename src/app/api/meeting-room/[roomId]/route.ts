@@ -1,13 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getAuthenticatedSession, verifyConversationOwnership } from '@/lib/auth';
+import { getRegisteredAgentDirectory } from '@/lib/agents/ruflo/meeting-room/directory';
 import {
   archiveMeetingRoom,
-  getRegisteredAgentDirectory,
   getRoomFullState,
-  getWorkspaceCollaborationState,
   reopenMeetingRoom,
-} from '@/lib/agents/ruflo/meeting-room';
+} from '@/lib/agents/ruflo/meeting-room/room-service';
+import { getWorkspaceCollaborationState } from '@/lib/agents/ruflo/meeting-room/shared-workspace';
 
 export async function GET(
   request: NextRequest,

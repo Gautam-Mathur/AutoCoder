@@ -5,7 +5,7 @@ import {
   DecisionStatus,
   proposeDecisionRecord,
   updateDecisionStatus,
-} from '@/lib/agents/ruflo/meeting-room';
+} from '@/lib/agents/ruflo/meeting-room/room-service';
 
 export async function POST(
   request: NextRequest,

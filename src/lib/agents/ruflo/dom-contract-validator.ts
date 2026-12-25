@@ -2,7 +2,7 @@ import ts from 'typescript';
 import path from 'path';
 import * as parse5 from 'parse5';
 import * as cssWhat from 'css-what';
-import { VerificationFailure } from './verification-loop';
+import type { VerificationFailure } from './verification-types';
 
 export interface DomDocumentModel {
   filePath: string;

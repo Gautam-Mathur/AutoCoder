@@ -4,7 +4,8 @@ import { validateFrameworkBoundaries } from '../framework-validator';
 import { validateReactHookImports, ProjectValidationError } from '../project-validator';
 import { probeGeneratedProjectRoutes } from '../runtime-validator';
 import { validateApiContracts } from '../api-contract-validator';
-import { syncHtmlAssetLinks, validateBlueprintGraph, validateArchitectOutput, composeAgentUserContent, shouldPersistAgentOutput } from '../orchestrator';
+import { syncHtmlAssetLinks, validateBlueprintGraph } from '../blueprint-graph';
+import { validateArchitectOutput, composeAgentUserContent, shouldPersistAgentOutput } from '../coder-context';
 
 export async function runKanbanContractTests(): Promise<void> {
   // Test A: Exact Kanban authentication contradiction

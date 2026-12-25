@@ -5,7 +5,7 @@ import path from 'path';
 import os from 'os';
 import { prisma } from '../../../db';
 import { writeVirtualFile } from '../vfs';
-import { sanitizeCoderOutputForFile } from '../orchestrator';
+import { sanitizeCoderOutputForFile } from '../code-sanitizer';
 import { executeStaticFrontendSmokeTest } from '../runtime-validator';
 import { runFullWorkspaceTester, runDeterministicTesterReport } from '../verification-loop';
 import {

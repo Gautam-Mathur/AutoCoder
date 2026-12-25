@@ -1,5 +1,3 @@
-import { StageLedger } from "../memory";
-
 export const name = "Planner";
 export const temperature = 0.3;
 export const maxTokens = 2048;
@@ -116,7 +114,3 @@ Your output is ONLY the document. Start with "### Features", end after "### Acce
 //   },
 //   required: ['content'],
 // };
-
-export async function getContext(): Promise<string> {
-  return "";
-}

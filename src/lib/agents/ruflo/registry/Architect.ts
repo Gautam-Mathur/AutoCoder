@@ -1,5 +1,3 @@
-import { StageLedger } from "../memory";
-
 export const name = "Architect";
 export const temperature = 0.2;
 export const maxTokens = 2048;
@@ -203,13 +201,3 @@ FORBIDDEN — you must NEVER do any of these:
 - Do NOT use phrases like "Here's the architecture:" or "I recommend..."
 
 Your output is ONLY the document. Start with "### Tech Stack", end after "### Conventions".`;
-
-// export const schema = {
-//   type: 'object',
-//   properties: { content: { type: 'string' } },
-//   required: ['content']
-// };
-
-export async function getContext(): Promise<string> {
-  return "";
-}

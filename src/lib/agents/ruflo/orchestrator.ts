@@ -1,48 +1,18 @@
-import { EventEmitter } from 'events';
-import ts from 'typescript';
 import { prisma } from '../../db';
 import {
-  runInference,
   getLLMConfig,
   startOllamaKeepAlive,
   stopOllamaKeepAlive,
-  cleanJsonResponse,
-  InferenceOptions,
-  InferenceTurnResult,
-  Message,
 } from '../inference';
-import { getToolsForAgent } from './toolbox';
-import { executeToolLoop, ToolCallLogEntry, stripRawToolCallMarkup } from './tool-loop';
-import { writeAgentOutput, queryAgentOutput } from '../sml';
-import { AGENT_DEFS, AgentDef } from './agents';
-import { loadExecutiveMemory, writeExecutiveMemoryRecord, OWNERSHIP, StageLedger } from './memory';
-import { calculateTokenBudget } from './token-budgeter';
-import fs from 'fs';
-import path from 'path';
-import { execFile } from 'child_process';
-import { writeVirtualFile, readVirtualFile, listVirtualFiles, applyDiff, flushVfsToDisk, safeWriteFileSync } from './vfs';
-import { runLinter, runCrossFileImportCheck } from './linter';
-import { buildAndPersistStructuralGraph, detectAndPersistArchitectureDrift } from './structural-graph';
-import { ProjectContract } from './contracts';
-import { extractProjectContract, validateProjectContract, validateArchitectureArtifact } from './spec-contract';
-
-function escapeRegex(val: string): string {
-  return val.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-import { resolveModule, parseTsConfigOptions } from './module-resolver';
-import { validatePackageDependencies } from './dependency-validator';
-import { validateGeneratedProject } from './project-validator';
-import { validatePrismaUsage } from './prisma-validator';
-import { validateApiContracts } from './api-contract-validator';
-import { validateFrameworkBoundaries } from './framework-validator';
-import { probeGeneratedProjectRoutes } from './runtime-validator';
+import { writeAgentOutput } from '../sml';
+import { AGENT_DEFS } from './agents';
+import { loadExecutiveMemory, StageLedger } from './memory';
+import { readVirtualFile, flushVfsToDisk } from './vfs';
+import { extractProjectContract, validateProjectContract } from './spec-contract';
 import { validateSecurityGate } from './security-gate';
-import { evaluateQualityGate } from './quality-gate';
 import {
   acquirePipelineLease,
-  isDeadProcessLeaseOwner,
   releasePipelineLease,
-  renewPipelineLease,
   assertPipelineLease,
   startLeaseHeartbeat,
 } from './pipeline-lease';
@@ -52,16 +22,13 @@ import {
   resolveAgentModelRoute,
   subscribeModelResidencyEvents,
 } from './runtime';
-import { getStageContract, StageName } from './contracts/registry';
+import { StageName } from './contracts/registry';
 import { getCanonicalStageOrder } from './contracts/stage-graph';
 import { CONTRACT_VERSIONS } from './contracts/versions';
 import { executeContractStage } from './contract-executor';
 import { executeWithSelfHealingThrowLoop } from './contract-self-healer';
-import {
-  captureFailureTelemetry,
-  runCollaborativeIncidentRecovery,
-  syncMeetingRoomForPipelineEvent,
-} from './meeting-room';
+import { captureFailureTelemetry, runCollaborativeIncidentRecovery } from './meeting-room/incident-response';
+import { syncMeetingRoomForPipelineEvent } from './meeting-room/collaboration-engine';
 import { evaluateFinalPipelineGate } from './final-gate';
 import crypto from 'crypto';
 import { arbitrateSpecificationContradiction } from './spec-arbitrator';
@@ -71,34 +38,12 @@ import {
   abortReconciliationTransaction,
   detectSpecificationOscillation,
 } from './spec-reconciliation-coordinator';
-import { verifyAndRepairWorkspace } from './verification-loop';
+import { verifyAndRepairWorkspace } from './repair-coordinator';
 import { appendPipelineEvent } from './pipeline-events';
-import { commitAcceptedArtifact, findReusableAcceptedArtifact, refreshCoderWorkspaceManifest, resolveAcceptedStageInputs } from './artifact-store';
-import { validateStageCandidate } from './stage-acceptance';
-import { createContentHash } from './contracts/fingerprints';
-import { normalizeProjectPath } from './workspace-policy';
+import { findReusableAcceptedArtifact, refreshCoderWorkspaceManifest, resolveAcceptedStageInputs } from './artifact-store';
 import { parseSecurityOutput } from './contracts/schemas/security';
 import { parseReviewerOutput } from './contracts/schemas/reviewer';
 
-
-// Re-export modularized pipeline subsystems (strangler barrel preserves backward compatibility)
-export {
-  pipelineEvents,
-  activePipelines,
-  pipelineAbortControllers,
-  abortedBeforeRegistration,
-  abortPipelineExecution,
-  isAbortError,
-  isInfrastructureError,
-  handleInfrastructurePause,
-  classifyIsSoftwareRequest,
-  writeHistoryLog,
-  writeRichTelemetryLog,
-  orchestratorThinkDebugger,
-  evaluateComplexity,
-  launchVSCodePreview,
-} from "./pipeline-lifecycle";
-export type { PipelineEventCallback, ThinkingDecision } from "./pipeline-lifecycle";
 import {
   pipelineEvents,
   activePipelines,
@@ -113,64 +58,6 @@ import {
   launchVSCodePreview,
   type PipelineEventCallback,
 } from "./pipeline-lifecycle";
-
-export {
-  VFS_OUTPUT_MAP,
-  EXPECTED_FIRST_HEADERS,
-  extractMdSection,
-  buildArtifactContext,
-  parseSpecsRequired,
-  validateArchitectOutput,
-  extractSection,
-  extractDependencyInterface,
-  getTargetLanguagePolicy,
-  buildCoderContext,
-  composeAgentUserContent,
-  shouldPersistAgentOutput,
-} from "./coder-context";
-export type { TargetLanguagePolicy } from "./coder-context";
-import {
-  VFS_OUTPUT_MAP,
-  EXPECTED_FIRST_HEADERS,
-  extractMdSection,
-  buildArtifactContext,
-  validateArchitectOutput,
-  extractDependencyInterface,
-  getTargetLanguagePolicy,
-  buildCoderContext,
-  composeAgentUserContent,
-} from "./coder-context";
-
-export {
-  parseBlueprintFiles,
-  validateBlueprintImports,
-  classifyBlueprintDependency,
-  validateBlueprintGraph,
-  computeCoderExecutionOrder,
-  extractFilesFromArchitecture,
-  syncHtmlAssetLinks,
-} from "./blueprint-graph";
-export type { BlueprintFileSection, BlueprintGraphValidation } from "./blueprint-graph";
-import { parseBlueprintFiles, extractFilesFromArchitecture } from "./blueprint-graph";
-
-export {
-  sanitizeStageOutput,
-  sanitizeCoderOutput,
-  sanitizeCoderOutputForFile,
-  isParserValid,
-  extractLiveStreamingCode,
-} from "./code-sanitizer";
-import {
-  sanitizeStageOutput,
-  sanitizeCoderOutputForFile,
-  extractLiveStreamingCode,
-} from "./code-sanitizer";
-
-// ─── Stage Execution Helper (runAgent) ─────────────────────────────────────
-
-export { runAgent } from "./agent-runner";
-export type { RunAgentRuntimeOptions } from "./agent-runner";
-import { runAgent } from "./agent-runner";
 
 const globalOrchState = global as unknown as {
   __autocoderLocalActivePipelines?: Map<string, string>;
@@ -187,53 +74,7 @@ if (!globalOrchState.__autocoderRecoveryState) {
   globalOrchState.__autocoderRecoveryState = { lastScanAt: 0 };
 }
 
-export const localActivePipelines = globalOrchState.__autocoderLocalActivePipelines;
-
-export interface StageCandidate {
-  stage: string;
-  executionId: string;
-  attempt: number;
-  content: string;
-  contentHash: string;
-  generatedAt: Date;
-}
-
-export async function generateStageCandidate(params: {
-  conversationId: string;
-  agentName: string;
-  userPromptText: string;
-  attempt: number;
-  customUserContent?: string;
-  validationError?: string;
-  executionSignal?: AbortSignal;
-}): Promise<StageCandidate> {
-  const executionId = path.basename(params.conversationId) + '-' + Math.random().toString(36).substring(2, 9);
-  const upstreamContext = await buildArtifactContext(params.conversationId, params.agentName);
-
-  const contextStr = params.customUserContent || JSON.stringify(upstreamContext);
-
-  const result = await runInference(
-    [
-      { role: 'system', content: AGENT_DEFS[params.agentName as keyof typeof AGENT_DEFS]?.systemPrompt || '' },
-      { role: 'user', content: `${params.userPromptText}\n\n[CONTEXT]\n${contextStr}` },
-    ],
-    { agentName: params.agentName, mode: 'EXECUTION', conversationId: params.conversationId, signal: params.executionSignal }
-  );
-
-  const content = sanitizeStageOutput(result, EXPECTED_FIRST_HEADERS[params.agentName]);
-  if (!content.trim()) {
-    throw new Error(`${params.agentName} produced an empty candidate`);
-  }
-
-  return {
-    stage: params.agentName,
-    executionId,
-    attempt: params.attempt,
-    content,
-    contentHash: createContentHash(content),
-    generatedAt: new Date(),
-  };
-}
+const localActivePipelines = globalOrchState.__autocoderLocalActivePipelines;
 
 export async function startPipelineIfUnowned(
   conversationId: string,
@@ -688,6 +529,7 @@ export async function runOrchestrator(
       const contractResult = await executeWithSelfHealingThrowLoop({
         stageName,
         maxThrowHealRounds: 2,
+        allowUpstreamArchitectureRevision: false,
         onEvent: emit,
         onStageRevised: async () => {
           await flushVfsToDisk(conversationId);

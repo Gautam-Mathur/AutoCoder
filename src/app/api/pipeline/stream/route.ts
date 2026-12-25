@@ -1,6 +1,7 @@
 import { NextRequest } from 'next/server';
 import { prisma } from '@/lib/db';
-import { runOrchestrator, activePipelines, pipelineEvents, startPipelineIfUnowned } from '@/lib/agents/ruflo/orchestrator';
+import { runOrchestrator, startPipelineIfUnowned } from '@/lib/agents/ruflo/orchestrator';
+import { activePipelines, pipelineEvents } from '@/lib/agents/ruflo/pipeline-lifecycle';
 import { verifyConversationOwnership } from '@/lib/auth';
 
 export const dynamic = 'force-dynamic';

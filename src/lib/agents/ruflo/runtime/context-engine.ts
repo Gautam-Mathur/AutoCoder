@@ -2,11 +2,14 @@ import crypto from 'crypto';
 import { prisma } from '../../../db';
 import { onVfsFileMutated, readVirtualFilesBatch } from '../vfs';
 import { getStageContract } from '../contracts/registry';
-import { extractMdSection } from '../coder-context';
+import { extractMdSection } from '../markdown-utils';
 import { getPerformanceConfig } from './perf-config';
 import { markTraceTimestamp, recordCacheEvent, recordTraceMetrics } from './telemetry';
+import { getPrecompiledSystemPrompt } from '../context/prompt-prefix-cache';
 
-export const CONTEXT_COMPILER_VERSION = '2.0.0';
+export { getPrecompiledSystemPrompt };
+
+const CONTEXT_COMPILER_VERSION = '2.0.0';
 
 export interface ContextIntegrityReport {
   preservedRequirements: string[];
@@ -19,7 +22,7 @@ export interface ContextIntegrityReport {
   cacheKey: string;
 }
 
-export interface CompiledAgentContext {
+interface CompiledAgentContext {
   layer1Bootstrap: string;
   layer2Task: string;
   compiledText: string;
@@ -48,46 +51,6 @@ function getCache(): Map<string, CacheEntry> {
     });
   }
   return globalContextCache.__autocoderContextCache;
-}
-
-function getPrefixCache(): Map<string, string> {
-  if (!globalContextCache.__autocoderPromptPrefixCache) {
-    globalContextCache.__autocoderPromptPrefixCache = new Map();
-  }
-  return globalContextCache.__autocoderPromptPrefixCache;
-}
-
-/**
- * Section 5: Precompiles stable, deterministic system prompt prefixes keyed by agent & tool config.
- * Keeping system prompts byte-for-byte stable lets Ollama/llama.cpp reuse its KV prefix cache across turns!
- */
-export function getPrecompiledSystemPrompt(params: {
-  agentName: string;
-  basePrompt: string;
-  constraintsBlock?: string;
-  toolsSignature?: string;
-  toolsGuidance?: string;
-}): string {
-  const key = `${params.agentName}::${params.toolsSignature || 'notools'}::${crypto
-    .createHash('md5')
-    .update(`${params.basePrompt}|${params.constraintsBlock || ''}|${params.toolsGuidance || ''}`)
-    .digest('hex')
-    .slice(0, 12)}`;
-
-  const cache = getPrefixCache();
-  const cached = cache.get(key);
-  if (cached) return cached;
-
-  const built = [params.basePrompt, params.constraintsBlock || '', params.toolsGuidance || '']
-    .filter(Boolean)
-    .join('\n\n');
-
-  if (cache.size > 64) {
-    const firstKey = cache.keys().next().value;
-    if (firstKey) cache.delete(firstKey);
-  }
-  cache.set(key, built);
-  return built;
 }
 
 /**
@@ -160,6 +123,9 @@ function selectRelevantArtifactSlice(params: {
 }
 
 /**
+ * @deprecated Legacy 3-layer context compiler retained for `low-latency-runtime.test.ts` compatibility.
+ * Production callers should use `buildAgentContext` in `../context`.
+ *
  * Section 4.1, 4.2, 4.4 & 4.5: Compiles & caches 3-layer Context Package cleanly.
  * Cache key includes project identity, agent role, target file, artifact version hashes,
  * requirement version sum, decision count/updatedAt, and compiler version.
@@ -384,7 +350,7 @@ export async function compileAgentContext(params: {
  * Section 4.4: Precise cache invalidation — invalidates ONLY cached entries for this conversation
  * that actually depend on the modified artifact. Unrelated cached contexts stay warm!
  */
-export function invalidateContextCacheForArtifact(conversationId: string, artifactPath: string): number {
+function invalidateContextCacheForArtifact(conversationId: string, artifactPath: string): number {
   const cache = getCache();
   const norm = artifactPath.trim().toLowerCase();
   let evicted = 0;

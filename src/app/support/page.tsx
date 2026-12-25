@@ -260,8 +260,8 @@ const FAQS: FAQItem[] = [
   {
     id: 39,
     category: 'Browser & Frontend',
-    problem: 'Localhost port 8080 already in use by another task.',
-    solution: 'Check for active processes running on port 8080 and terminate them. Run "fuser -k 8080/tcp" on Linux or kill the process in Task Manager on Windows.'
+    problem: 'Preview is isolated or interactive preview tab looks blank.',
+    solution: 'Use the built-in sandboxed Live Preview tab in the workspace panel, or run the exported project inside an isolated local container with your own port.'
   },
   {
     id: 40,

@@ -1,5 +1,3 @@
-import { StageLedger } from "../memory";
-
 export const name = "System";
 export const temperature = 0.2;
 export const maxTokens = 2048;
@@ -93,13 +91,3 @@ FORBIDDEN — you must NEVER do any of these:
 - Do NOT use phrases like "Here's the backend design:" or "I suggest..."
 
 Your output is ONLY the document.`;
-
-// export const schema = {
-//   type: 'object',
-//   properties: { content: { type: 'string' } },
-//   required: ['content']
-// };
-
-export async function getContext(): Promise<string> {
-  return "";
-}

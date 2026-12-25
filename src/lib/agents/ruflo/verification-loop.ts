@@ -1,6 +1,4 @@
 import path from 'path';
-import { prisma } from '../../db';
-import { createContentHash } from './contracts/fingerprints';
 import { runLinter, runCrossFileImportCheck } from './linter';
 import { validateGeneratedProject } from './project-validator';
 import { isControlPlaneArtifact, normalizeProjectPath } from './workspace-policy';
@@ -11,60 +9,24 @@ import { validatePrismaUsage } from './prisma-validator';
 import { extractProjectContract } from './spec-contract';
 import { executeProjectBuild, executeProjectRuntimeSmokeTest, executeStaticFrontendSmokeTest } from './runtime-validator';
 import { validateDomContracts } from './dom-contract-validator';
-import { readVirtualFile, flushVfsToDisk } from './vfs';
+import { readVirtualFile, flushVfsToDisk, listProjectVirtualFileRecords } from './vfs';
+import { createVerificationRunRecord } from './verification-repo';
+import type {
+  VerificationFailure,
+  ValidatorDiagnostic,
+  VerificationTelemetry,
+  VerificationResult,
+} from './verification-types';
+import { computeWorkspaceFingerprint } from './workspace-fingerprint';
+import { verifyAndRepairWorkspace } from './repair-coordinator';
 
-const MAX_DEBUG_CYCLES = 10;
-
-export interface VerificationFailure {
-  file: string;
-  message: string;
-  code?: string;
-}
-
-export interface ValidatorDiagnostic {
-  name: string;
-  applicable: boolean;
-  executed: boolean;
-  status: 'PASS' | 'FAIL' | 'NOT_APPLICABLE' | 'NOT_EXECUTED';
-  errors: string[];
-  warnings: string[];
-}
-
-export interface VerificationTelemetry {
-  staticStatus: 'PASS' | 'FAIL' | 'NOT_EXECUTED';
-  buildStatus: 'PASS' | 'FAIL' | 'NOT_APPLICABLE' | 'NOT_EXECUTED';
-  runtimeStatus: 'PASS' | 'FAIL' | 'NOT_APPLICABLE' | 'NOT_EXECUTED';
-  overallStatus: 'PASS' | 'FAIL' | 'INCOMPLETE';
-  validators: ValidatorDiagnostic[];
-  notes: string[];
-}
-
-export interface VerificationResult {
-  runId: string;
-  cycle: number;
-  workspaceFingerprint: string;
-  success: boolean;
-  failures: VerificationFailure[];
-  telemetry?: VerificationTelemetry;
-}
-
-export async function computeWorkspaceFingerprint(conversationId: string): Promise<string> {
-  const records = await prisma.virtualFile.findMany({
-    where: { conversationId },
-    orderBy: { filePath: 'asc' },
-  });
-  const projectRecords = records.filter(
-    (f) => !isControlPlaneArtifact(normalizeProjectPath(f.filePath))
-  );
-  return createContentHash(
-    JSON.stringify(
-      projectRecords.map((f) => ({
-        path: normalizeProjectPath(f.filePath),
-        content: f.content,
-      }))
-    )
-  );
-}
+export type {
+  VerificationFailure,
+  ValidatorDiagnostic,
+  VerificationTelemetry,
+  VerificationResult,
+};
+export { computeWorkspaceFingerprint, verifyAndRepairWorkspace };
 
 export function detectProjectFramework(
   files: Record<string, string>,
@@ -95,13 +57,7 @@ export async function runFullWorkspaceTester(
   const notes: string[] = [];
   const validatorReports: ValidatorDiagnostic[] = [];
 
-  const virtualFiles = await prisma.virtualFile.findMany({
-    where: { conversationId },
-  });
-
-  const projectFiles = virtualFiles.filter(
-    (vf) => !isControlPlaneArtifact(normalizeProjectPath(vf.filePath))
-  );
+  const projectFiles = await listProjectVirtualFileRecords(conversationId);
 
   const fileMap = new Map<string, string>();
   const fileObj: Record<string, string> = {};
@@ -557,17 +513,15 @@ export async function runDeterministicTesterReport(params: {
   const { conversationId, pipelineRunId, stageExecutionId, cycle = 1 } = params;
   const testResult = await runFullWorkspaceTester(conversationId, cycle);
 
-  const runRecord = await prisma.verificationRun.create({
-    data: {
-      conversationId,
-      pipelineRunId,
-      stageExecutionId,
-      cycle: testResult.cycle,
-      workspaceHash: testResult.workspaceFingerprint,
-      success: testResult.success, // false on INCOMPLETE or FAIL; true ONLY on PASS
-      failuresJson: JSON.stringify(testResult.failures),
-      warningsJson: JSON.stringify([]),
-    },
+  const runRecord = await createVerificationRunRecord({
+    conversationId,
+    pipelineRunId,
+    stageExecutionId,
+    cycle: testResult.cycle,
+    workspaceHash: testResult.workspaceFingerprint,
+    success: testResult.success, // false on INCOMPLETE or FAIL; true ONLY on PASS
+    failuresJson: JSON.stringify(testResult.failures),
+    warningsJson: JSON.stringify([]),
   });
 
   const failuresList = testResult.failures.length === 0
@@ -632,29 +586,4 @@ ${runRecord.id}
     verificationRunId: runRecord.id,
     workspaceHash: testResult.workspaceFingerprint,
   };
-}
-
-export async function verifyAndRepairWorkspace(
-  conversationId: string,
-  pipelineRunId: string,
-  executeStageFn: (stageName: string, customInput?: string, targetFile?: string) => Promise<any>,
-  emit: (evt: any) => void,
-  options?: {
-    authorizedFileSet?: any;
-    loadAuthorizedFileSetFn?: (conversationId: string, pipelineRunId: string) => Promise<any>;
-    maxCycles?: number;
-    requirePersistedVerification?: boolean;
-  }
-): Promise<void> {
-  const { coordinateRepair } = await import('./repair-coordinator');
-  return coordinateRepair({
-    conversationId,
-    pipelineRunId,
-    executeStageFn,
-    emit,
-    maxCycles: options?.maxCycles ?? MAX_DEBUG_CYCLES,
-    authorizedFileSet: options?.authorizedFileSet,
-    loadAuthorizedFileSetFn: options?.loadAuthorizedFileSetFn,
-    requirePersistedVerification: options?.requirePersistedVerification,
-  });
 }

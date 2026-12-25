@@ -1,7 +1,7 @@
 import { ProjectContract } from './contracts';
 import { extractProjectContract } from './spec-contract';
 import { resolveModule, parseTsConfigOptions } from './module-resolver';
-import { parseSpecsRequired } from './coder-context';
+import { parseSpecsRequired } from './markdown-utils';
 import { normalizeProjectPath, parseBlueprintContract } from './workspace-policy';
 
 function escapeRegex(val: string): string {
@@ -129,11 +129,6 @@ export function parseBlueprintFiles(blueprintText: string): BlueprintFileSection
   }
 
   return sections;
-}
-
-export function validateBlueprintImports(sections: BlueprintFileSection[]): string[] {
-  const val = validateBlueprintGraph(sections);
-  return [...val.errors, ...val.warnings];
 }
 
 export interface BlueprintGraphValidation {
@@ -414,62 +409,6 @@ export function computeCoderExecutionOrder(params: {
     validation,
     isStaticHtml,
   };
-}
-
-export function extractFilesFromArchitecture(archContent: string): string[] {
-  const files: string[] = [];
-  if (!archContent) return files;
-
-  const ownedMatches = archContent.matchAll(/Owned Files:\s*([^\n]+)/gi);
-  for (const match of ownedMatches) {
-    const parts = match[1].split(/[,;]/).map((s) => s.trim());
-    for (const p of parts) {
-      const clean = p.replace(/[*`'"]/g, '').replace(/^\.\//, '').replace(/^\//, '').split(/\s*[\(\[\{]/)[0].trim();
-      if (clean && clean.toLowerCase() !== 'none' && !clean.endsWith('/') && !files.includes(clean)) {
-        files.push(clean);
-      }
-    }
-  }
-
-  if (files.length === 0) {
-    const treeMatch = archContent.match(/### Project Folder Structure([\s\S]*?)(###|$)/i);
-    if (treeMatch) {
-      const lines = treeMatch[1].split('\n');
-      const dirStack: { depth: number; path: string }[] = [];
-
-      for (const line of lines) {
-        if (!line.trim() || line.trim().startsWith('#')) continue;
-
-        const indentMatch = line.match(/^([│├└─\s]*)/);
-        const indentStr = indentMatch ? indentMatch[1] : '';
-        const depth = Math.floor(indentStr.replace(/│/g, ' ').length / 2);
-
-        const cleanItem = line.replace(/[│├└─\s]/g, '').replace(/[*`'"]/g, '').trim();
-        if (!cleanItem || cleanItem.startsWith('project-root') || cleanItem === 'project-root/') continue;
-
-        const nameOnly = cleanItem.split(/\s*[\(\[\{]/)[0].replace(/^\.\//, '').replace(/^\//, '').trim();
-        if (!nameOnly) continue;
-
-        while (dirStack.length > 0 && dirStack[dirStack.length - 1].depth >= depth) {
-          dirStack.pop();
-        }
-
-        const parentPath = dirStack.map((d) => d.path).join('');
-
-        if (nameOnly.endsWith('/') || (!nameOnly.includes('.') && !nameOnly.startsWith('['))) {
-          const dirName = nameOnly.endsWith('/') ? nameOnly : `${nameOnly}/`;
-          dirStack.push({ depth, path: dirName });
-        } else {
-          const fullPath = `${parentPath}${nameOnly}`;
-          if (!files.includes(fullPath)) {
-            files.push(fullPath);
-          }
-        }
-      }
-    }
-  }
-
-  return files;
 }
 
 export function syncHtmlAssetLinks(

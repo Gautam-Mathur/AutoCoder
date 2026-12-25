@@ -30,7 +30,7 @@ import {
   updateDecisionStatus,
 } from './room-service';
 import { checkUnsupportedClaims } from './validation-integrity';
-import { buildQueenSpecificQuestion } from './organic-collaboration';
+import { buildQueenSpecificQuestion } from './solution-mandates';
 import {
   buildDraftReviewBatches,
   buildRequirementReferenceIndex,
