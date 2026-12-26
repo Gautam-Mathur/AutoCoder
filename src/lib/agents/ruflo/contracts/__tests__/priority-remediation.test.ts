@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
-import { sanitizeCoderOutputForFile } from '../../orchestrator';
+import { sanitizeCoderOutputForFile } from '../../code-sanitizer';
 import { runCrossFileImportCheck } from '../../linter';
 import { validateReactHookImports, ProjectValidationError } from '../../project-validator';
 import { validatePackageDependencies } from '../../dependency-validator';

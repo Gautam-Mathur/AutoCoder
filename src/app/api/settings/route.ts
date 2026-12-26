@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getLLMConfig, invalidateLLMConfigCache } from '@/lib/agents/inference';
 import { getAuthenticatedSession } from '@/lib/auth';
-import { isMeetingRoomEnabled } from '@/lib/agents/ruflo/meeting-room';
+import { isMeetingRoomEnabled } from '@/lib/agents/ruflo/meeting-room/config';
 import fs from 'fs';
 import path from 'path';
 

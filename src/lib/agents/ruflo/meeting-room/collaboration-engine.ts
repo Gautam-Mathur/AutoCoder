@@ -1,11 +1,6 @@
 import crypto from 'crypto';
 import { prisma } from '../../../db';
-import {
-  InferenceOptions,
-  InferenceTurnResult,
-  Message,
-  runInferenceTurn,
-} from '../../inference';
+import { runInferenceTurn } from '../../inference';
 import { AGENT_DEFS } from '../agents';
 import { readVirtualFile } from '../vfs';
 import {
@@ -34,16 +29,14 @@ import {
   runContinuousDeliberativeConsensus,
 } from './deliberation-engine';
 import { evaluateTaskImportance } from './importance-classifier';
-import { ROLE_SOLUTION_MANDATES, selectOrganicSpecialists } from './organic-collaboration';
+import { getStageScopedRoleMandate, ROLE_SOLUTION_MANDATES, selectOrganicSpecialists } from './solution-mandates';
 import { checkUnsupportedClaims } from './validation-integrity';
 import { buildAgentContext, invalidateContextLayers } from '../context';
 import { startExecutionTrace, markTraceTimestamp, recordTraceMetrics } from '../runtime/telemetry';
 import { getPipelineAbortSignal, isAbortError, isPipelineAborted } from '../pipeline-lifecycle';
 
-export type CollaborationInferenceFn = (
-  messages: Message[],
-  options?: InferenceOptions
-) => Promise<InferenceTurnResult>;
+import type { CollaborationInferenceFn } from './types';
+export type { CollaborationInferenceFn };
 
 /**
  * Selects ONLY the relevant agents to wake for a discussion trigger or message.
@@ -258,7 +251,14 @@ export async function triggerAgentCollaborationTurn(params: {
     }
   }
 
-  const roleMandate = ROLE_SOLUTION_MANDATES[agentName] || meta.specialization;
+  const inferredStage = referencedFiles.includes('architecture.md')
+    ? 'Architect'
+    : referencedFiles.includes('requirements.md')
+    ? 'Planner'
+    : referencedFiles.includes('plan.md') || room.phase === 'Planning'
+    ? 'Queen'
+    : undefined;
+  const roleMandate = getStageScopedRoleMandate(agentName, inferredStage) || meta.specialization;
   const solutionFirstGuidance =
     agentName === 'Reviewer'
       ? `REVIEWER MANDATE: Identify compliance gaps and question Queen with evidence. Do NOT redesign solutions or take over deliverable ownership.`

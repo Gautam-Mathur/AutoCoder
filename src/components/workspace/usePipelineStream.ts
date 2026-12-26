@@ -128,6 +128,10 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
     const baseSnapshotByFile: Record<string, string> = {};
     const latestPatchStreamByFile: Record<string, string> = {};
     const pendingBaselineFetch = new Set<string>();
+    let fileReadSeq = 0;
+    const isPlaceholderPreview = (txt?: string | null) =>
+      !txt || !txt.trim() || /^(?:<!--\s*Stage:[\s\S]*?in progress|\/\/\s*\[(?:Agent|Coder|Queen|Planner|Architect|System|Designer|Blueprinter|Tester|Debugger|Security|Reviewer)\])/.test(txt.trim());
+
     const loadBaselineIfMissing = (targetPath: string, onLoaded?: (content: string) => void) => {
       if (!targetPath) return;
       if (baseSnapshotByFile[targetPath]) {
@@ -136,18 +140,54 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
       }
       if (pendingBaselineFetch.has(targetPath)) return;
       pendingBaselineFetch.add(targetPath);
+      const reqSeq = ++fileReadSeq;
       fetch(`/api/conversations/${conversationId}/files/read?file=${encodeURIComponent(targetPath)}`)
         .then((r) => (r.ok ? r.json() : null))
         .then((fd) => {
-          if (fd?.content && fd.content.trim().length > 0 && !hasIncrementalPatchTags(fd.content)) {
+          if (fd?.content && fd.content.trim().length > 0 && !hasIncrementalPatchTags(fd.content) && !isPlaceholderPreview(fd.content)) {
             baseSnapshotByFile[targetPath] = fd.content;
-            onLoaded?.(fd.content);
+            if (reqSeq === fileReadSeq || selectedFileRef.current === targetPath) {
+              onLoaded?.(fd.content);
+            }
           }
         })
         .catch(() => {})
         .finally(() => {
           pendingBaselineFetch.delete(targetPath);
         });
+    };
+
+    const hydrateTargetFile = (target: string, fallbackPlaceholder: string, prevSelected: string | null) => {
+      if (baseSnapshotByFile[target]) {
+        const pendingPatch = latestPatchStreamByFile[target];
+        setFileContent(
+          pendingPatch
+            ? renderLiveIncrementalPreview({ baseContent: baseSnapshotByFile[target], rawStreamingText: pendingPatch })
+            : baseSnapshotByFile[target]
+        );
+        return;
+      }
+      if (prevSelected !== target) {
+        setFileContent(fallbackPlaceholder);
+      }
+      const reqSeq = ++fileReadSeq;
+      fetch(`/api/conversations/${conversationId}/files/read?file=${encodeURIComponent(target)}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((fd) => {
+          if (reqSeq !== fileReadSeq && selectedFileRef.current !== target) return;
+          if (fd?.content && fd.content.trim().length > 0 && !isPlaceholderPreview(fd.content)) {
+            if (!hasIncrementalPatchTags(fd.content)) {
+              baseSnapshotByFile[target] = fd.content;
+            }
+            const pendingPatch = latestPatchStreamByFile[target];
+            setFileContent(
+              pendingPatch
+                ? renderLiveIncrementalPreview({ baseContent: fd.content, rawStreamingText: pendingPatch })
+                : fd.content
+            );
+          }
+        })
+        .catch(() => {});
     };
 
     eventSource.onmessage = (event) => {
@@ -192,26 +232,17 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
         }));
 
         if (tf) {
+          const prevSelected = selectedFileRef.current;
+          delete baseSnapshotByFile[tf];
           setActiveStreamingFile(tf);
           setFiles((prev) => (prev.includes(tf) ? prev : [...prev, tf]));
           selectedFileRef.current = tf;
           setSelectedFile(tf);
-          fetch(`/api/conversations/${conversationId}/files/read?file=${encodeURIComponent(tf)}`)
-            .then((r) => (r.ok ? r.json() : null))
-            .then((fd) => {
-              if (fd && fd.content && fd.content.trim().length > 0) {
-                setFileContent(fd.content);
-              } else {
-                setFileContent(
-                  `// [Coder] Implementing file: "${tf}" (${fIdx || 1} of ${total || 1})...\n// Analyzing blueprint and architecture specifications...`
-                );
-              }
-            })
-            .catch(() => {
-              setFileContent(
-                `// [Coder] Implementing file: "${tf}" (${fIdx || 1} of ${total || 1})...\n// Analyzing blueprint and architecture specifications...`
-              );
-            });
+          hydrateTargetFile(
+            tf,
+            `// [Coder] Implementing file: "${tf}" (${fIdx || 1} of ${total || 1})...\n// Analyzing blueprint and architecture specifications...`,
+            prevSelected
+          );
         }
 
         addLog({
@@ -226,6 +257,8 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
       if (data.type === 'CODER_FILE_COMPLETE') {
         const tf = data.data?.targetFile || data.targetFile;
         if (tf) {
+          delete baseSnapshotByFile[tf];
+          delete latestPatchStreamByFile[tf];
           setCoderFileProgress((prev) => ({
             ...prev,
             completedFiles: Array.from(new Set([...(prev.completedFiles || []), tf])),
@@ -318,18 +351,11 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
             const prevSelected = selectedFileRef.current;
             selectedFileRef.current = target;
             setSelectedFile(target);
-            if (baseSnapshotByFile[target]) {
-              setFileContent(baseSnapshotByFile[target]);
-            } else {
-              loadBaselineIfMissing(target, (loaded) => {
-                if (selectedFileRef.current === target) {
-                  setFileContent(loaded);
-                }
-              });
-              if (prevSelected !== target) {
-                setFileContent(`// [${agentName}] Reading inflow context for ${target}:\n// ${data.data?.inflow || 'Upstream specifications'}`);
-              }
-            }
+            hydrateTargetFile(
+              target,
+              `// [${agentName}] Reading inflow context for ${target}:\n// ${data.data?.inflow || 'Upstream specifications'}`,
+              prevSelected
+            );
           }
         }
         addLog({
@@ -370,20 +396,14 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
           const isPriorStageFile =
             !selectedFileRef.current || (selectedFileRef.current in STAGE_FILE_TO_AGENT && selectedFileRef.current !== target);
           if (isPriorStageFile || agentName === 'Coder') {
+            const prevSelected = selectedFileRef.current;
             selectedFileRef.current = target;
             setSelectedFile(target);
-            fetch(`/api/conversations/${conversationId}/files/read?file=${encodeURIComponent(target)}`)
-              .then((r) => (r.ok ? r.json() : null))
-              .then((fd) => {
-                if (fd && fd.content && fd.content.trim().length > 0) {
-                  setFileContent(fd.content);
-                } else {
-                  setFileContent(`// [${agentName}] Synthesizing outflow for ${target}...`);
-                }
-              })
-              .catch(() => {
-                setFileContent(`// [${agentName}] Synthesizing outflow for ${target}...`);
-              });
+            hydrateTargetFile(
+              target,
+              `// [${agentName}] Synthesizing outflow for ${target}...`,
+              prevSelected
+            );
           }
         }
         addLog({
@@ -509,6 +529,9 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
           `${agentName}.md`;
 
         delete latestPatchStreamByFile[target];
+        if (!String(data.message || '').toLowerCase().includes('patch')) {
+          delete baseSnapshotByFile[target];
+        }
 
         if (agentName === 'Coder') {
           const tf = data.data?.targetFile || data.targetFile;
@@ -533,23 +556,11 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
           const prevSelected = selectedFileRef.current;
           selectedFileRef.current = target;
           setSelectedFile(target);
-          if (baseSnapshotByFile[target]) {
-            setFileContent(baseSnapshotByFile[target]);
-          } else {
-            loadBaselineIfMissing(target, (loaded) => {
-              if (selectedFileRef.current === target) {
-                const pendingPatch = latestPatchStreamByFile[target];
-                setFileContent(
-                  pendingPatch
-                    ? renderLiveIncrementalPreview({ baseContent: loaded, rawStreamingText: pendingPatch })
-                    : loaded
-                );
-              }
-            });
-            if (prevSelected !== target) {
-              setFileContent(`// [${agentName}] Agent started targeting ${target}...`);
-            }
-          }
+          hydrateTargetFile(
+            target,
+            `// [${agentName}] Agent started targeting ${target}...`,
+            prevSelected
+          );
         }
       }
 

@@ -3,7 +3,7 @@ import { StageName, STAGE_CONTRACTS } from '../contracts/registry';
 import { validateStageCandidate } from '../stage-acceptance';
 import { parseArchitecture } from '../architecture-parser';
 
-export type V2FindingClassification =
+type V2FindingClassification =
   | 'EXPLICIT_REQUIREMENT_VIOLATION'
   | 'STAGE_CONTRACT_VIOLATION'
   | 'TECHNICAL_INFEASIBILITY'
@@ -13,13 +13,13 @@ export type V2FindingClassification =
   | 'RECOMMENDATION'
   | 'UNSUPPORTED_ASSUMPTION';
 
-export interface StageArtifactExpectation {
+interface StageArtifactExpectation {
   name: string;
   kind: 'SPECIFICATION' | 'ACTUAL_FILE';
   required: boolean;
 }
 
-export interface StageDeliverableContract {
+interface StageDeliverableContract {
   stageName: StageName;
   mustProduce: string[];
   mustInspect: string[];
@@ -150,7 +150,7 @@ export const STAGE_DELIVERABLE_CONTRACTS: Record<StageName, StageDeliverableCont
   },
 };
 
-export interface GroundedValidationFinding {
+interface GroundedValidationFinding {
   findingCode: string;
   classification: V2FindingClassification;
   requirementOrRule: string;
@@ -310,7 +310,7 @@ export function runStageSelfCheck(params: {
   return { complete: missingItems.length === 0, missingItems };
 }
 
-export interface FourLayerPreFlightResult {
+interface FourLayerPreFlightResult {
   passed: boolean;
   layerResults: {
     layer1Structural: { passed: boolean; errors: string[] };

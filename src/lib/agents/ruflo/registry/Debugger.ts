@@ -1,5 +1,3 @@
-import { StageLedger } from "../memory";
-
 export const name = "Debugger";
 export const temperature = 0.2;
 export const maxTokens = 4096;
@@ -111,7 +109,3 @@ The final response must:
 - Describe actual verification results.
 - Remain concise and factual.
 - Reflect the state of the workspace after the repair is complete.`;
-
-export async function getContext(): Promise<string> {
-  return "";
-}

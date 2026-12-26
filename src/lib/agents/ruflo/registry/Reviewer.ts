@@ -1,5 +1,3 @@
-import { StageLedger } from "../memory";
-
 export const name = "Reviewer";
 export const temperature = 0.2;
 export const maxTokens = 8192;
@@ -94,7 +92,3 @@ No findings.
 ### Workspace Hash
 Write the current workspace hash supplied by the review context.
 The report must contain actual evidence from the reviewed project and must reflect the workspace state that was reviewed.`;
-
-export async function getContext(): Promise<string> {
-  return "";
-}

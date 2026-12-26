@@ -1,4 +1,5 @@
 import {
+  computeHardwareInferenceEnvelope,
   estimateKvCacheMb,
   getPerformanceConfig,
   sampleHostResources,
@@ -59,13 +60,15 @@ export interface ModelRuntimeSnapshot {
 }
 
 export interface ModelResidencyLifecycleEvent {
-  phase: 'unloading' | 'unloaded' | 'evict_failed' | 'loading' | 'loaded';
+  phase: 'unloading' | 'unloaded' | 'evict_failed' | 'loading' | 'loaded' | 'ingesting';
   model: string;
   agentName?: string;
   conversationId?: string;
   targetModel?: string;
   reason?: string;
   durationMs?: number;
+  promptTokens?: number;
+  elapsedMs?: number;
   residentModels?: string[];
   timestamp: string;
 }
@@ -489,66 +492,77 @@ export async function evictOtherModelsIfLowRam(params: {
   }
 
   s.state = 'EVICTION_PENDING';
-  const keptModels: string[] = others
-    .filter((o) => !evictTargets.some((t) => t.name === o.name))
-    .map((o) => o.name);
+  const keptModels: string[] = [
+    ...(alreadyResident ? [targetModel] : []),
+    ...others
+      .filter((o) => !evictTargets.some((t) => t.name === o.name))
+      .map((o) => o.name),
+  ];
 
-  for (const other of evictTargets) {
-    emitModelResidencyEvent({
-      phase: 'unloading',
-      model: other.name,
-      targetModel,
-      reason: `Freeing RAM/VRAM before loading "${targetModel}" (free ${resInfo.ramAvailableMb}MB, swap ${resInfo.swapUsedMb}MB)`,
-    });
-    try {
-      const evictRes = await fetchImpl(`${host}/api/generate`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model: other.name,
-          prompt: '',
-          keep_alive: 0,
-          stream: false,
-        }),
-        signal: AbortSignal.timeout(5000),
+  // Flush excess models in parallel so RAM/swap frees in a single round-trip.
+  await Promise.all(
+    evictTargets.map(async (other) => {
+      emitModelResidencyEvent({
+        phase: 'unloading',
+        model: other.name,
+        targetModel,
+        reason: `Freeing RAM/VRAM before loading "${targetModel}" (free ${resInfo.ramAvailableMb}MB, swap ${swapUsed}MB)`,
       });
-      if (!evictRes?.ok) {
+      try {
+        const evictRes = await fetchImpl(`${host}/api/generate`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: other.name,
+            prompt: '',
+            keep_alive: 0,
+            stream: false,
+          }),
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!evictRes?.ok) {
+          failedEvictions.push(other.name);
+          keptModels.push(other.name);
+          emitModelResidencyEvent({
+            phase: 'evict_failed',
+            model: other.name,
+            targetModel,
+            reason: `Eviction HTTP ${evictRes?.status ?? 'error'}`,
+          });
+          return;
+        }
+        evictedModels.push(other.name);
+        s.loadedModels.delete(other.name);
+        for (const cachedKey of Array.from(s.prewarmedModels)) {
+          if (cachedKey.endsWith(`::${other.name}`)) {
+            s.prewarmedModels.delete(cachedKey);
+          }
+        }
+        if (s.activeModel === other.name) s.activeModel = null;
+        s.modelReloadCount++;
+        recordModelReload();
+        emitModelResidencyEvent({
+          phase: 'unloaded',
+          model: other.name,
+          targetModel,
+          residentModels: Array.from(s.loadedModels),
+          reason: `Unloaded idle model "${other.name}" for "${targetModel}"`,
+        });
+        console.log(
+          `[ModelRuntime] Pre-evicted "${other.name}" (resident ${residentOthersMb}MB + ${requiredMb}MB, cap ${maxRamBudgetMb}MB, free ${resInfo.ramAvailableMb}MB for "${targetModel}").`
+        );
+      } catch {
         failedEvictions.push(other.name);
         keptModels.push(other.name);
         emitModelResidencyEvent({
           phase: 'evict_failed',
           model: other.name,
           targetModel,
-          reason: `Eviction HTTP ${evictRes?.status ?? 'error'}`,
+          reason: `Eviction request failed for "${other.name}"`,
         });
-        continue;
       }
-      evictedModels.push(other.name);
-      s.loadedModels.delete(other.name);
-      if (s.activeModel === other.name) s.activeModel = null;
-      s.modelReloadCount++;
-      recordModelReload();
-      emitModelResidencyEvent({
-        phase: 'unloaded',
-        model: other.name,
-        targetModel,
-        residentModels: Array.from(s.loadedModels),
-        reason: `Unloaded idle model "${other.name}" for "${targetModel}"`,
-      });
-      console.log(
-        `[ModelRuntime] Pre-evicted "${other.name}" (resident ${residentOthersMb}MB + ${requiredMb}MB, cap ${maxRamBudgetMb}MB, free ${resInfo.ramAvailableMb}MB for "${targetModel}").`
-      );
-    } catch {
-      failedEvictions.push(other.name);
-      keptModels.push(other.name);
-      emitModelResidencyEvent({
-        phase: 'evict_failed',
-        model: other.name,
-        targetModel,
-        reason: `Eviction request failed for "${other.name}"`,
-      });
-    }
-  }
+    })
+  );
   const coResidentSafe =
     failedEvictions.length === 0 &&
     projectedOthersMb + requiredMb + reserveHeadroomMb <= maxRamBudgetMb;
@@ -745,6 +759,7 @@ export async function prewarmSharedModel(params: {
   autoDownload?: boolean;
   conversationId?: string;
   agentName?: string;
+  neededContextTokens?: number;
   warmFn?: () => Promise<boolean>;
   fetchImpl?: FetchLike;
   throwOnFailure?: boolean;
@@ -755,7 +770,7 @@ export async function prewarmSharedModel(params: {
   const s = getState();
   const key = `${params.host || 'local'}::${params.modelName}`;
 
-  if (s.prewarmedModels.has(key)) {
+  if (params.warmFn && s.prewarmedModels.has(key)) {
     return true;
   }
 
@@ -798,9 +813,19 @@ export async function prewarmSharedModel(params: {
             fetchImpl: fetchFn,
           });
         }
+        const hostSnap = sampleHostResources();
+        const warmEnvelope = computeHardwareInferenceEnvelope({
+          modelName: params.modelName,
+          neededContextTokens: params.neededContextTokens ?? Math.max(cfg.defaultContextTokens, 6144),
+          config: cfg,
+          hostAvailableRamMb: hostSnap.ramAvailableMb,
+          hostSwapUsedMb: hostSnap.swapUsedMb,
+        });
         await evictOtherModelsIfLowRam({
           host: params.host,
           targetModel: params.modelName,
+          targetCtxTokens: warmEnvelope.numCtx,
+          hostSwapUsedMb: hostSnap.swapUsedMb,
           fetchImpl: fetchFn,
         });
         const warmStart = Date.now();
@@ -810,7 +835,7 @@ export async function prewarmSharedModel(params: {
           agentName: params.agentName,
           conversationId: params.conversationId,
           targetModel: params.modelName,
-          reason: `Prewarming "${params.modelName}" into RAM`,
+          reason: `Prewarming "${params.modelName}" into RAM (ctx=${warmEnvelope.numCtx})`,
         });
         const res = await fetchFn(`${params.host}/api/generate`, {
           method: 'POST',
@@ -820,8 +845,14 @@ export async function prewarmSharedModel(params: {
             prompt: '',
             keep_alive: cfg.modelKeepAlive === '-1' ? -1 : cfg.modelKeepAlive,
             stream: false,
+            options: {
+              num_ctx: warmEnvelope.numCtx,
+              num_thread: warmEnvelope.numThread,
+              num_batch: warmEnvelope.numBatch,
+              num_gpu: warmEnvelope.numGpu,
+            },
           }),
-          signal: AbortSignal.timeout(15000),
+          signal: AbortSignal.timeout(120_000),
         });
         ok = Boolean(res?.ok);
         if (ok) {
@@ -886,6 +917,69 @@ export function requestSafeModelEviction(modelName?: string): { evicted: boolean
   }
   s.state = s.loadedModels.size > 0 ? 'LOADED' : 'UNLOADED';
   return { evicted: true, reason: 'Evicted safely while idle.' };
+}
+
+/**
+ * Unloads all resident Ollama models (keep_alive: 0) when no generations are active
+ * (e.g., on pipeline completion/failure/cancellation) so multi-GB models do not stay
+ * pinned in RAM indefinitely.
+ */
+export async function unloadAllResidentModels(params: {
+  host: string;
+  conversationId?: string;
+  fetchImpl?: FetchLike;
+}): Promise<string[]> {
+  const s = getState();
+  if (!params.host || s.activeGenerations > 0) {
+    return [];
+  }
+  const fetchFn: FetchLike = params.fetchImpl || (fetch as unknown as FetchLike);
+  const resident = await inspectOllamaResidency(params.host, fetchFn);
+  if (resident.length === 0) {
+    return [];
+  }
+
+  const unloaded: string[] = [];
+  await Promise.all(
+    resident.map(async (r) => {
+      if (!r.name) return;
+      try {
+        const res = await fetchFn(`${params.host}/api/generate`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: r.name,
+            prompt: '',
+            keep_alive: 0,
+            stream: false,
+          }),
+          signal: AbortSignal.timeout(5000),
+        });
+        if (res?.ok) {
+          unloaded.push(r.name);
+          s.loadedModels.delete(r.name);
+          for (const cachedKey of Array.from(s.prewarmedModels)) {
+            if (cachedKey.endsWith(`::${r.name}`)) {
+              s.prewarmedModels.delete(cachedKey);
+            }
+          }
+          if (s.activeModel === r.name) s.activeModel = null;
+          emitModelResidencyEvent({
+            phase: 'unloaded',
+            model: r.name,
+            conversationId: params.conversationId,
+            residentModels: Array.from(s.loadedModels),
+            reason: 'Pipeline ended; released idle model from RAM',
+          });
+        }
+      } catch {
+        // Non-fatal teardown unload
+      }
+    })
+  );
+
+  s.state = s.loadedModels.size > 0 ? 'LOADED' : 'UNLOADED';
+  return unloaded;
 }
 
 export function getModelRuntimeSnapshot(): ModelRuntimeSnapshot {

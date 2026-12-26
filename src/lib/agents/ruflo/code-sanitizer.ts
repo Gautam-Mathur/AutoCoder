@@ -37,26 +37,10 @@ export function sanitizeStageOutput(rawOutput: string, expectedFirstHeader?: str
   return cleaned.trim();
 }
 
-export function sanitizeCoderOutput(raw: string): string {
-  let cleaned = raw.trim();
-  cleaned = cleaned.replace(/^```[a-zA-Z0-9_+.-]*\r?\n?/gm, '').replace(/\r?\n?```\s*$/gm, '');
-  const codeStart = cleaned.search(/^(<[!a-zA-Z\/]|[a-zA-Z_$\/*{]|import |const |let |var |function |class |\/\/|\/\*|#!|\s*<!)/m);
-  if (codeStart > 5) cleaned = cleaned.substring(codeStart);
-  const trailingIdx = cleaned.search(/\n{2,}(?:I hope|This implementation|This code|Note:|The above|Feel free|Let me know)/i);
-  if (trailingIdx > 0) cleaned = cleaned.substring(0, trailingIdx);
-
-  const placeholderPattern = /\/\/\s*\.\.\.?\s*(rest of|existing|unchanged|same as|remaining|previous)/i;
-  if (placeholderPattern.test(cleaned)) {
-    console.warn(`[WARN] Coder output contains lazy placeholder: "${cleaned.match(placeholderPattern)?.[0]}". Content preserved for linter detection.`);
-  }
-
-  return cleaned.trim();
-}
-
 /**
  * Verifies syntax validity using actual language parsers before accepting extracted code.
  */
-export function isParserValid(content: string, ext: string): boolean {
+function isParserValid(content: string, ext: string): boolean {
   if (!content || !content.trim()) return false;
   if (ext === '.json') {
     try {

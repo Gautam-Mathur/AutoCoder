@@ -2,7 +2,7 @@ import { AGENT_DEFS } from '../agents';
 import { getPerformanceConfig } from './perf-config';
 import { markTraceTimestamp, recordTraceMetrics, startExecutionTrace } from './telemetry';
 
-export interface WorkerTaskRequest<T> {
+interface WorkerTaskRequest<T> {
   taskId: string;
   agentName: string;
   conversationId?: string;
@@ -18,7 +18,7 @@ export interface WorkerTaskRequest<T> {
   }) => Promise<T>;
 }
 
-export interface WorkerPoolStatus {
+interface WorkerPoolStatus {
   workerPoolSize: number;
   busyWorkers: number;
   pendingTasks: number;

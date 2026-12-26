@@ -1,5 +1,5 @@
 import { prisma } from '../../../db';
-import { pipelineEvents } from '../pipeline-lifecycle';
+import { pipelineEvents } from '../pipeline-event-bus';
 import { appendPipelineEvent } from '../pipeline-events';
 import {
   isMeetingRoomEnabled,
@@ -705,8 +705,9 @@ export async function getRelevantMeetingContext(params: {
   targetFiles?: string[];
   threadId?: string | null;
   limitMessages?: number;
+  mode?: 'EXECUTION' | 'COLLABORATION';
 }): Promise<string> {
-  const { conversationId, targetFiles = [], threadId, limitMessages = 8 } = params;
+  const { conversationId, targetFiles = [], threadId, limitMessages = 8, mode = 'COLLABORATION' } = params;
 
   const room = params.roomId
     ? await prisma.meetingRoom.findUnique({ where: { id: params.roomId } })
@@ -717,30 +718,40 @@ export async function getRelevantMeetingContext(params: {
 
   if (!room) return '';
 
+  const isExecution = mode === 'EXECUTION';
   const [decisions, openThreads, recentMessages, latestDeliberation] = await Promise.all([
     prisma.meetingDecisionRecord.findMany({
       where: {
         roomId: room.id,
-        status: { in: ['COMMITTED', 'ACCEPTED', 'UNDER_DISCUSSION', 'PROPOSED'] },
+        ...(isExecution
+          ? { status: 'COMMITTED' }
+          : { status: { in: ['COMMITTED', 'ACCEPTED', 'UNDER_DISCUSSION', 'PROPOSED'] } }),
       },
       orderBy: { updatedAt: 'desc' },
       take: 8,
     }),
-    prisma.meetingThread.findMany({
-      where: { roomId: room.id, status: { in: ['OPEN', 'BLOCKED'] } },
-      orderBy: { updatedAt: 'desc' },
-      take: 5,
-    }),
-    prisma.meetingMessage.findMany({
-      where: {
-        roomId: room.id,
-        ...(threadId ? { threadId } : {}),
-      },
-      orderBy: { createdAt: 'desc' },
-      take: 30,
-    }),
+    isExecution
+      ? Promise.resolve([])
+      : prisma.meetingThread.findMany({
+          where: { roomId: room.id, status: { in: ['OPEN', 'BLOCKED'] } },
+          orderBy: { updatedAt: 'desc' },
+          take: 5,
+        }),
+    isExecution
+      ? Promise.resolve([])
+      : prisma.meetingMessage.findMany({
+          where: {
+            roomId: room.id,
+            ...(threadId ? { threadId } : {}),
+          },
+          orderBy: { createdAt: 'desc' },
+          take: 30,
+        }),
     prisma.deliberationState.findFirst({
-      where: { conversationId },
+      where: {
+        conversationId,
+        ...(isExecution ? { status: 'CONCLUDED' } : {}),
+      },
       orderBy: { updatedAt: 'desc' },
     }),
   ]);

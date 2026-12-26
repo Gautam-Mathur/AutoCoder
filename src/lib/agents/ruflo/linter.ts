@@ -1,5 +1,5 @@
 import * as ts from 'typescript';
-import { prisma } from '../../db';
+import { listAllVirtualFileRecords } from './vfs';
 import { normalizeProjectPath } from './workspace-policy';
 
 export interface LintResult {
@@ -49,9 +49,7 @@ export async function runLinter(
   filePath: string
 ): Promise<LintResult> {
   // Pre-load all virtual workspace files for this conversation into memory
-  const virtualFiles = await prisma.virtualFile.findMany({
-    where: { conversationId },
-  });
+  const virtualFiles = await listAllVirtualFileRecords(conversationId);
 
   const fileMap = new Map<string, string>();
   for (const vf of virtualFiles) {

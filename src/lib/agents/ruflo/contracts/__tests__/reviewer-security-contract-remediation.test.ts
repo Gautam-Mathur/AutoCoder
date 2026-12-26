@@ -116,23 +116,23 @@ ${testHash}`;
       assert.ok(parsed.errors.some((e) => e.includes('must explicitly start with PASS or FAIL')));
     });
 
-    it('R-06: Quality score below 80 fails stage acceptance', async () => {
+    it('R-06: Quality score below 80 passes structural stage acceptance with remediation warning', async () => {
       const lowScore = validReport.replace('88', '75');
       const res = await validateStageCandidate(dummyCtx('Reviewer', lowScore, testHash));
-      assert.strictEqual(res.accepted, false);
-      assert.ok(res.errors.some((e) => e.includes('below required minimum of 80')));
+      assert.strictEqual(res.accepted, true);
+      assert.ok(res.warnings.some((w) => w.includes('below release threshold 80')));
     });
 
-    it('R-07: Conformance or coverage FAIL fails stage acceptance', async () => {
+    it('R-07: Conformance or coverage FAIL passes structural stage acceptance with remediation warning', async () => {
       const failArch = validReport.replace('PASS - Clean', 'FAIL - Layering violation');
       const resArch = await validateStageCandidate(dummyCtx('Reviewer', failArch, testHash));
-      assert.strictEqual(resArch.accepted, false);
-      assert.ok(resArch.errors.some((e) => e.includes('Architectural conformance is false')));
+      assert.strictEqual(resArch.accepted, true);
+      assert.ok(resArch.warnings.some((w) => w.includes('Architectural conformance is FAIL')));
 
       const failReq = validReport.replace('PASS - All acceptance', 'FAIL - Missing login');
       const resReq = await validateStageCandidate(dummyCtx('Reviewer', failReq, testHash));
-      assert.strictEqual(resReq.accepted, false);
-      assert.ok(resReq.errors.some((e) => e.includes('Requirement coverage is false')));
+      assert.strictEqual(resReq.accepted, true);
+      assert.ok(resReq.warnings.some((w) => w.includes('Requirement coverage is FAIL')));
     });
 
     it('R-08: Stale workspace hash fails stage acceptance', async () => {

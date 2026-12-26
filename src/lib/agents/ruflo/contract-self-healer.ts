@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { prisma } from '../../db';
+import { findFailedStageExecutionErrors } from './pipeline-state-repo';
 import { StageName } from './contracts/registry';
 import { parseArchitecture } from './architecture-parser';
 import { normalizeProjectPath } from './workspace-policy';
@@ -136,16 +136,7 @@ export async function loadPriorStageFailures(
   stageName: StageName
 ): Promise<string[]> {
   try {
-    const failedExecs = await prisma.stageExecution.findMany({
-      where: {
-        pipelineRunId,
-        stageName,
-        state: 'FAILED',
-        validationErrors: { not: null },
-      },
-      orderBy: { attempt: 'asc' },
-      select: { validationErrors: true },
-    });
+    const failedExecs = await findFailedStageExecutionErrors(pipelineRunId, stageName);
 
     const errors: string[] = [];
     for (const row of failedExecs) {
@@ -205,35 +196,48 @@ function chooseOwningModuleForFile(
 ): string | null {
   if (modules.length === 0) return null;
   const lower = normalizeProjectPath(filePath).toLowerCase();
+  const baseName = lower.split('/').pop() || '';
 
   const scoreModule = (mod: { name: string; ownedFiles: string[] }): number => {
     const nameLower = mod.name.toLowerCase();
     let score = 0;
 
-    if (
+    const isBackendPath =
       lower.includes('/api/') ||
       /(^|\/)route\.(ts|js)$/.test(lower) ||
-      lower.startsWith('server/')
-    ) {
-      if (/api|backend|server|auth|route/.test(nameLower)) score += 10;
-      if (mod.ownedFiles.some((f) => f.toLowerCase().includes('/api/'))) score += 5;
-    } else if (
+      lower.startsWith('server/') ||
+      /^server\.(ts|js|mjs|cjs)$/.test(baseName) ||
+      lower.startsWith('routes/') ||
+      lower.includes('/routes/') ||
+      lower.startsWith('controllers/') ||
+      lower.includes('/controllers/') ||
+      lower.startsWith('models/') ||
+      lower.includes('/models/');
+
+    const isDataPath =
       lower.includes('/lib/') ||
       lower.includes('/db/') ||
       lower.includes('prisma') ||
-      lower.includes('/utils/')
-    ) {
-      if (/data|db|database|access|util|core|lib|auth/.test(nameLower)) score += 10;
-      if (mod.ownedFiles.some((f) => f.toLowerCase().includes('/lib/'))) score += 5;
-    } else if (
+      lower.includes('/utils/') ||
+      /^db\.(ts|js)$/.test(baseName);
+
+    const isFrontendPath =
       lower.endsWith('.css') ||
       lower.endsWith('.scss') ||
       lower.endsWith('.html') ||
       lower.includes('/app/') ||
       lower.includes('/pages/') ||
       lower.includes('/components/') ||
-      lower.includes('/styles/')
-    ) {
+      lower.includes('/styles/') ||
+      /^(index\.html|styles?\.css|script\.js|app\.(tsx|jsx|ts|js))$/.test(baseName);
+
+    if (isBackendPath) {
+      if (/api|backend|server|auth|route|controller|model/.test(nameLower)) score += 10;
+      if (mod.ownedFiles.some((f) => /\/api\/|^server\/|^routes\/|^models\//.test(f.toLowerCase()))) score += 5;
+    } else if (isDataPath) {
+      if (/data|db|database|access|util|core|lib|auth/.test(nameLower)) score += 10;
+      if (mod.ownedFiles.some((f) => f.toLowerCase().includes('/lib/'))) score += 5;
+    } else if (isFrontendPath) {
       if (/frontend|ui|app|shell|view|web|client|style/.test(nameLower)) score += 10;
       if (mod.ownedFiles.some((f) => /\.(tsx|jsx|css|html)$/.test(f.toLowerCase()))) score += 5;
     }
@@ -241,16 +245,22 @@ function chooseOwningModuleForFile(
     return score;
   };
 
-  let best = modules[0];
-  let bestScore = scoreModule(best);
-  for (let i = 1; i < modules.length; i++) {
-    const s = scoreModule(modules[i]);
+  let bestScore = -1;
+  let bestName: string | null = null;
+  let tieCount = 0;
+
+  for (const mod of modules) {
+    const s = scoreModule(mod);
     if (s > bestScore) {
-      best = modules[i];
       bestScore = s;
+      bestName = mod.name;
+      tieCount = 1;
+    } else if (s === bestScore) {
+      tieCount++;
     }
   }
-  return best.name;
+
+  return bestScore > 0 && tieCount === 1 ? bestName : null;
 }
 
 function repairArchitectureDocument(content: string, errors: string[]): { content: string; fixes: string[] } {
@@ -725,6 +735,7 @@ export function attemptDeterministicDocumentRepair(params: {
 export interface SelfHealingThrowLoopParams<T> {
   stageName: StageName;
   maxThrowHealRounds?: number;
+  allowUpstreamArchitectureRevision?: boolean;
   onEvent: (event: any) => void;
   executeStage: (stage: StageName, customDirective?: string) => Promise<T>;
   onStageRevised?: () => Promise<void>;
@@ -759,6 +770,7 @@ export async function executeWithSelfHealingThrowLoop<T>(
   const {
     stageName,
     maxThrowHealRounds = 2,
+    allowUpstreamArchitectureRevision = true,
     onEvent,
     executeStage,
     onStageRevised,
@@ -792,12 +804,34 @@ export async function executeWithSelfHealingThrowLoop<T>(
 
       const allRemembered = thrownMemory.getAllUniqueErrors();
 
+      // Unauthorized blueprint files must be fixed by Blueprinter itself — never silently alter approved Architect output.
+      if (
+        stageName === 'Blueprinter' &&
+        errMessage.includes('UNAUTHORIZED_BLUEPRINT_FILE')
+      ) {
+        onEvent({
+          type: 'AGENT_LOG',
+          agent: 'Blueprinter',
+          message: `🩹 [Self-Heal Throw Loop] Blueprinter introduced unauthorized files (${round + 1}/${maxThrowHealRounds}). Retrying Blueprinter directly with remembered failure...`,
+          data: { errors: allRemembered },
+        });
+
+        customDirective =
+          `[SELF-HEALING UNAUTHORIZED BLUEPRINT FILE RECOVERY — ROUND ${round + 1}/${maxThrowHealRounds}]:\n` +
+          `Your previous blueprint.md declared file(s) outside the approved architecture.md Project Files inventory:\n` +
+          `${allRemembered.map((e) => `- ${e}`).join('\n')}\n` +
+          `Remove every unauthorized "### File:" section and keep ONLY exact files declared in architecture.md.`;
+        continue;
+      }
+
       // Cross-stage self-healing: Blueprinter failed because architecture.md lacks files
       if (
         stageName === 'Blueprinter' &&
-        (errMessage.includes('ARCHITECTURE_REVISION_REQUIRED') ||
-          errMessage.includes('UNAUTHORIZED_BLUEPRINT_FILE'))
+        errMessage.includes('ARCHITECTURE_REVISION_REQUIRED')
       ) {
+        if (!allowUpstreamArchitectureRevision) {
+          throw err;
+        }
         onEvent({
           type: 'AGENT_LOG',
           agent: 'Architect',

@@ -1,4 +1,4 @@
-import { prisma } from '../../../db';
+import { listAllVirtualFileRecords, listProjectVirtualFileRecords } from '../vfs';
 import { createContentHash } from './fingerprints';
 import { isControlPlaneArtifact, normalizeProjectPath } from '../workspace-policy';
 
@@ -22,13 +22,7 @@ export interface SourceEvidenceBundle {
  * Computes a deterministic workspace fingerprint from non-control-plane VirtualFile records.
  */
 export async function computeEvidenceWorkspaceHash(conversationId: string): Promise<string> {
-  const records = await prisma.virtualFile.findMany({
-    where: { conversationId },
-    orderBy: { filePath: 'asc' },
-  });
-  const projectRecords = records.filter(
-    (f) => !isControlPlaneArtifact(normalizeProjectPath(f.filePath))
-  );
+  const projectRecords = await listProjectVirtualFileRecords(conversationId);
   return createContentHash(
     JSON.stringify(
       projectRecords.map((f) => ({
@@ -49,10 +43,7 @@ export async function buildWorkspaceEvidenceBundle(
   authorizedFiles?: Iterable<string>,
   maxExcerptCharsPerFile: number = 4000
 ): Promise<SourceEvidenceBundle> {
-  const records = await prisma.virtualFile.findMany({
-    where: { conversationId },
-    orderBy: { filePath: 'asc' },
-  });
+  const records = await listAllVirtualFileRecords(conversationId);
 
   const authorizedSet = authorizedFiles
     ? new Set(Array.from(authorizedFiles).map((f) => normalizeProjectPath(f)))

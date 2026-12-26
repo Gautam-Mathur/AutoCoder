@@ -39,8 +39,8 @@ import {
   postMeetingMessage,
   proposeDecisionRecord,
   updateDecisionStatus,
-  isMeetingRoomEnabled,
-} from './meeting-room';
+} from './meeting-room/room-service';
+import { isMeetingRoomEnabled } from './meeting-room/config';
 
 const execFileAsync = promisify(execFile);
 

@@ -221,6 +221,14 @@ function mirrorVirtualFileToDisk(conversationId: string, safePath: string, conte
   if (!written) {
     throw new Error(`VFS disk mirror failed for "${safePath}": target path is obstructed.`);
   }
+  if (typeof globalThis !== 'undefined') {
+    import('./project-cleanup')
+      .then(({ registerKnownProjectDir, ensureProjectsDeletionWatcher }) => {
+        registerKnownProjectDir(conversationId);
+        ensureProjectsDeletionWatcher();
+      })
+      .catch(() => {});
+  }
 }
 
 export function safeWriteFileSync(fullPath: string, content: string): boolean {
@@ -810,4 +818,16 @@ export async function deleteAuthorizedProjectFile(params: {
     pipelineRunId,
     stageExecutionId,
   });
+}
+
+export async function listAllVirtualFileRecords(conversationId: string) {
+  return prisma.virtualFile.findMany({
+    where: { conversationId },
+    orderBy: { filePath: 'asc' },
+  });
+}
+
+export async function listProjectVirtualFileRecords(conversationId: string) {
+  const records = await listAllVirtualFileRecords(conversationId);
+  return records.filter((f) => !isControlPlaneArtifact(normalizeProjectPath(f.filePath)));
 }

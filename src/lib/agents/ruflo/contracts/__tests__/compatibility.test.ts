@@ -2,7 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert';
 import { assertArtifactCompatibility, checkArtifactCompatibility, verifyArtifactConsumable } from '../compatibility';
 import { getExpectedContractName, getExpectedContractVersion, commitAcceptedArtifact } from '../../artifact-store';
-import { getTargetLanguagePolicy } from '../../orchestrator';
+import { getTargetLanguagePolicy } from '../../coder-context';
 import { extractRepairPlanFromDebuggerOutput, normalizeFailures } from '../../repair-coordinator';
 
 describe('Contract Compatibility', () => {
