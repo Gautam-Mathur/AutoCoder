@@ -893,6 +893,26 @@ export async function executeContractStage(params: ExecuteContractStageParams) {
         validationResult.errors = Array.from(new Set([...validationResult.errors]));
       }
 
+      if (validationResult.semanticAcceptance) {
+        const sem = validationResult.semanticAcceptance;
+        appendPipelineEvent({
+          conversationId,
+          pipelineRunId,
+          eventType: 'RAID_ACCEPTANCE_EVALUATED',
+          stageName,
+          payload: {
+            stageName,
+            attempt,
+            status: sem.status,
+            assumptionsCount: sem.assumptions.length,
+            assumptions: sem.assumptions.slice(0, 5).map((a: { text: string }) => a.text),
+            unresolvedQuestionsCount: sem.unresolvedQuestions.length,
+            unresolvedQuestions: sem.unresolvedQuestions.slice(0, 5),
+            evidenceRefsCount: sem.evidenceRefs.length,
+          },
+        }).catch(() => {});
+      }
+
       const changedSections = previousCandidateContent
         ? computeChangedSections(previousCandidateContent, candidateContent)
         : undefined;

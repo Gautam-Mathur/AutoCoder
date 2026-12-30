@@ -3,9 +3,7 @@ import path from 'path';
 import { prisma } from '../../db';
 import { deleteConversationMemoryDir, resolveMemoryRootDir } from './memory-storage';
 import { invalidateSsdCacheEntries } from './cache/ssd-cache-manager';
-import { invalidateAllContextCache } from './runtime/context-engine';
-import { invalidateContextLayers } from './context/context-cache';
-import { invalidateContinuityBySource } from './continuity/agent-continuity';
+import { emitProjectPurged } from './project-cleanup-hooks';
 
 const VALID_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
 
@@ -103,16 +101,7 @@ export async function purgeConversationArtifactsAndCaches(
   }
 
   // 1. Purge all RAM context & continuity caches immediately
-  let clearedRamCacheEntries = 0;
-  try {
-    clearedRamCacheEntries += invalidateAllContextCache(conversationId);
-  } catch {}
-  try {
-    clearedRamCacheEntries += invalidateContextLayers({ conversationId });
-  } catch {}
-  try {
-    clearedRamCacheEntries += invalidateContinuityBySource({ conversationId });
-  } catch {}
+  const clearedRamCacheEntries = emitProjectPurged(conversationId);
 
   // 2. Purge SSD agent memory dir + in-memory SSD index cache + _ssd_cache entries
   let deletedMemoryDir = false;
@@ -274,11 +263,7 @@ export async function reconcileOrphanedProjectsAndCaches(options?: {
   }
 
   for (const id of orphanIds) {
-    try {
-      invalidateAllContextCache(id);
-      invalidateContextLayers({ conversationId: id });
-      invalidateContinuityBySource({ conversationId: id });
-    } catch {}
+    emitProjectPurged(id);
   }
 
   return {

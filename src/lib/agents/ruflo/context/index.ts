@@ -3,4 +3,8 @@ export * from './context-cache';
 export * from './context-integrity-gate';
 export * from './context-token-budget';
 export * from './prompt-prefix-cache';
+export * from './prompting/types';
+export * from './prompting/guardrails';
+export * from './prompting/guidelines';
+export * from './prompting/composer';
 export * from '../continuity/agent-continuity';

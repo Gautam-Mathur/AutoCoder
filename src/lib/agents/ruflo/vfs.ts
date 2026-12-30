@@ -10,6 +10,7 @@ import {
   computeFileSetHash,
   loadAuthorizedFileSet,
   normalizeProjectPath,
+  tryAutoGrantIntraModuleHelper,
 } from './workspace-policy';
 
 export { loadAuthorizedFileSet };
@@ -22,6 +23,8 @@ export interface FileMutationAuth {
   allowControlPlane?: boolean;
   authorizedFileSet?: AuthorizedFileSet;
   allowedMutationPaths?: string[];
+  allowTierAHelperGrant?: boolean;
+  activeOwnerModule?: string;
 }
 
 export function assertValidConversationId(conversationId: string): void {
@@ -160,6 +163,23 @@ export async function assertAuthorizedFileMutation(
   const effectiveSet = auth.isSetupOperation ? authorizedLower : coderAuthorizedLower;
 
   if (!effectiveSet.has(lowerPath)) {
+    if (
+      auth.allowTierAHelperGrant &&
+      operation !== 'delete' &&
+      !auth.isSetupOperation
+    ) {
+      const grant = tryAutoGrantIntraModuleHelper({
+        conversationId,
+        pipelineRunId: auth.pipelineRunId,
+        stageName: stageExec.stageName,
+        requestedPath: normPath,
+        authorizedFileSet: authorized,
+        activeOwnerModule: auth.activeOwnerModule,
+      });
+      if (grant.granted) {
+        return;
+      }
+    }
     throw new Error(
       `Authorization Exception: File "${normPath}" is not in approved blueprint authorized file set for pipeline run "${auth.pipelineRunId}".`
     );

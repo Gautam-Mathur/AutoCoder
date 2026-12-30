@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { verifyConversationOwnership } from '@/lib/auth';
+import { getTierAGrantAuditLog } from '@/lib/agents/ruflo/workspace-policy';
 
 export const dynamic = 'force-dynamic';
 
@@ -115,12 +116,102 @@ export async function GET(
       count: frequencyMap[name],
     }));
 
+    const [raidEvents, latestRun, allPipelineEvents] = await Promise.all([
+      prisma.pipelineEvent
+        .findMany({
+          where: {
+            conversationId: id,
+            eventType: { in: ['RAID_PROMPT_COMPOSED', 'RAID_ACCEPTANCE_EVALUATED'] },
+          },
+          orderBy: { createdAt: 'desc' },
+          take: 50,
+        })
+        .catch(() => []),
+      prisma.pipelineRun
+        .findFirst({
+          where: { conversationId: id },
+          orderBy: { createdAt: 'desc' },
+          select: { id: true, state: true, currentStage: true, attempt: true, updatedAt: true },
+        })
+        .catch(() => null),
+      prisma.pipelineEvent
+        .findMany({
+          where: {
+            conversationId: id,
+            eventType: { not: 'AGENT_STREAM_PROGRESS' },
+          },
+          orderBy: { createdAt: 'desc' },
+          take: 80,
+        })
+        .catch(() => []),
+    ]);
+
+    const stageExecutions = latestRun
+      ? await prisma.stageExecution
+          .findMany({
+            where: { pipelineRunId: latestRun.id },
+            orderBy: { startedAt: 'asc' },
+            select: {
+              id: true,
+              stageName: true,
+              attempt: true,
+              state: true,
+              startedAt: true,
+              completedAt: true,
+            },
+          })
+          .catch(() => [])
+      : [];
+
+    const parsePayload = (raw: string | null | undefined) => {
+      try {
+        return raw ? JSON.parse(raw) : {};
+      } catch {
+        return {};
+      }
+    };
+
+    const promptEvents = raidEvents
+      .filter((e) => e.eventType === 'RAID_PROMPT_COMPOSED')
+      .map((e) => ({
+        id: e.id,
+        stageName: e.stageName,
+        createdAt: e.createdAt,
+        ...parsePayload(e.payload),
+      }));
+
+    const acceptanceEvents = raidEvents
+      .filter((e) => e.eventType === 'RAID_ACCEPTANCE_EVALUATED')
+      .map((e) => ({
+        id: e.id,
+        stageName: e.stageName,
+        createdAt: e.createdAt,
+        ...parsePayload(e.payload),
+      }));
+
+    const scopeGrants = latestRun ? getTierAGrantAuditLog(id, latestRun.id) : [];
+
     return NextResponse.json({
       totalTokens,
       avgLatency,
       tokenUsage,
       latencyHistory,
       toolFrequency,
+      activeRun: latestRun,
+      stageExecutions,
+      pipelineEvents: allPipelineEvents.map((e) => ({
+        id: e.id,
+        sequence: e.sequence,
+        eventType: e.eventType,
+        stageName: e.stageName,
+        payload: parsePayload(e.payload),
+        createdAt: e.createdAt,
+      })),
+      raidPlus: {
+        promptEvents,
+        acceptanceEvents,
+        scopeGrants,
+      },
     });
   } catch (err: any) {
     return NextResponse.json({ error: err.message }, { status: 500 });

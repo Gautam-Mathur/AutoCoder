@@ -9,11 +9,16 @@ import * as Tester from './registry/Tester';
 import * as Debugger from './registry/Debugger';
 import * as Security from './registry/Security';
 import * as Reviewer from './registry/Reviewer';
+import type { AutonomyTier } from './context/prompting/types';
 
 export type ModelTier = '7B' | '14B' | '30B' | null;
 
 export interface AgentDef {
   name: string;
+  role: string;
+  specialization: string;
+  autonomyTier: AutonomyTier;
+  roleBoundaries: string[];
   temperature: number;
   maxTokens: number;
   systemPrompt: string;
@@ -54,15 +59,103 @@ export function resolveStageTools(
 }
 
 export const AGENT_DEFS: Record<string, AgentDef> = {
-  Queen:       { ...Queen, tools: resolveStageTools('Queen', (Queen as { allowedTools?: string[] }).allowedTools, { readOnly: true }), modelTier: '7B' },
-  Planner:     { ...Planner, tools: resolveStageTools('Planner', (Planner as { allowedTools?: string[] }).allowedTools, { readOnly: true }), modelTier: '7B' },
-  Architect:   { ...Architect, tools: resolveStageTools('Architect', (Architect as { allowedTools?: string[] }).allowedTools, { readOnly: true }), modelTier: '14B' },
-  System:      { ...System, tools: resolveStageTools('System', (System as { allowedTools?: string[] }).allowedTools, { readOnly: true }), modelTier: '14B' },
-  Designer:    { ...Designer, tools: resolveStageTools('Designer', (Designer as { allowedTools?: string[] }).allowedTools, { readOnly: true }), modelTier: '14B' },
-  Blueprinter: { ...Blueprinter, tools: resolveStageTools('Blueprinter', (Blueprinter as { allowedTools?: string[] }).allowedTools, { readOnly: true }), modelTier: '14B' },
-  Coder:       { ...Coder, tools: resolveStageTools('Coder', Coder.allowedTools), modelTier: '30B' },
-  Tester:      { ...Tester, tools: resolveStageTools('Tester', Tester.allowedTools, { deterministic: true }), modelTier: null },
-  Debugger:    { ...Debugger, tools: resolveStageTools('Debugger', Debugger.allowedTools), modelTier: '14B' },
-  Security:    { ...Security, tools: resolveStageTools('Security', Security.allowedTools, { readOnly: true }), modelTier: '7B' },
-  Reviewer:    { ...Reviewer, tools: resolveStageTools('Reviewer', Reviewer.allowedTools, { readOnly: true }), modelTier: '7B' },
+  Queen: {
+    ...Queen,
+    role: 'Technical Program Lead',
+    specialization: 'Scope definition, constraints, risk assessment, and objective alignment',
+    autonomyTier: 'scaffolded_7b',
+    roleBoundaries: ['Owns plan.md', 'Moderates Meeting Room disputes', 'Does NOT design schemas or write code'],
+    tools: resolveStageTools('Queen', (Queen as { allowedTools?: string[] }).allowedTools, { readOnly: true }),
+    modelTier: '7B',
+  },
+  Planner: {
+    ...Planner,
+    role: 'Product & Requirements Analyst',
+    specialization: 'Feature decomposition, functional requirements, and acceptance criteria',
+    autonomyTier: 'scaffolded_7b',
+    roleBoundaries: ['Owns requirements.md', 'Defines testable FR-* specs', 'Does NOT prescribe unrequested compliance mandates'],
+    tools: resolveStageTools('Planner', (Planner as { allowedTools?: string[] }).allowedTools, { readOnly: true }),
+    modelTier: '7B',
+  },
+  Architect: {
+    ...Architect,
+    role: 'Systems Architect',
+    specialization: 'System topology, module ownership, dependency graph, and tech stack boundaries',
+    autonomyTier: 'balanced_14b',
+    roleBoundaries: ['Owns architecture.md', 'Defines Project Files and exclusive Module ownership'],
+    tools: resolveStageTools('Architect', (Architect as { allowedTools?: string[] }).allowedTools, { readOnly: true }),
+    modelTier: '14B',
+  },
+  System: {
+    ...System,
+    role: 'Backend & Database Engineer',
+    specialization: 'Database schemas, API contracts, data access, and authentication flows',
+    autonomyTier: 'balanced_14b',
+    roleBoundaries: ['Owns backend_spec.md', 'Aligns routes and models to approved architecture files'],
+    tools: resolveStageTools('System', (System as { allowedTools?: string[] }).allowedTools, { readOnly: true }),
+    modelTier: '14B',
+  },
+  Designer: {
+    ...Designer,
+    role: 'UI/UX & Frontend Architect',
+    specialization: 'Component hierarchy, design tokens, layout flows, and user interactions',
+    autonomyTier: 'balanced_14b',
+    roleBoundaries: ['Owns ui_spec.md', 'Maps UI features without inventing backend contracts'],
+    tools: resolveStageTools('Designer', (Designer as { allowedTools?: string[] }).allowedTools, { readOnly: true }),
+    modelTier: '14B',
+  },
+  Blueprinter: {
+    ...Blueprinter,
+    role: 'Specification Blueprint Engineer',
+    specialization: 'File-level dependency mapping, interface signatures, and build ordering',
+    autonomyTier: 'balanced_14b',
+    roleBoundaries: ['Owns blueprint.md', 'Maps only files declared in approved architecture.md'],
+    tools: resolveStageTools('Blueprinter', (Blueprinter as { allowedTools?: string[] }).allowedTools, { readOnly: true }),
+    modelTier: '14B',
+  },
+  Coder: {
+    ...Coder,
+    role: 'Full-Stack Implementation Engineer',
+    specialization: 'Source code synthesis, module implementation, and shared workspace authoring',
+    autonomyTier: 'autonomous_30b',
+    roleBoundaries: ['Implements authorized workspace source files', 'Never mutates control-plane markdown artifacts'],
+    tools: resolveStageTools('Coder', Coder.allowedTools),
+    modelTier: '30B',
+  },
+  Tester: {
+    ...Tester,
+    role: 'Verification & QA Engineer',
+    specialization: 'Static checks, build verification, DOM/Prisma/API validation, and runtime tests',
+    autonomyTier: 'deterministic',
+    roleBoundaries: ['Deterministic verifier owning VerificationRun', 'No LLM generation'],
+    tools: resolveStageTools('Tester', Tester.allowedTools, { deterministic: true }),
+    modelTier: null,
+  },
+  Debugger: {
+    ...Debugger,
+    role: 'Surgical Debugging Specialist',
+    specialization: 'Root-cause diagnostics, surgical patch diffs, and regression resolution',
+    autonomyTier: 'balanced_14b',
+    roleBoundaries: ['Diagnoses failures and repairs failing source files minimally', 'Tester VerificationRun remains pass authority'],
+    tools: resolveStageTools('Debugger', Debugger.allowedTools),
+    modelTier: '14B',
+  },
+  Security: {
+    ...Security,
+    role: 'Application Security Auditor',
+    specialization: 'Vulnerability analysis, auth/DOM safety, secret hygiene, and gate compliance',
+    autonomyTier: 'scaffolded_7b',
+    roleBoundaries: ['Read-only security audit', 'Must reflect deterministic SecurityGate blocking findings'],
+    tools: resolveStageTools('Security', Security.allowedTools, { readOnly: true }),
+    modelTier: '7B',
+  },
+  Reviewer: {
+    ...Reviewer,
+    role: 'Principal Code Reviewer',
+    specialization: 'Architectural conformance, requirement coverage, and code quality review',
+    autonomyTier: 'scaffolded_7b',
+    roleBoundaries: ['Read-only conformance review', 'Never takes over implementation ownership'],
+    tools: resolveStageTools('Reviewer', Reviewer.allowedTools, { readOnly: true }),
+    modelTier: '7B',
+  },
 };

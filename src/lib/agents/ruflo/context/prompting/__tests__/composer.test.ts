@@ -1,0 +1,39 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { composeRaidPrompt } from '../composer';
+import { selectTaskGuidelines } from '../guidelines';
+
+describe('RAID+ Composer Architecture', () => {
+  it('separates Role + Guardrails + Core Guidelines into systemPrompt and Action + Task Guidelines + Provenance Data into userPrompt', () => {
+    const result = composeRaidPrompt({
+      agentName: 'Coder',
+      mode: 'EXECUTION',
+      role: 'Full-Stack Implementation Engineer',
+      specialization: 'Source code synthesis',
+      roleBoundaries: ['Implements workspace files'],
+      autonomyTier: 'autonomous_30b',
+      action: 'Implement src/utils/math.js',
+      taskGuidelines: selectTaskGuidelines({
+        agentName: 'Coder',
+        mode: 'EXECUTION',
+        targetFile: 'src/utils/math.js',
+        attempt: 1,
+      }),
+      provenanceSections: [
+        { label: 'REQUIREMENTS', tier: 'USER_REQUIREMENT', content: 'FR-001: Provide sum helper.' },
+        { label: 'DEFAULTS', tier: 'AGENT_ASSUMPTION', content: 'Use ESM exports.' },
+      ],
+    });
+
+    assert.ok(result.systemPrompt.includes('[R — ROLE]\nYou are Coder'));
+    assert.ok(result.systemPrompt.includes('[I — MANDATORY GUARDRAILS]'));
+    assert.ok(result.systemPrompt.includes('[I — CORE MODE GUIDELINES (EXECUTION)]'));
+    assert.strictEqual(result.systemPrompt.includes('src/utils/math.js'), false);
+
+    assert.ok(result.userPrompt.includes('=== [A] ACTION ===\nImplement src/utils/math.js'));
+    assert.ok(result.userPrompt.includes('=== [I] TASK GUIDELINES ==='));
+    assert.ok(result.userPrompt.includes('JavaScript Syntax Rule'));
+    assert.ok(result.userPrompt.includes('=== REQUIREMENTS [USER_REQUIREMENT | IMMUTABLE] ==='));
+    assert.ok(result.userPrompt.includes('=== DEFAULTS [AGENT_ASSUMPTION | OVERRIDABLE] ==='));
+  });
+});

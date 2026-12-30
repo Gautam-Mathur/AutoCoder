@@ -63,22 +63,72 @@ export function assertArtifactCompatibility(params: {
   }
 }
 
+export interface InputPolicyCheckResult {
+  compatible: boolean;
+  errors: string[];
+  warnings: string[];
+  fallbacksUsed: string[];
+}
+
+export function checkInputPolicyCompatibility(params: {
+  stageName: string;
+  requiredInputs: StageInputArtifact[];
+  resolvedInputs: Record<string, { contractName: string; contractVersion: string; status?: string; dependencyFingerprint?: string }>;
+}): InputPolicyCheckResult {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const fallbacksUsed: string[] = [];
+
+  for (const req of params.requiredInputs) {
+    const resolved = params.resolvedInputs[req.name];
+    const missingBehaviour = req.missingBehaviour || 'BLOCK';
+
+    if (!resolved) {
+      if (missingBehaviour === 'BLOCK') {
+        errors.push(
+          `CONTRACT INPUT ERROR: Required input artifact ${req.name} (${req.contract}) is missing for stage ${params.stageName}`
+        );
+      } else if (missingBehaviour === 'USE_FALLBACK') {
+        fallbacksUsed.push(req.name);
+        warnings.push(
+          `[AGENT_ASSUMPTION | OVERRIDABLE] Conditional input ${req.name} (${req.contract}) missing for ${params.stageName}; using fallback workspace/architecture context.`
+        );
+      } else {
+        warnings.push(
+          `[AGENT_ASSUMPTION | OVERRIDABLE] Optional input ${req.name} (${req.contract}) omitted for ${params.stageName}; proceeding with explicit assumption if needed.`
+        );
+      }
+      continue;
+    }
+
+    if (resolved.contractName !== req.contract) {
+      errors.push(
+        `CONTRACT INPUT ERROR: Contract mismatch for ${req.name} in stage ${params.stageName}. Expected ${req.contract}, got ${resolved.contractName}`
+      );
+    }
+    if (compareVersions(resolved.contractVersion, req.minVersion) < 0) {
+      errors.push(
+        `CONTRACT INPUT ERROR: Version mismatch for ${req.name} in stage ${params.stageName}. Required >= ${req.minVersion}, got ${resolved.contractVersion}`
+      );
+    }
+  }
+
+  return {
+    compatible: errors.length === 0,
+    errors,
+    warnings,
+    fallbacksUsed,
+  };
+}
+
 export function assertInputCompatibility(params: {
   stageName: string;
   requiredInputs: StageInputArtifact[];
   resolvedInputs: Record<string, { contractName: string; contractVersion: string; status?: string; dependencyFingerprint?: string }>;
 }): void {
-  for (const req of params.requiredInputs) {
-    const resolved = params.resolvedInputs[req.name];
-    if (!resolved) {
-      throw new Error(`CONTRACT INPUT ERROR: Required input artifact ${req.name} (${req.contract}) is missing for stage ${params.stageName}`);
-    }
-    if (resolved.contractName !== req.contract) {
-      throw new Error(`CONTRACT INPUT ERROR: Contract mismatch for ${req.name} in stage ${params.stageName}. Expected ${req.contract}, got ${resolved.contractName}`);
-    }
-    if (compareVersions(resolved.contractVersion, req.minVersion) < 0) {
-      throw new Error(`CONTRACT INPUT ERROR: Version mismatch for ${req.name} in stage ${params.stageName}. Required >= ${req.minVersion}, got ${resolved.contractVersion}`);
-    }
+  const result = checkInputPolicyCompatibility(params);
+  if (!result.compatible) {
+    throw new Error(result.errors[0]);
   }
 }
 

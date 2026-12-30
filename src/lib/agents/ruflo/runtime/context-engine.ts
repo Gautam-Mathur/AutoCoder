@@ -6,6 +6,7 @@ import { extractMdSection } from '../markdown-utils';
 import { getPerformanceConfig } from './perf-config';
 import { markTraceTimestamp, recordCacheEvent, recordTraceMetrics } from './telemetry';
 import { getPrecompiledSystemPrompt } from '../context/prompt-prefix-cache';
+import { registerProjectPurgeListener } from '../project-cleanup-hooks';
 
 export { getPrecompiledSystemPrompt };
 
@@ -382,6 +383,10 @@ export function invalidateAllContextCache(conversationId?: string): number {
   }
   return evicted;
 }
+
+registerProjectPurgeListener('legacy-context-engine', (conversationId) =>
+  invalidateAllContextCache(conversationId)
+);
 
 /**
  * Section 4.3: Layer 3 Context-on-Demand resolver.

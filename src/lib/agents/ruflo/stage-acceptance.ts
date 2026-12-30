@@ -22,10 +22,16 @@ import { parseSecurityOutput } from './contracts/schemas/security';
 import { parseReviewerOutput } from './contracts/schemas/reviewer';
 import { parseDebuggerOutput } from './contracts/schemas/debugger';
 import { WorkspaceManifest } from './contracts/schemas/coder';
+import {
+  evaluateSemanticAcceptance,
+  normalizeMarkdownSectionAliases,
+  type SemanticAcceptanceResult,
+} from './contracts/semi-structured';
 import { validateSecurityGate } from './security-gate';
 import * as parse5 from 'parse5';
 
 export { extractRequiredSection };
+export type { SemanticAcceptanceResult };
 
 export interface StageCandidate {
   stage: string;
@@ -41,6 +47,7 @@ export interface AcceptanceResult<T = unknown> {
   artifact?: T;
   errors: string[];
   warnings: string[];
+  semantic?: SemanticAcceptanceResult;
 }
 
 export interface StageAcceptanceContext {
@@ -638,40 +645,74 @@ function validateReviewer(content: string, ctx?: StageAcceptanceContext): Accept
 export async function validateStageCandidate(
   ctx: StageAcceptanceContext
 ): Promise<AcceptanceResult> {
-  const content = ctx.candidate.content.trim();
+  const rawContent = ctx.candidate.content.trim();
 
-  if (!content) {
+  if (!rawContent) {
+    const emptyErrors = [`Candidate content for stage '${ctx.candidate.stage}' is empty.`];
     return {
       accepted: false,
-      errors: [`Candidate content for stage '${ctx.candidate.stage}' is empty.`],
+      errors: emptyErrors,
       warnings: [],
+      semantic: evaluateSemanticAcceptance({
+        stageName: ctx.candidate.stage,
+        content: rawContent,
+        accepted: false,
+        errors: emptyErrors,
+        warnings: [],
+      }),
     };
   }
 
+  const content = normalizeMarkdownSectionAliases(ctx.candidate.stage, rawContent);
+
+  let result: AcceptanceResult;
   switch (ctx.candidate.stage) {
     case 'Queen':
-      return validateQueen(content);
+      result = validateQueen(content);
+      break;
     case 'Planner':
-      return validatePlanner(content);
+      result = validatePlanner(content);
+      break;
     case 'Architect':
-      return validateArchitect(content, ctx);
+      result = validateArchitect(content, ctx);
+      break;
     case 'System':
-      return validateSystem(content, ctx);
+      result = validateSystem(content, ctx);
+      break;
     case 'Designer':
-      return validateDesigner(content, ctx);
+      result = validateDesigner(content, ctx);
+      break;
     case 'Blueprinter':
-      return validateBlueprinter(content, ctx);
+      result = validateBlueprinter(content, ctx);
+      break;
     case 'Coder':
-      return validateCoder(content, ctx);
+      result = validateCoder(content, ctx);
+      break;
     case 'Tester':
-      return validateTester(content, ctx);
+      result = validateTester(content, ctx);
+      break;
     case 'Debugger':
-      return validateDebugger(content, ctx);
+      result = validateDebugger(content, ctx);
+      break;
     case 'Security':
-      return validateSecurity(content, ctx);
+      result = validateSecurity(content, ctx);
+      break;
     case 'Reviewer':
-      return validateReviewer(content, ctx);
+      result = validateReviewer(content, ctx);
+      break;
     default:
-      return { accepted: true, errors: [], warnings: [] };
+      result = { accepted: true, errors: [], warnings: [] };
+      break;
   }
+
+  return {
+    ...result,
+    semantic: evaluateSemanticAcceptance({
+      stageName: ctx.candidate.stage,
+      content,
+      accepted: result.accepted,
+      errors: result.errors,
+      warnings: result.warnings,
+    }),
+  };
 }

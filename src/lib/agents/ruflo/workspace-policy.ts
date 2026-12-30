@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import * as path from 'path';
 import {
   CanonicalArchitecture,
   parseCanonicalArchitecture,
@@ -9,6 +10,7 @@ import {
 } from './architecture-file-policy';
 import { WorkspaceManifest } from './contracts/schemas/coder';
 import { resolveModule } from './module-resolver';
+import { registerProjectPurgeListener } from './project-cleanup-hooks';
 
 export type WorkspaceFileClass = 'project' | 'pipeline-artifact';
 
@@ -520,6 +522,294 @@ export function extractEmbeddedWorkspaceHash(stageName: string, content: string)
   return null;
 }
 
+export const MAX_TIER_A_GRANTS_PER_RUN = 5;
+
+export interface ScopeGrantAuditEntry {
+  tier: 'TIER_A_INTRA_MODULE_HELPER' | 'TIER_B_ESCALATION_REQUIRED';
+  conversationId: string;
+  pipelineRunId: string;
+  stageName: string;
+  requestedPath: string;
+  ownerModule: string | null;
+  granted: boolean;
+  reason: string;
+  escalationType?:
+    | 'CROSS_MODULE'
+    | 'CONFIG_OR_DEPENDENCY'
+    | 'API_OR_SCHEMA'
+    | 'CONTROL_PLANE'
+    | 'GRANT_CAP_EXCEEDED'
+    | 'UNOWNED_PREFIX';
+  timestamp: string;
+}
+
+const GENERIC_ROOT_DIRS = new Set([
+  '.',
+  '',
+  'src',
+  'app',
+  'lib',
+  'components',
+  'pages',
+  'utils',
+  'server',
+  'client',
+]);
+
+const PROTECTED_PATH_REGEX =
+  /^(?:src\/)?(?:app\/api|pages\/api|api|routes?|prisma|db|schema|auth|middleware)\//i;
+const PROTECTED_FILE_REGEX = /(?:^|\/)(?:route|middleware|schema)\.[a-z0-9]+$/i;
+
+const globalScopeGrantStore = global as unknown as {
+  __autocoderScopeGrants?: Map<string, ScopeGrantAuditEntry[]>;
+  __autocoderScopeGrantPurgeHook?: boolean;
+};
+
+function getGrantStore(): Map<string, ScopeGrantAuditEntry[]> {
+  if (!globalScopeGrantStore.__autocoderScopeGrants) {
+    globalScopeGrantStore.__autocoderScopeGrants = new Map();
+  }
+  if (!globalScopeGrantStore.__autocoderScopeGrantPurgeHook) {
+    globalScopeGrantStore.__autocoderScopeGrantPurgeHook = true;
+    registerProjectPurgeListener('workspace-policy-scope-grants', (conversationId) => {
+      let removed = 0;
+      for (const k of Array.from(getGrantStore().keys())) {
+        if (k.startsWith(`${conversationId}::`)) {
+          if (getGrantStore().delete(k)) removed++;
+        }
+      }
+      return removed;
+    });
+  }
+  return globalScopeGrantStore.__autocoderScopeGrants;
+}
+
+export function getTierAGrantAuditLog(
+  conversationId: string,
+  pipelineRunId: string
+): ScopeGrantAuditEntry[] {
+  return [...(getGrantStore().get(`${conversationId}::${pipelineRunId}`) || [])];
+}
+
+export function clearTierAGrantAuditLog(): void {
+  getGrantStore().clear();
+}
+
+function applyGrantedHelpersToFileSet(
+  authorizedFileSet: AuthorizedFileSet,
+  conversationId: string,
+  pipelineRunId: string
+): AuthorizedFileSet {
+  const entries = getGrantStore().get(`${conversationId}::${pipelineRunId}`) || [];
+  const granted = entries.filter((e) => e.granted);
+  if (granted.length === 0) return authorizedFileSet;
+
+  const authorizedFiles = new Set(authorizedFileSet.authorizedFiles);
+  const coderAuthorizedFiles = new Set(
+    authorizedFileSet.coderAuthorizedFiles || authorizedFileSet.authorizedFiles
+  );
+  const requiredProjectFiles = new Set(
+    authorizedFileSet.requiredProjectFiles || authorizedFileSet.authorizedFiles
+  );
+  const ownerByFile = { ...authorizedFileSet.ownerByFile };
+
+  for (const item of granted) {
+    authorizedFiles.add(item.requestedPath);
+    coderAuthorizedFiles.add(item.requestedPath);
+    requiredProjectFiles.add(item.requestedPath);
+    if (item.ownerModule) {
+      ownerByFile[item.requestedPath] = item.ownerModule;
+    }
+  }
+
+  return {
+    ...authorizedFileSet,
+    authorizedFiles: Array.from(authorizedFiles).sort(),
+    coderAuthorizedFiles: Array.from(coderAuthorizedFiles).sort(),
+    requiredProjectFiles: Array.from(requiredProjectFiles).sort(),
+    ownerByFile,
+  };
+}
+
+/**
+ * Two-tier controlled scope expansion (Phase 6):
+ * - Tier A: Bounded intra-module private helper grant inside an already-owned module directory
+ *   ('implementation' files only; never config/schema/API/auth/control-plane; capped per run; audited).
+ * - Tier B: Cross-module files, new dependencies, API routes, DB schemas, auth boundaries, or
+ *   control-plane paths fail closed for explicit architectural escalation.
+ */
+export function tryAutoGrantIntraModuleHelper(params: {
+  conversationId: string;
+  pipelineRunId: string;
+  stageName: string;
+  requestedPath: string;
+  authorizedFileSet: AuthorizedFileSet;
+  activeOwnerModule?: string;
+  maxGrantsPerRun?: number;
+}): {
+  granted: boolean;
+  tier: 'TIER_A_INTRA_MODULE_HELPER' | 'TIER_B_ESCALATION_REQUIRED';
+  ownerModule: string | null;
+  reason: string;
+  escalationType?: ScopeGrantAuditEntry['escalationType'];
+} {
+  const normPath = normalizeProjectPath(params.requestedPath);
+  const key = `${params.conversationId}::${params.pipelineRunId}`;
+  const store = getGrantStore();
+  const existingLog = store.get(key) || [];
+  const grantedEntries = existingLog.filter((e) => e.granted);
+
+  const recordOutcome = (
+    outcome: Omit<ScopeGrantAuditEntry, 'conversationId' | 'pipelineRunId' | 'stageName' | 'requestedPath' | 'timestamp'>
+  ) => {
+    const entry: ScopeGrantAuditEntry = {
+      ...outcome,
+      conversationId: params.conversationId,
+      pipelineRunId: params.pipelineRunId,
+      stageName: params.stageName,
+      requestedPath: normPath,
+      timestamp: new Date().toISOString(),
+    };
+    store.set(key, [...existingLog, entry]);
+    return {
+      granted: outcome.granted,
+      tier: outcome.tier,
+      ownerModule: outcome.ownerModule,
+      reason: outcome.reason,
+      escalationType: outcome.escalationType,
+    };
+  };
+
+  if (isControlPlaneArtifact(normPath)) {
+    return recordOutcome({
+      tier: 'TIER_B_ESCALATION_REQUIRED',
+      ownerModule: null,
+      granted: false,
+      escalationType: 'CONTROL_PLANE',
+      reason: `Control-plane artifact "${normPath}" cannot be auto-granted.`,
+    });
+  }
+
+  const fileClass = classifyArchitectureFile(normPath);
+  if (
+    fileClass === 'schema' ||
+    PROTECTED_PATH_REGEX.test(normPath) ||
+    PROTECTED_FILE_REGEX.test(normPath)
+  ) {
+    return recordOutcome({
+      tier: 'TIER_B_ESCALATION_REQUIRED',
+      ownerModule: null,
+      granted: false,
+      escalationType: 'API_OR_SCHEMA',
+      reason: `Protected API/route/auth/schema path "${normPath}" requires Tier B architectural escalation.`,
+    });
+  }
+
+  if (fileClass !== 'implementation') {
+    return recordOutcome({
+      tier: 'TIER_B_ESCALATION_REQUIRED',
+      ownerModule: null,
+      granted: false,
+      escalationType: 'CONFIG_OR_DEPENDENCY',
+      reason: `File "${normPath}" is classified as "${fileClass}" (only "implementation" helpers qualify for Tier A auto-grant).`,
+    });
+  }
+
+  const parentDir = path.posix.dirname(normPath);
+  if (GENERIC_ROOT_DIRS.has(parentDir.toLowerCase())) {
+    return recordOutcome({
+      tier: 'TIER_B_ESCALATION_REQUIRED',
+      ownerModule: null,
+      granted: false,
+      escalationType: 'UNOWNED_PREFIX',
+      reason: `Directory "${parentDir}" is not a dedicated module subdirectory; cannot auto-grant "${normPath}".`,
+    });
+  }
+
+  const prefix = `${parentDir.toLowerCase()}/`;
+  const matchingOwners = new Set<string>();
+  for (const [ownedPath, ownerModule] of Object.entries(params.authorizedFileSet.ownerByFile || {})) {
+    const normOwned = normalizeProjectPath(ownedPath).toLowerCase();
+    if (normOwned.startsWith(prefix) && ownerModule && ownerModule.trim()) {
+      matchingOwners.add(ownerModule.trim());
+    }
+  }
+
+  if (matchingOwners.size === 0) {
+    return recordOutcome({
+      tier: 'TIER_B_ESCALATION_REQUIRED',
+      ownerModule: null,
+      granted: false,
+      escalationType: 'UNOWNED_PREFIX',
+      reason: `No blueprint-owned sibling module files exist under "${prefix}"; requires Tier B escalation.`,
+    });
+  }
+
+  if (matchingOwners.size > 1) {
+    return recordOutcome({
+      tier: 'TIER_B_ESCALATION_REQUIRED',
+      ownerModule: null,
+      granted: false,
+      escalationType: 'CROSS_MODULE',
+      reason: `Directory "${parentDir}" spans multiple modules (${Array.from(matchingOwners).join(', ')}); requires Tier B escalation.`,
+    });
+  }
+
+  const soleOwner = Array.from(matchingOwners)[0];
+  if (
+    params.activeOwnerModule &&
+    params.activeOwnerModule.trim().toLowerCase() !== soleOwner.toLowerCase()
+  ) {
+    return recordOutcome({
+      tier: 'TIER_B_ESCALATION_REQUIRED',
+      ownerModule: soleOwner,
+      granted: false,
+      escalationType: 'CROSS_MODULE',
+      reason: `Active module "${params.activeOwnerModule}" cannot auto-grant helper inside module "${soleOwner}".`,
+    });
+  }
+
+  const alreadyGranted = grantedEntries.find((e) => e.requestedPath === normPath);
+  if (alreadyGranted) {
+    return {
+      granted: true,
+      tier: 'TIER_A_INTRA_MODULE_HELPER',
+      ownerModule: soleOwner,
+      reason: `Tier A helper "${normPath}" already granted for module "${soleOwner}".`,
+    };
+  }
+
+  const maxGrants = params.maxGrantsPerRun ?? MAX_TIER_A_GRANTS_PER_RUN;
+  if (grantedEntries.length >= maxGrants) {
+    return recordOutcome({
+      tier: 'TIER_B_ESCALATION_REQUIRED',
+      ownerModule: soleOwner,
+      granted: false,
+      escalationType: 'GRANT_CAP_EXCEEDED',
+      reason: `Tier A helper auto-grant cap (${maxGrants}) reached for pipeline run "${params.pipelineRunId}".`,
+    });
+  }
+
+  // Update the live fileSet copy so subsequent checks in this run see the granted helper
+  if (!params.authorizedFileSet.authorizedFiles.includes(normPath)) {
+    params.authorizedFileSet.authorizedFiles.push(normPath);
+  }
+  if (
+    params.authorizedFileSet.coderAuthorizedFiles &&
+    !params.authorizedFileSet.coderAuthorizedFiles.includes(normPath)
+  ) {
+    params.authorizedFileSet.coderAuthorizedFiles.push(normPath);
+  }
+  params.authorizedFileSet.ownerByFile[normPath] = soleOwner;
+
+  return recordOutcome({
+    tier: 'TIER_A_INTRA_MODULE_HELPER',
+    ownerModule: soleOwner,
+    granted: true,
+    reason: `Tier A bounded intra-module helper auto-granted under "${parentDir}/" for owner "${soleOwner}".`,
+  });
+}
+
 export async function loadAuthorizedFileSet(
   conversationId: string,
   pipelineRunId: string
@@ -570,5 +860,5 @@ export async function loadAuthorizedFileSet(
     throw new Error(`Authorization Exception: Failed to compute authorized file set: ${errors.join('; ')}`);
   }
 
-  return authorizedFileSet;
+  return applyGrantedHelpersToFileSet(authorizedFileSet, conversationId, pipelineRunId);
 }

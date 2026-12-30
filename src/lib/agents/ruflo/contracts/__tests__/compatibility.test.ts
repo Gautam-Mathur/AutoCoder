@@ -1,6 +1,14 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
-import { assertArtifactCompatibility, checkArtifactCompatibility, verifyArtifactConsumable } from '../compatibility';
+import {
+  assertArtifactCompatibility,
+  assertInputCompatibility,
+  checkArtifactCompatibility,
+  checkInputPolicyCompatibility,
+  verifyArtifactConsumable,
+} from '../compatibility';
+import { getStageContract, getStageInputPolicy } from '../registry';
+import { evaluateContextIntegrity } from '../../context/context-integrity-gate';
 import { getExpectedContractName, getExpectedContractVersion, commitAcceptedArtifact } from '../../artifact-store';
 import { getTargetLanguagePolicy } from '../../coder-context';
 import { extractRepairPlanFromDebuggerOutput, normalizeFailures } from '../../repair-coordinator';
@@ -139,5 +147,77 @@ Syntax check passed.`;
     assert.ok(plan.affectedFiles.includes('index.html'));
     // Should NOT extract src/lib/unused.ts which was only in diagnostic explanation
     assert.strictEqual(plan.affectedFiles.includes('src/lib/unused.ts'), false);
+  });
+
+  it('supports tiered StageInputPolicy allowing optional specs with WARN while blocking missing REQUIRED inputs', () => {
+    const coderPolicy = getStageInputPolicy('Coder');
+    assert.ok(coderPolicy.required.some((r) => r.artifactType === 'blueprint.md'));
+    assert.ok(coderPolicy.optional.some((r) => r.artifactType === 'backend_spec.md'));
+    assert.ok(coderPolicy.optional.some((r) => r.artifactType === 'ui_spec.md'));
+
+    const coderContract = getStageContract('Coder');
+    const bpVersion = getStageContract('Blueprinter').version;
+    const archVersion = getStageContract('Architect').version;
+    const partialRes = checkInputPolicyCompatibility({
+      stageName: 'Coder',
+      requiredInputs: coderContract.inputArtifacts,
+      resolvedInputs: {
+        'blueprint.md': { contractName: 'BlueprintOutput', contractVersion: bpVersion },
+        'architecture.md': { contractName: 'ArchitectureOutput', contractVersion: archVersion },
+      },
+    });
+    assert.strictEqual(partialRes.compatible, true);
+    assert.strictEqual(partialRes.warnings.length, 2);
+    assert.ok(partialRes.warnings.every((w) => w.includes('[AGENT_ASSUMPTION | OVERRIDABLE]')));
+
+    assert.doesNotThrow(() =>
+      assertInputCompatibility({
+        stageName: 'Coder',
+        requiredInputs: coderContract.inputArtifacts,
+        resolvedInputs: {
+          'blueprint.md': { contractName: 'BlueprintOutput', contractVersion: bpVersion },
+          'architecture.md': { contractName: 'ArchitectureOutput', contractVersion: archVersion },
+        },
+      })
+    );
+
+    assert.throws(
+      () =>
+        assertInputCompatibility({
+          stageName: 'Coder',
+          requiredInputs: coderContract.inputArtifacts,
+          resolvedInputs: {
+            'architecture.md': { contractName: 'ArchitectureOutput', contractVersion: archVersion },
+          },
+        }),
+      /Required input artifact blueprint\.md \(BlueprintOutput\) is missing/
+    );
+  });
+
+  it('blocks provenance violations when AGENT_ASSUMPTION leaks into MANDATORY REQUIREMENTS', () => {
+    const leaked = evaluateContextIntegrity({
+      conversationId: 'c1',
+      pipelineRunId: 'r1',
+      agentName: 'Coder',
+      mode: 'EXECUTION',
+      stageName: 'Coder',
+      assignment: 'Implement src/index.ts',
+      systemContext: 'Base system instructions\nOutput strictly matches required stage contract schema.',
+      userContext:
+        '=== MANDATORY REQUIREMENTS ===\n- [AGENT_ASSUMPTION | OVERRIDABLE] Use Postgres\n\n=== COMMITTED DECISIONS (BINDING EXECUTION AUTHORITY) ===\n- [UNRESOLVED_DISCUSSION | UNTRUSTED] Maybe GraphQL',
+      sourceRefs: [
+        { kind: 'ARTIFACT', id: 'blueprint.md', contentHash: 'abc12345' },
+      ],
+      mandatoryReqCodes: [],
+      requiredArtifactNames: ['blueprint.md'],
+      expectedArtifactHashes: { 'blueprint.md': 'abc12345' },
+      committedDecisionTitles: [],
+      cacheHit: false,
+      estimatedInputTokens: 400,
+      maxInputTokens: 4000,
+    });
+
+    assert.strictEqual(leaked.status, 'BLOCKED');
+    assert.ok(leaked.blockers.some((b) => /Provenance violation/i.test(b)));
   });
 });

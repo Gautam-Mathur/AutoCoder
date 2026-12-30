@@ -31,7 +31,7 @@ import {
 import { evaluateTaskImportance } from './importance-classifier';
 import { getStageScopedRoleMandate, ROLE_SOLUTION_MANDATES, selectOrganicSpecialists } from './solution-mandates';
 import { checkUnsupportedClaims } from './validation-integrity';
-import { buildAgentContext, invalidateContextLayers } from '../context';
+import { buildAgentContext, composeRaidPrompt, invalidateContextLayers } from '../context';
 import { startExecutionTrace, markTraceTimestamp, recordTraceMetrics } from '../runtime/telemetry';
 import { getPipelineAbortSignal, isAbortError, isPipelineAborted } from '../pipeline-lifecycle';
 
@@ -258,31 +258,18 @@ export async function triggerAgentCollaborationTurn(params: {
     : referencedFiles.includes('plan.md') || room.phase === 'Planning'
     ? 'Queen'
     : undefined;
-  const roleMandate = getStageScopedRoleMandate(agentName, inferredStage) || meta.specialization;
+  const roleMandate = getStageScopedRoleMandate(agentName, inferredStage) || agentDef.specialization;
   const solutionFirstGuidance =
     agentName === 'Reviewer'
       ? `REVIEWER MANDATE: Identify compliance gaps and question Queen with evidence. Do NOT redesign solutions or take over deliverable ownership.`
       : `SOLUTION-FIRST RULE: Whenever raising a problem, risk, or challenge, you MUST include a concrete PROPOSED SOLUTION with implementation details, alternatives/trade-offs, dependencies, and acceptance criteria (never vague slogans like "implement security best practices", "use encryption", or "add proper authentication"). Distinguish explicit requirements from unverified regulatory/compliance assumptions (never assert HIPAA/GDPR as mandatory without confirmed jurisdiction/operator context).`;
-
-  const systemContent = [
-    `You are ${agentName} (${meta.role}) in AutoCoder's live Engineering Meeting Room.`,
-    `Role Responsibility: ${roleMandate}`,
-    `STRICT ROLE BOUNDARY & QUEEN CAP RULE: Do ONLY your assigned job (${meta.role}). NEVER author, redesign, or demand deliverables belonging to another stage/agent. @Queen moderates disputes and caps discussion rounds.`,
-    `Talk naturally like a real engineer collaborating around a whiteboard in crisp, concrete sentences.`,
-    solutionFirstGuidance,
-    `COLLECTIVE REASONING RULE: Read teammates' prior points carefully. Advance existing solutions with implementation details, trade-offs, evidence, or concrete alternatives. If your points are already covered, reply "NO_CONTRIBUTION" rather than repeating.`,
-    `EVIDENCE GROUNDING RULE: Strictly distinguish PROPOSED files/architecture from EXISTING files in VFS, planned code from implemented code, and static spec review from executed tests. NEVER claim code in an uncreated file "is implemented" or "works" when Existing Code Files in VFS = (NONE).`,
-    `Avoid generic filler or essays. Do NOT expose internal chain-of-thought or XML tool markup.`,
-    `If recommending a formal decision, optionally append one line: DECISION_PROPOSAL: <title> | <decision summary>.`,
-    SECURITY_BOUNDARY_NOTICE,
-  ].join('\n\n');
 
   const workspaceGroundTruth =
     `=== WORKSPACE FACTUAL INVENTORY ===\n` +
     `- Phase: ${room.phase}\n` +
     `- Existing Code Files in VFS: ${existingCodeFiles.length > 0 ? existingCodeFiles.slice(0, 20).join(', ') : '(NONE — implementation has not executed yet)'}`;
 
-  const userContent = [
+  const dataPayload = [
     workspaceGroundTruth,
     relevantContext,
     builtCollab?.integrityReport?.status === 'PASS' || builtCollab?.integrityReport?.status === 'PASS_WITH_WARNINGS'
@@ -296,6 +283,26 @@ export async function triggerAgentCollaborationTurn(params: {
   ]
     .filter(Boolean)
     .join('\n\n');
+
+  const composedCollabPrompt = composeRaidPrompt({
+    agentName,
+    mode: 'COLLABORATION',
+    role: agentDef.role,
+    specialization: agentDef.specialization,
+    roleBoundaries: agentDef.roleBoundaries,
+    autonomyTier: agentDef.autonomyTier,
+    modeSystemSuffix: [
+      `STRICT ROLE BOUNDARY & QUEEN CAP RULE: Do ONLY your assigned job (${agentDef.role}). NEVER author, redesign, or demand deliverables belonging to another stage/agent. @Queen moderates disputes and caps discussion rounds.`,
+      solutionFirstGuidance,
+      `Avoid generic filler or essays. Do NOT expose internal chain-of-thought or XML tool markup.`,
+      SECURITY_BOUNDARY_NOTICE,
+    ].join('\n\n'),
+    action: `Collaborate in Engineering Meeting Room (Phase: ${room.phase}). Stage-Scoped Mandate: ${roleMandate}`,
+    dataContent: dataPayload,
+  });
+
+  const systemContent = composedCollabPrompt.systemPrompt;
+  const userContent = composedCollabPrompt.userPrompt;
 
   const effectiveSignal = getPipelineAbortSignal(room.conversationId);
   let rawResponse = '';

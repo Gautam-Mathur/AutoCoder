@@ -1,6 +1,5 @@
 import crypto from 'crypto';
 import { CONTRACT_VERSIONS, StageName } from './versions';
-import { AGENT_DEFS } from '../agents';
 
 export type ContractFingerprint = {
   contractName: string;
@@ -44,19 +43,26 @@ export function computeContractFingerprint(params: {
     .digest('hex');
 }
 
+/**
+ * Decoupled Stage Contract Fingerprint (Phase 3 RAID+):
+ * Hashes ONLY artifactSchemaVersion, workflowVersion, schema shape, and validatorVersion.
+ * Prompt/policy wording changes (promptVersion / policyVersion / systemPrompt) are tracked in
+ * telemetry and NEVER invalidate accepted downstream artifacts.
+ */
 export function computeStageContractFingerprint(stageName: StageName): string {
   const versionInfo = CONTRACT_VERSIONS[stageName];
-  const agentDef = AGENT_DEFS[stageName];
   return computeContractFingerprint({
     contractName: versionInfo.contractName,
-    contractVersion: versionInfo.version,
+    contractVersion: versionInfo.artifactSchemaVersion || versionInfo.version,
     schemaContent: JSON.stringify({
       format: versionInfo.format,
       outputArtifactName: versionInfo.outputArtifactName,
       requiredHeadings: versionInfo.requiredHeadings || [],
       parserId: versionInfo.parserId,
+      artifactSchemaVersion: versionInfo.artifactSchemaVersion || versionInfo.version,
+      workflowVersion: versionInfo.workflowVersion || versionInfo.version,
     }),
-    promptContent: `${versionInfo.promptVersion}:${agentDef?.systemPrompt || ''}`,
+    promptContent: '',
     validatorContent: `${versionInfo.validatorVersion}:${versionInfo.parserId}`,
   });
 }

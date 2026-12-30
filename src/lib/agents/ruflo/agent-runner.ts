@@ -1,4 +1,3 @@
-import crypto from "crypto";
 import { findPipelineRunIdForConversation } from "./pipeline-state-repo";
 import { createAgentStreamChunkHandler } from "./agent-stream-buffer";
 import {
@@ -14,7 +13,7 @@ import { writeAgentOutput } from "../sml";
 import { AGENT_DEFS } from "./agents";
 import { StageLedger, writeExecutiveMemoryRecord, OWNERSHIP } from "./memory";
 import { calculateTokenBudget } from "./token-budgeter";
-import { writeVirtualFile, readVirtualFile, readVirtualFilesBatch, listVirtualFiles } from "./vfs";
+import { writeVirtualFile, readVirtualFile, listVirtualFiles } from "./vfs";
 import { getStageContract } from "./contracts/registry";
 import { normalizeProjectPath } from "./workspace-policy";
 import { resolveModule, parseTsConfigOptions } from "./module-resolver";
@@ -27,9 +26,10 @@ import {
 } from "./runtime";
 import {
   buildAgentContext,
+  composeRaidPrompt,
   estimateTokensForModel,
   evaluateContextIntegrity,
-  getPrecompiledSystemPrompt,
+  selectTaskGuidelines,
   type BuiltAgentContext,
   type ContextSourceRef,
 } from "./context";
@@ -179,21 +179,22 @@ export async function runAgent(
 - Output MUST be valid structured markdown matching the exact header specifications.
 - Do NOT wrap your entire response in markdown code blocks (\`\`\`markdown). Return raw text directly.`;
 
-  let toolsGuidance = '';
+  let staticToolsGuidance = '';
   if (permittedTools.length > 0) {
-    if (agentName === 'Coder' && targetFile) {
-      toolsGuidance = `=== WORKSPACE TOOLS ENABLED (SCOPED TO ${targetFile}) ===
+    if (agentName === 'Coder') {
+      // Static across every targetFile so Ollama KV prefix cache stays 100% warm across file iterations
+      staticToolsGuidance = `=== WORKSPACE TOOLS ENABLED (SCOPED TO ACTIVE TARGET FILE) ===
 You have interactive workspace tools to verify dependencies and check syntax before finishing:
 - list_files(): list existing workspace files.
 - read_file({ file_path }): inspect exact exports, types, or DOM IDs in dependency files (returns contentHash required for apply_diff).
-- write_file({ file_path, content }): write the complete file content to "${targetFile}".
-- apply_diff({ file_path, start_line, end_line, new_content, expected_content_hash }): surgically patch "${targetFile}" after reading it.
-- check_syntax({ file_path }): run TypeScript/JavaScript compiler syntax & type diagnostics on "${targetFile}".
+- write_file({ file_path, content }): write complete file content to the active target file declared in ACTION/TASK GUIDELINES.
+- apply_diff({ file_path, start_line, end_line, new_content, expected_content_hash }): surgically patch the active target file after reading it.
+- check_syntax({ file_path }): run TypeScript/JavaScript compiler syntax & type diagnostics on the active target file.
 - typecheck(): run workspace-wide tsc --noEmit if tsconfig.json exists.
 - memory_search/memory_grep/memory_query/memory_read/memory_list: inspect persistent SSD project memory (accepted specs, decisions, findings).
-Mutation scope is strictly restricted to "${targetFile}". If you write or patch "${targetFile}" using tools, always call check_syntax on "${targetFile}" and fix any reported errors before finishing, then return a brief summary or final code. If you do not call write_file or apply_diff, output ONLY the raw complete source code for "${targetFile}".`;
+Mutation scope is strictly restricted to the active target file in userPrompt. Always run check_syntax on the written file before finishing, or output ONLY the raw complete source code.`;
     } else if (agentName === 'Debugger') {
-      toolsGuidance = `=== WORKSPACE TOOLS DIAGNOSTIC & REPAIR GUIDANCE ===
+      staticToolsGuidance = `=== WORKSPACE TOOLS DIAGNOSTIC & REPAIR GUIDANCE ===
 You have access to authorized workspace tools (${permittedTools.map((t) => t.name).join(', ')}).
 - Use read_file({ file_path }) before apply_diff to inspect exact lines and obtain expected_content_hash (= contentHash).
 - Use memory_search/memory_grep/memory_query/memory_read/memory_list to retrieve relevant specs, decisions, or project findings without reloading full docs.
@@ -201,6 +202,32 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
 - Only describe modifications in ### Patches Applied and verification results in ### Verification that reflect real edits and actual checks.`;
     }
   }
+
+  const raidPrompt = !patchMode
+    ? composeRaidPrompt({
+        agentName,
+        mode: 'EXECUTION',
+        role: agentDef.role,
+        specialization: agentDef.specialization,
+        roleBoundaries: agentDef.roleBoundaries,
+        autonomyTier: agentDef.autonomyTier,
+        baseSystemPrompt: agentDef.systemPrompt,
+        staticConstraints: agentName === 'Coder' ? undefined : constraintsBlock,
+        toolsSignature: permittedTools.map((t) => t.name).join(','),
+        staticToolsGuidance,
+        action: canonicalTargetFile
+          ? `Execute ${agentName} stage for "${canonicalTargetFile}".`
+          : `Execute ${agentName} stage.`,
+        taskGuidelines: selectTaskGuidelines({
+          agentName,
+          mode: 'EXECUTION',
+          targetFile: canonicalTargetFile || targetFile,
+          attempt,
+          isPatchMode: false,
+          isRepairMode: Boolean(validationError),
+        }),
+      })
+    : null;
 
   const systemInstructions = patchMode
     ? [
@@ -212,13 +239,7 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
         `- Copy anchor lines in SEARCH verbatim so edits apply cleanly in place.`,
         `- Address EVERY finding in the revision directives while keeping all [LOCKED] and untouched lines completely intact.`,
       ].join('\n')
-    : getPrecompiledSystemPrompt({
-        agentName,
-        basePrompt: agentDef.systemPrompt,
-        constraintsBlock: agentName === 'Coder' ? '' : constraintsBlock,
-        toolsSignature: permittedTools.map((t) => t.name).join(','),
-        toolsGuidance,
-      });
+    : raidPrompt!.systemPrompt;
 
   const isInProgressPlaceholder = (content: string | null | undefined): boolean =>
     !content || /^<!--\s*Stage:\s*[\s\S]*?in progress\.\.\.\s*-->$/i.test(content.trim());
@@ -496,6 +517,9 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
     } else {
       userContent = legacyComposed;
     }
+    if (raidPrompt?.userPrompt) {
+      userContent = `${raidPrompt.userPrompt}\n\n${userContent}`;
+    }
   }
 
   // Post-composition Context Integrity Gate on exact assembled EXECUTION prompt bytes
@@ -535,6 +559,68 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
       throw new Error(
         `Context Integrity Gate BLOCKED ${agentName}: ${postCompositionReport.blockers.join('; ')}`
       );
+    }
+
+    if (raidPrompt && runtimeOptions?.pipelineRunId) {
+      const provenanceTags = [
+        'USER_REQUIREMENT',
+        'WORKSPACE_EVIDENCE',
+        'COMMITTED_DECISION',
+        'AGENT_ASSUMPTION',
+        'UNRESOLVED_DISCUSSION',
+      ].filter((tag) => userContent.includes(`[${tag} |`));
+      const extractBlock = (src: string, marker: string, maxLen = 1200): string => {
+        const idx = src.indexOf(marker);
+        if (idx < 0) return '';
+        const rest = src.slice(idx);
+        const nextIdx = rest.slice(marker.length).search(/\n\[(?:R|I|A|D)\s*—/);
+        const slice = nextIdx >= 0 ? rest.slice(0, marker.length + nextIdx) : rest;
+        return slice.trim().slice(0, maxLen);
+      };
+      const dataSections = Array.from(
+        new Set(
+          Array.from(userContent.matchAll(/^===\s*([^=\n]+?)\s*===$/gm)).map((m) => m[1].trim())
+        )
+      ).slice(0, 16);
+
+      import('./pipeline-events')
+        .then(({ appendPipelineEvent }) =>
+          appendPipelineEvent({
+            conversationId,
+            pipelineRunId: runtimeOptions.pipelineRunId!,
+            eventType: 'RAID_PROMPT_COMPOSED',
+            stageName: agentName,
+            payload: {
+              agentName,
+              role: agentDef.role,
+              autonomyTier: agentDef.autonomyTier,
+              modelTag: resolvedModelTag,
+              mode: 'EXECUTION',
+              targetFile: canonicalTargetFile || null,
+              systemPromptHash: raidPrompt.systemPrefixHash,
+              promptVersion: raidPrompt.promptVersion,
+              policyVersion: raidPrompt.policyVersion,
+              provenanceTags,
+              dataSections,
+              integrityStatus: postCompositionReport.status,
+              integrityChecksPassed: postCompositionReport.checksPassed,
+              integrityWarnings: postCompositionReport.warnings,
+              cacheHit: Boolean(builtContextRef?.cacheHit),
+              estimatedInputTokens: builtContextRef?.estimatedInputTokens ?? null,
+              rolePreview: extractBlock(raidPrompt.systemPrompt, '[R — ROLE]', 600),
+              guardrailsPreview: extractBlock(raidPrompt.systemPrompt, '[I — MANDATORY GUARDRAILS]', 1200),
+              guidelinesPreview: [
+                extractBlock(raidPrompt.systemPrompt, '[I — CORE MODE GUIDELINES', 800),
+                extractBlock(raidPrompt.userPrompt, '[I — TASK GUIDELINES]', 800),
+              ]
+                .filter(Boolean)
+                .join('\n\n'),
+              actionPreview: extractBlock(raidPrompt.userPrompt, '[A — ACTION]', 800),
+              dataPreview: userContent.slice(0, 2000),
+            },
+          })
+        )
+        .catch(() => {});
     }
   }
   markTraceTimestamp(trace.correlationId, 'promptConstructionEndAt');

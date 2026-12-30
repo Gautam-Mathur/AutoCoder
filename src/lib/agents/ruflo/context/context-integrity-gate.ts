@@ -174,6 +174,25 @@ export function evaluateContextIntegrity(
     checksPassed.push('decision_authority_clean');
   }
 
+  // 15. Provenance-tier separation: assumptions must never masquerade inside immutable requirements,
+  // and untrusted discussions must never appear inside binding committed decision sections in EXECUTION mode.
+  const mandatoryReqBlock = input.userContext.match(
+    /=== MANDATORY REQUIREMENTS ===([\s\S]*?)(?=\n===|\n*$)/
+  )?.[1] || '';
+  const committedDecBlock = input.userContext.match(
+    /=== COMMITTED DECISIONS \(BINDING EXECUTION AUTHORITY\) ===([\s\S]*?)(?=\n===|\n*$)/
+  )?.[1] || '';
+  if (
+    /\[AGENT_ASSUMPTION\s*\|\s*OVERRIDABLE\]/i.test(mandatoryReqBlock) ||
+    (input.mode === 'EXECUTION' && /\[UNRESOLVED_DISCUSSION\s*\|\s*UNTRUSTED\]/i.test(committedDecBlock))
+  ) {
+    blockers.push(
+      'Provenance violation: overridable assumption or untrusted discussion leaked into immutable/binding execution block.'
+    );
+  } else {
+    checksPassed.push('provenance_tier_separation_intact');
+  }
+
   const status: ContextGateStatus =
     blockers.length > 0
       ? 'BLOCKED'

@@ -651,6 +651,77 @@ export function markMemoryStaleBySource(params: {
 }
 
 /**
+ * Cascade-invalidates SSD memory entries (DERIVED_NOTE, findings, descendant artifacts, continuity notes)
+ * whenever an authoritative upstream artifact is committed with a new contentHash.
+ */
+export function cascadeInvalidateSupersededArtifact(params: {
+  conversationId: string;
+  sourceId: string;
+  newHash: string;
+  descendantSourceIds?: string[];
+  reason?: string;
+}): number {
+  const { conversationId, sourceId, newHash, descendantSourceIds = [] } = params;
+  const normTarget = normalizeProjectPath(sourceId).toLowerCase();
+  const normDescendants = new Set(descendantSourceIds.map((p) => normalizeProjectPath(p).toLowerCase()));
+  const convDir = resolveConversationMemoryDir(conversationId);
+  const { entries, manifest } = loadProjectMemoryIndex(conversationId);
+
+  let updatedCount = 0;
+  const nextEntries: MemoryIndexEntry[] = [];
+
+  for (const entry of entries) {
+    const normEntrySource = normalizeProjectPath(entry.sourceId || '').toLowerCase();
+    const normEntryKey = (entry.key || '').toLowerCase();
+    const isDirectMatch = normEntrySource === normTarget || normEntryKey === normTarget;
+    const isDerivedMatch =
+      entry.authorityLevel === 'DERIVED_NOTE' &&
+      (entry.title.toLowerCase().includes(normTarget) ||
+        entry.tags.some(
+          (t) => t.toLowerCase() === `source:${normTarget}` || t.toLowerCase() === `depends:${normTarget}`
+        ));
+    const isDescendantFindingOrArtifact =
+      normDescendants.has(normEntrySource) ||
+      (entry.namespace === 'finding' &&
+        (isDirectMatch || normDescendants.has(normEntrySource) || entry.title.toLowerCase().includes(normTarget)));
+
+    const hashSuperseded = entry.sourceHash !== newHash;
+    const shouldMarkStale = (isDirectMatch || isDerivedMatch || isDescendantFindingOrArtifact) && hashSuperseded;
+
+    if (shouldMarkStale && !entry.stale) {
+      const reason =
+        params.reason ||
+        `Upstream artifact "${sourceId}" superseded (hash ${newHash.slice(0, 8)}).`;
+      nextEntries.push({ ...entry, stale: true, staleReason: reason });
+      updatedCount++;
+
+      const absPath = path.resolve(convDir, entry.recordPath);
+      if (absPath.startsWith(convDir + path.sep) && fs.existsSync(absPath)) {
+        try {
+          const rec: MemoryRecord = JSON.parse(fs.readFileSync(absPath, 'utf8'));
+          rec.stale = true;
+          rec.staleReason = reason;
+          atomicWriteFile(absPath, JSON.stringify(rec, null, 2));
+        } catch {}
+      }
+    } else {
+      nextEntries.push(entry);
+    }
+  }
+
+  if (updatedCount > 0) {
+    persistIndexAndManifest({
+      conversationId,
+      pipelineRunId: manifest.pipelineRunId,
+      entries: nextEntries,
+      prevRevision: manifest.indexRevision,
+    });
+  }
+
+  return updatedCount;
+}
+
+/**
  * List metadata entries from SSD memory storage.
  */
 export function listMemoryRecords(params: {
@@ -1026,9 +1097,14 @@ export async function retrieveRelevantSsdMemoryBlock(params: {
   }).catch(() => [] as MemorySearchHit[]);
 
   // Exclude raw workspace/artifact duplicates (already injected deterministically in P2/P3/P4);
-  // focus on persisted knowledge, findings, decisions, and targeted cross-file matches!
+  // also exclude stale and UNTRUSTED_DISCUSSION entries from EXECUTION prompts.
   const filtered = hits.filter(
-    (h) => h.entry.namespace === 'knowledge' || h.entry.namespace === 'finding' || (h.entry.namespace === 'decision' && h.entry.authorityLevel === 'COMMITTED_DECISION')
+    (h) =>
+      !h.entry.stale &&
+      h.entry.authorityLevel !== 'UNTRUSTED_DISCUSSION' &&
+      (h.entry.namespace === 'knowledge' ||
+        h.entry.namespace === 'finding' ||
+        (h.entry.namespace === 'decision' && h.entry.authorityLevel === 'COMMITTED_DECISION'))
   );
 
   if (filtered.length === 0) {
