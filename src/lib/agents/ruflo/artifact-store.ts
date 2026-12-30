@@ -15,7 +15,11 @@ import {
 } from './vfs';
 import { extractEmbeddedWorkspaceHash } from './workspace-policy';
 import { StageName, CONTRACT_VERSIONS } from './contracts/versions';
-import { extractAndPersistStageFindings } from './memory-storage';
+import {
+  cascadeInvalidateSupersededArtifact,
+  extractAndPersistStageFindings,
+} from './memory-storage';
+import { invalidateContinuityBySource } from './continuity/agent-continuity';
 
 export function getExpectedContractName(stageName: string): string {
   const stage = stageName as StageName;
@@ -138,6 +142,23 @@ export async function commitAcceptedArtifact(params: CommitArtifactParams) {
     });
 
     try {
+      const descendantStages = getDescendantStages(params.stage as StageName);
+      const descendantSourceIds = descendantStages
+        .map((st) => STAGE_CONTRACTS[st as keyof typeof STAGE_CONTRACTS]?.outputArtifact?.name)
+        .filter((fp): fp is string => Boolean(fp));
+
+      cascadeInvalidateSupersededArtifact({
+        conversationId: params.conversationId,
+        sourceId: params.filePath,
+        newHash: contentHash,
+        descendantSourceIds,
+        reason: `Stage '${params.stage}' committed accepted artifact '${params.filePath}' (${contentHash.slice(0, 8)}).`,
+      });
+      invalidateContinuityBySource({
+        conversationId: params.conversationId,
+        sourceFilePath: params.filePath,
+      });
+
       extractAndPersistStageFindings({
         conversationId: params.conversationId,
         pipelineRunId: params.pipelineRunId,
@@ -206,6 +227,13 @@ export interface ResolvedStageInputs {
   inputDetails: Record<string, InputDetail>;
   artifactIds: string[];
   dependencyFingerprint: string;
+  warnings?: string[];
+  missingOptionalInputs?: Array<{
+    name: string;
+    contract: string;
+    missingBehaviour: 'WARN' | 'USE_FALLBACK';
+    assumption: string;
+  }>;
 }
 
 export async function resolveAcceptedStageInputs(params: {
@@ -219,6 +247,8 @@ export async function resolveAcceptedStageInputs(params: {
   const inputDetails: Record<string, InputDetail> = {};
   const artifactIds: string[] = [];
   const depHashes: string[] = [];
+  const warnings: string[] = [];
+  const missingOptionalInputs: NonNullable<ResolvedStageInputs['missingOptionalInputs']> = [];
 
   for (const inputDef of contract.inputArtifacts) {
     const whereCondition: any = {
@@ -239,6 +269,19 @@ export async function resolveAcceptedStageInputs(params: {
     });
 
     if (!artifact) {
+      const missingBehaviour = inputDef.missingBehaviour || 'BLOCK';
+      if (missingBehaviour === 'WARN' || missingBehaviour === 'USE_FALLBACK') {
+        const assumption = `[AGENT_ASSUMPTION | OVERRIDABLE] Optional/conditional artifact '${inputDef.name}' (${inputDef.contract}) is absent for stage '${params.stageName}'; rely on architecture/workspace evidence and do not fabricate unneeded layers.`;
+        warnings.push(assumption);
+        missingOptionalInputs.push({
+          name: inputDef.name,
+          contract: inputDef.contract,
+          missingBehaviour,
+          assumption,
+        });
+        depHashes.push(`${inputDef.name}:missing:${missingBehaviour}`);
+        continue;
+      }
       throw new Error(
         `Required input artifact '${inputDef.name}' for stage '${params.stageName}' was not found in ACCEPTED state.`
       );
@@ -282,6 +325,8 @@ export async function resolveAcceptedStageInputs(params: {
     inputDetails,
     artifactIds,
     dependencyFingerprint,
+    ...(warnings.length > 0 ? { warnings } : {}),
+    ...(missingOptionalInputs.length > 0 ? { missingOptionalInputs } : {}),
   };
 }
 

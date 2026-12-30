@@ -514,6 +514,7 @@ export async function updateDecisionStatus(params: {
   supportingEvidence?: string;
   finalDecisionText?: string;
   formalRevision?: boolean;
+  referencedArtifactHashes?: Record<string, string>;
 }) {
   const existing = await prisma.meetingDecisionRecord.findUnique({
     where: { id: params.decisionId },
@@ -538,14 +539,20 @@ export async function updateDecisionStatus(params: {
     revisionHistory = JSON.parse((existing as any).revisionHistoryJson || '[]');
   } catch {}
   const currentVersion = (existing as any).version || 1;
-  const shouldIncrementVersion = Boolean(params.formalRevision || (params.finalDecisionText && params.finalDecisionText !== existing.decision));
-  if (shouldIncrementVersion) {
+  const hasReferencedHashes = Boolean(
+    params.referencedArtifactHashes && Object.keys(params.referencedArtifactHashes).length > 0
+  );
+  const shouldIncrementVersion = Boolean(
+    params.formalRevision || (params.finalDecisionText && params.finalDecisionText !== existing.decision)
+  );
+  if (shouldIncrementVersion || hasReferencedHashes) {
     revisionHistory.push({
       version: currentVersion,
       previousDecision: existing.decision,
       previousStatus: existing.status,
       revisedBy: params.actor,
       revisedAt: new Date().toISOString(),
+      ...(hasReferencedHashes ? { referencedHashes: params.referencedArtifactHashes } : {}),
     });
   }
 
@@ -555,9 +562,9 @@ export async function updateDecisionStatus(params: {
       status: params.status,
       ...(params.supportingEvidence !== undefined ? { supportingEvidence: params.supportingEvidence } : {}),
       ...(params.finalDecisionText !== undefined ? { decision: params.finalDecisionText } : {}),
-      ...(shouldIncrementVersion
+      ...(shouldIncrementVersion || hasReferencedHashes
         ? {
-            version: currentVersion + 1,
+            ...(shouldIncrementVersion ? { version: currentVersion + 1 } : {}),
             revisionHistoryJson: JSON.stringify(revisionHistory),
           }
         : {}),

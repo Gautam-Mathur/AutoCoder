@@ -44,6 +44,7 @@ import {
   evaluateContextIntegrity,
   type ContextIntegrityReport,
 } from './context-integrity-gate';
+import { formatProvenanceTag } from './prompting/composer';
 
 export interface BuildAgentContextInput {
   conversationId: string;
@@ -62,6 +63,7 @@ export interface BuildAgentContextInput {
   modelTag?: string;
   correlationId?: string;
   customDirectives?: string;
+  optionalInputAssumptions?: string[];
   bypassCache?: boolean;
 }
 
@@ -87,6 +89,101 @@ if (!globalHookRegistered.__autocoderContextVfsHook) {
     invalidateContextLayers({ conversationId, changedVfsPath: filePath });
     invalidateContinuityBySource({ conversationId, sourceFilePath: filePath });
   });
+}
+
+function extractDecisionReferencedHashes(decision: {
+  relatedArtifact?: string | null;
+  associatedFiles?: string;
+  supportingEvidence?: string;
+  revisionHistoryJson?: string;
+}): Record<string, string> {
+  const refs: Record<string, string> = {};
+
+  if (decision.revisionHistoryJson) {
+    try {
+      const parsed = JSON.parse(decision.revisionHistoryJson);
+      if (Array.isArray(parsed)) {
+        for (const entry of parsed) {
+          if (entry && typeof entry === 'object' && entry.referencedHashes && typeof entry.referencedHashes === 'object') {
+            for (const [k, v] of Object.entries(entry.referencedHashes as Record<string, unknown>)) {
+              if (typeof v === 'string' && v.trim()) {
+                refs[k.trim()] = v.trim();
+              }
+            }
+          }
+        }
+      }
+    } catch {}
+  }
+
+  if (decision.associatedFiles) {
+    try {
+      const files = JSON.parse(decision.associatedFiles);
+      if (Array.isArray(files)) {
+        for (const item of files) {
+          if (item && typeof item === 'object' && typeof item.path === 'string' && typeof item.hash === 'string') {
+            refs[item.path.trim()] = item.hash.trim();
+          } else if (typeof item === 'string') {
+            const m = item.match(/^(.+?)#hash:([a-f0-9]{6,64})$/i);
+            if (m) refs[m[1].trim()] = m[2].trim();
+          }
+        }
+      }
+    } catch {}
+  }
+
+  if (decision.supportingEvidence) {
+    const pairRegex = /\[hash:([^\s=\]]+)=([a-f0-9]{6,64})\]/gi;
+    for (const m of decision.supportingEvidence.matchAll(pairRegex)) {
+      refs[m[1].trim()] = m[2].trim();
+    }
+    if (decision.relatedArtifact && Object.keys(refs).length === 0) {
+      const singleHash = decision.supportingEvidence.match(/\[hash:([a-f0-9]{6,64})\]/i);
+      if (singleHash) {
+        refs[decision.relatedArtifact.trim()] = singleHash[1].trim();
+      }
+    }
+  }
+
+  return refs;
+}
+
+function verifyDecisionHashFreshness(
+  decision: {
+    id: string;
+    title: string;
+    relatedArtifact?: string | null;
+    associatedFiles?: string;
+    supportingEvidence?: string;
+    revisionHistoryJson?: string;
+  },
+  liveArtifactHashes: Record<string, string>,
+  acceptedArtifacts: Array<{ filePath: string; contentHash?: string | null }>
+): { fresh: boolean; staleReason?: string } {
+  const referencedHashes = extractDecisionReferencedHashes(decision);
+  for (const [filePath, expectedHash] of Object.entries(referencedHashes)) {
+    const acceptedMatch = acceptedArtifacts.find((a) => a.filePath === filePath);
+    const liveHash = liveArtifactHashes[filePath] || acceptedMatch?.contentHash || undefined;
+    if (!liveHash) {
+      return {
+        fresh: false,
+        staleReason: `Referenced file "${filePath}" missing from live VFS`,
+      };
+    }
+    const expLower = expectedHash.toLowerCase();
+    const liveLower = liveHash.toLowerCase();
+    const matches =
+      liveLower === expLower ||
+      (expLower.length >= 6 && liveLower.startsWith(expLower)) ||
+      (liveLower.length >= 6 && expLower.startsWith(liveLower));
+    if (!matches) {
+      return {
+        fresh: false,
+        staleReason: `Hash mismatch for "${filePath}" (expected ${expLower.slice(0, 8)}, live ${liveLower.slice(0, 8)})`,
+      };
+    }
+  }
+  return { fresh: true };
 }
 
 function selectRoleFilteredExcerpt(params: {
@@ -164,6 +261,7 @@ export async function buildAgentContext(
 
   const systemContext = getPrecompiledSystemPrompt({
     agentName,
+    mode,
     basePrompt: def.systemPrompt,
     constraintsBlock:
       mode === 'COLLABORATION'
@@ -242,6 +340,41 @@ export async function buildAgentContext(
     }
   }
 
+  // Load any extra file paths referenced by COMMITTED decisions' hash bindings so freshness check is complete
+  const committedRaw = decisions.filter((d) => d.status === 'COMMITTED');
+  const extraDecisionRefPaths = Array.from(
+    new Set(
+      committedRaw
+        .flatMap((d) => Object.keys(extractDecisionReferencedHashes(d as any)))
+        .filter((fp) => !(fp in liveArtifactHashes))
+    )
+  );
+  if (extraDecisionRefPaths.length > 0) {
+    const extraVfs = await readVirtualFilesBatch(conversationId, extraDecisionRefPaths).catch(
+      () => new Map<string, string>()
+    );
+    for (const [fp, content] of extraVfs.entries()) {
+      if (content !== undefined) {
+        liveArtifactHashes[fp] = createContentHash(content);
+      }
+    }
+  }
+
+  const freshCommittedDecisions: typeof committedRaw = [];
+  const staleCommittedDecisions: Array<{ decision: (typeof committedRaw)[number]; staleReason: string }> = [];
+  for (const d of committedRaw) {
+    const freshness = verifyDecisionHashFreshness(d as any, liveArtifactHashes, acceptedArtifacts);
+    if (freshness.fresh) {
+      freshCommittedDecisions.push(d);
+    } else {
+      staleCommittedDecisions.push({
+        decision: d,
+        staleReason: freshness.staleReason || 'Referenced artifact hash drifted',
+      });
+    }
+  }
+  const staleDecisionIds = new Set(staleCommittedDecisions.map((s) => s.decision.id));
+
   const workspaceSnapshotHash = createContentHash(
     Object.keys(liveArtifactHashes)
       .sort()
@@ -253,7 +386,10 @@ export async function buildAgentContext(
     : '';
   const decisionStateVersion =
     decisions
-      .map((d) => `${d.id}:${d.status}:v${(d as { version?: number }).version || 1}`)
+      .map(
+        (d) =>
+          `${d.id}:${d.status}:v${(d as { version?: number }).version || 1}:${staleDecisionIds.has(d.id) ? 'STALE' : 'FRESH'}`
+      )
       .join(',') + concludedDeliberationVersion;
   const threadVersion =
     mode === 'COLLABORATION'
@@ -309,7 +445,7 @@ export async function buildAgentContext(
         String(r.category).toUpperCase()
       ) || r.priority === 'CRITICAL'
   );
-  const committedDecisions = decisions.filter((d) => d.status === 'COMMITTED');
+  const committedDecisions = freshCommittedDecisions;
 
   if (packEntry) {
     markTraceTimestamp(correlationId, 'contextValidationStartAt');
@@ -413,18 +549,22 @@ export async function buildAgentContext(
   // P2: Mandatory Requirements & COMMITTED Decisions ONLY as binding instructions
   const p2Lines: string[] = [];
   if (mandatoryReqs.length > 0) {
+    const reqTag = formatProvenanceTag('USER_REQUIREMENT');
     p2Lines.push(
       `=== MANDATORY REQUIREMENTS ===\n` +
-        mandatoryReqs.map((r) => `- [${r.reqCode} v${(r as { version?: number }).version || 1} | ${r.category}] ${r.originalRequirement}`).join('\n')
+        mandatoryReqs
+          .map((r) => `- ${reqTag} [${r.reqCode} v${(r as { version?: number }).version || 1} | ${r.category}] ${r.originalRequirement}`)
+          .join('\n')
     );
   }
   if (committedDecisions.length > 0) {
+    const decTag = formatProvenanceTag('COMMITTED_DECISION');
     for (const d of committedDecisions) {
       addRef({ kind: 'DECISION', id: d.id, version: (d as { version?: number }).version || 1 });
     }
     p2Lines.push(
       `=== COMMITTED DECISIONS (BINDING EXECUTION AUTHORITY) ===\n` +
-        committedDecisions.map((d) => `- [COMMITTED] ${d.title}: ${d.decision}`).join('\n')
+        committedDecisions.map((d) => `- ${decTag} [COMMITTED] ${d.title}: ${d.decision}`).join('\n')
     );
   }
   if (mode === 'EXECUTION' && concludedDeliberation?.finalOutcomeJson) {
@@ -434,7 +574,7 @@ export async function buildAgentContext(
         addRef({ kind: 'DECISION', id: `cdc-${concludedDeliberation.id}` });
         p2Lines.push(
           `=== CONCLUDED DELIBERATION CONSENSUS (BINDING EXECUTION AUTHORITY) ===\n` +
-            `- [CONCLUDED] ${outcome.decision.trim()}`
+            `- ${formatProvenanceTag('COMMITTED_DECISION')} [CONCLUDED] ${outcome.decision.trim()}`
         );
       }
     } catch {
@@ -452,6 +592,7 @@ export async function buildAgentContext(
   }
 
   // P3: Upstream Accepted Artifacts (deduplicated by exact file/hash)
+  const evidenceTag = formatProvenanceTag('WORKSPACE_EVIDENCE');
   const artifactBlocks: string[] = [];
   for (const fp of requiredArtifactNames) {
     const raw = vfsContents.get(fp);
@@ -462,7 +603,9 @@ export async function buildAgentContext(
       continue;
     }
     const filtered = selectRoleFilteredExcerpt({ agentName, artifactName: fp, content: raw, targetFile });
-    artifactBlocks.push(`=== ARTIFACT: ${fp} ===\n[Source Hash: ${hash.slice(0, 8)}]\n${filtered}\n=== END ARTIFACT: ${fp} ===`);
+    artifactBlocks.push(
+      `=== ARTIFACT: ${fp} ===\n${evidenceTag} [Source Hash: ${hash.slice(0, 8)}]\n${filtered}\n=== END ARTIFACT: ${fp} ===`
+    );
   }
   if (artifactBlocks.length > 0) {
     prioritySections.push({
@@ -481,7 +624,7 @@ export async function buildAgentContext(
     if (!raw || !raw.trim()) continue;
     const hash = liveArtifactHashes[fp] || createContentHash(raw);
     if (!addRef({ kind: 'VFS_FILE', id: fp, contentHash: hash })) continue;
-    vfsBlocks.push(`--- VFS FILE: ${fp} (hash:${hash.slice(0, 8)}) ---\n${raw}`);
+    vfsBlocks.push(`--- VFS FILE: ${fp} ${evidenceTag} (hash:${hash.slice(0, 8)}) ---\n${raw}`);
   }
   if (vfsBlocks.length > 0) {
     prioritySections.push({
@@ -493,15 +636,57 @@ export async function buildAgentContext(
     });
   }
 
-  // P5: Shared Compact Continuity Index + Selective SSD Memory
+  // P5: Shared Compact Continuity Index + Selective SSD Memory + Typed Optional-Input Assumptions
   const p5Parts: string[] = [];
   if (continuity.establishedFacts.length > 0 || continuity.unresolvedQuestionIds.length > 0) {
     p5Parts.push(
       `=== CONTINUITY SUMMARY (v${continuity.version} | prevMode=${continuity.lastInteractionMode}) ===\n` +
-        continuity.establishedFacts.slice(0, 8).map((f) => `- ${f.statement}`).join('\n') +
+        continuity.establishedFacts
+          .slice(0, 8)
+          .map((f) => `- ${evidenceTag} ${f.statement}`)
+          .join('\n') +
         (continuity.unresolvedQuestionIds.length > 0
-          ? `\nUnresolved Issues: ${continuity.unresolvedQuestionIds.join(', ')}`
+          ? `\n- ${formatProvenanceTag('UNRESOLVED_DISCUSSION')} Unresolved Issues (DO NOT ASSUME AS REQUIREMENT): ${continuity.unresolvedQuestionIds.join(', ')}`
           : '')
+    );
+  }
+  const autoOptionalAssumptions: string[] = [...(input.optionalInputAssumptions || [])];
+  if (mode === 'EXECUTION') {
+    try {
+      const stageContract = getStageContract(stageName);
+      for (const req of stageContract.inputArtifacts) {
+        if (
+          (req.missingBehaviour === 'WARN' || req.missingBehaviour === 'USE_FALLBACK') &&
+          !vfsContents.get(req.name)?.trim()
+        ) {
+          autoOptionalAssumptions.push(
+            `Optional artifact '${req.name}' (${req.contract}) not present; use architecture/workspace evidence instead of fabricating an unnecessary layer.`
+          );
+        }
+      }
+    } catch {
+      // Non-pipeline agent
+    }
+  }
+  if (autoOptionalAssumptions.length > 0) {
+    const assumptionTag = formatProvenanceTag('AGENT_ASSUMPTION');
+    p5Parts.push(
+      `=== OMITTED OPTIONAL INPUT ASSUMPTIONS ===\n` +
+        Array.from(new Set(autoOptionalAssumptions))
+          .map((a) => (a.includes('[AGENT_ASSUMPTION') ? `- ${a}` : `- ${assumptionTag} ${a}`))
+          .join('\n')
+    );
+  }
+  if (staleCommittedDecisions.length > 0) {
+    const unresolvedTag = formatProvenanceTag('UNRESOLVED_DISCUSSION');
+    p5Parts.push(
+      `=== STALE MEETING DECISIONS (DOWNGRADED TO UNRESOLVED) ===\n` +
+        staleCommittedDecisions
+          .map(
+            ({ decision, staleReason }) =>
+              `- ${unresolvedTag} [UNRESOLVED — DO NOT ASSUME] ${decision.title}: ${decision.decision} (${staleReason})`
+          )
+          .join('\n')
     );
   }
   if (ssdMemory.block) {
@@ -519,11 +704,12 @@ export async function buildAgentContext(
   // P6: Collaboration projection context (explicit authority labels on non-committed proposals + relevant thread msgs)
   if (mode === 'COLLABORATION') {
     const collabParts: string[] = [];
+    const unresolvedTag = formatProvenanceTag('UNRESOLVED_DISCUSSION');
     const nonCommitted = decisions.filter((d) => d.status !== 'COMMITTED');
     if (nonCommitted.length > 0) {
       collabParts.push(
         `=== DISCUSSION DECISIONS (NON-BINDING UNLESS COMMITTED) ===\n` +
-          nonCommitted.map((d) => `- [${d.status}] ${d.title}: ${d.decision}`).join('\n')
+          nonCommitted.map((d) => `- ${unresolvedTag} [${d.status}] ${d.title}: ${d.decision}`).join('\n')
       );
     }
     if (threadMessages.length > 0) {
@@ -534,7 +720,7 @@ export async function buildAgentContext(
         `=== THREAD DISCUSSION MESSAGES ===\n` +
           threadMessages
             .reverse()
-            .map((m) => `- [${m.authorName} | ${m.messageType}]: ${m.content.slice(0, 400)}`)
+            .map((m) => `- ${unresolvedTag} [${m.authorName} | ${m.messageType}]: ${m.content.slice(0, 400)}`)
             .join('\n')
       );
     }

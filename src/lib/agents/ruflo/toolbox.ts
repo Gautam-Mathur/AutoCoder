@@ -62,6 +62,8 @@ export interface ToolExecutionContext {
   stageName?: string;
   isSetupOperation?: boolean;
   allowedMutationPaths?: string[];
+  allowTierAHelperGrant?: boolean;
+  activeOwnerModule?: string;
 }
 
 function resolveConversationProjectDir(conversationId: string): string {
@@ -231,6 +233,8 @@ export const TOOL_REGISTRY: ToolDefinition[] = [
         stageName: ctx.stageName,
         isSetupOperation: ctx.isSetupOperation,
         allowedMutationPaths: ctx.allowedMutationPaths,
+        allowTierAHelperGrant: ctx.allowTierAHelperGrant,
+        activeOwnerModule: ctx.activeOwnerModule,
       });
       await prisma.workspaceFileActivity.create({
         data: {
@@ -508,10 +512,12 @@ export const TOOL_REGISTRY: ToolDefinition[] = [
       const ctx = typeof contextOrConversationId === 'string'
         ? ({ conversationId: contextOrConversationId, pipelineRunId: '' } as ToolExecutionContext)
         : contextOrConversationId;
+      const isExecutionStage = ctx.stageName === 'Coder' || ctx.stageName === 'Debugger';
       const contextText = await getRelevantMeetingContext({
         conversationId: ctx.conversationId,
         targetFiles: args.file_path ? [args.file_path] : [],
         threadId: args.thread_id || null,
+        mode: isExecutionStage ? 'EXECUTION' : 'COLLABORATION',
       });
       return { enabled: true, context: contextText || 'No Meeting Room context yet.' };
     },
@@ -541,11 +547,13 @@ export const TOOL_REGISTRY: ToolDefinition[] = [
         orderBy: [{ status: 'asc' }, { updatedAt: 'desc' }],
       });
       if (!room) return { roomFound: false, messages: [] };
+      const isExecutionStage = ctx.stageName === 'Coder' || ctx.stageName === 'Debugger';
       const take = Math.min(Math.max(args.limit || 15, 1), 50);
       const msgs = await prisma.meetingMessage.findMany({
         where: {
           roomId: room.id,
           ...(args.thread_id ? { threadId: args.thread_id } : {}),
+          ...(isExecutionStage ? { messageType: 'STATUS_UPDATE' } : {}),
         },
         orderBy: { createdAt: 'desc' },
         take,

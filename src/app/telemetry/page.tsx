@@ -32,6 +32,79 @@ interface TelemetryData {
   tokenUsage: Array<{ name: string; tokens: number; percentage: number }>;
   latencyHistory: Array<{ stage: string; timeMs: number }>;
   toolFrequency: Array<{ tool: string; count: number }>;
+  activeRun?: {
+    id: string;
+    state: string;
+    currentStage: string | null;
+    attempt: number;
+    updatedAt: string;
+  } | null;
+  stageExecutions?: Array<{
+    id: string;
+    stageName: string;
+    attempt: number;
+    state: string;
+    startedAt: string;
+    completedAt: string | null;
+    error: string | null;
+  }>;
+  pipelineEvents?: Array<{
+    id: string;
+    sequence: number;
+    eventType: string;
+    stageName: string | null;
+    payload: Record<string, any>;
+    createdAt: string;
+  }>;
+  raidPlus?: {
+    promptEvents: Array<{
+      id: string;
+      stageName: string | null;
+      agentName?: string;
+      role?: string;
+      autonomyTier?: string;
+      modelTag?: string;
+      mode?: string;
+      targetFile?: string | null;
+      systemPromptHash?: string;
+      promptVersion?: string;
+      policyVersion?: string;
+      provenanceTags?: string[];
+      dataSections?: string[];
+      integrityStatus?: string;
+      integrityChecksPassed?: string[];
+      integrityWarnings?: string[];
+      cacheHit?: boolean;
+      estimatedInputTokens?: number | null;
+      rolePreview?: string;
+      guardrailsPreview?: string;
+      guidelinesPreview?: string;
+      actionPreview?: string;
+      dataPreview?: string;
+      createdAt: string;
+    }>;
+    acceptanceEvents: Array<{
+      id: string;
+      stageName: string | null;
+      attempt?: number;
+      status?: string;
+      assumptionsCount?: number;
+      assumptions?: string[];
+      unresolvedQuestionsCount?: number;
+      unresolvedQuestions?: string[];
+      evidenceRefsCount?: number;
+      createdAt: string;
+    }>;
+    scopeGrants: Array<{
+      tier: string;
+      requestedPath: string;
+      ownerModule: string | null;
+      granted: boolean;
+      reason: string;
+      escalationType?: string;
+      timestamp: string;
+    }>;
+  };
 }
 
 interface RuntimePerfData {
@@ -86,7 +159,7 @@ export default function TelemetryDashboard() {
   const [currentStage, setCurrentStage] = useState<string>('Queen');
   const [selectedLog, setSelectedLog] = useState<any | null>(null);
   const [runtimePerf, setRuntimePerf] = useState<RuntimePerfData | null>(null);
-  const [telemetrySubTab, setTelemetrySubTab] = useState<'inflow' | 'thought' | 'outflow' | 'orchestration' | 'schema' | 'ledger' | 'memory'>('inflow');
+  const [telemetrySubTab, setTelemetrySubTab] = useState<'inflow' | 'thought' | 'outflow' | 'orchestration' | 'schema' | 'ledger' | 'memory' | 'raid'>('inflow');
 
   const categorizeLog = (log: LogRecord): string => {
     const stage = (log.stage || '').toLowerCase();
@@ -163,6 +236,10 @@ export default function TelemetryDashboard() {
       if (telRes.ok) {
         const telData = await telRes.json();
         setTelemetry(telData);
+      } else if ((logsRes.status === 404 || telRes.status === 404) && conversationsList.length > 0) {
+        setActiveId(conversationsList[0].id);
+        setActiveTitle(conversationsList[0].title);
+        return;
       }
     } catch (e) {
       console.error(e);
@@ -466,6 +543,171 @@ export default function TelemetryDashboard() {
       <AgentModelRoutingTable agentModels={agentModels} />
 
       {/* Bento Grid: Charts */}
+      {/* Live Pipeline X-Ray (11-Stage Execution Strip + RAID+ Prompt Breakdown + Real-Time Event Stream) */}
+      <div className="bg-slate-900 border border-slate-700 rounded-lg p-4 font-mono space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span className={`w-2 h-2 rounded-full ${telemetry?.activeRun?.state === 'RUNNING' ? 'bg-emerald-400 animate-pulse' : telemetry?.activeRun?.state === 'FAILED' ? 'bg-rose-400' : telemetry?.activeRun ? 'bg-indigo-400' : 'bg-slate-500'}`} />
+            <span className="text-xs font-bold text-slate-100 uppercase tracking-wider">
+              Pipeline X-Ray &amp; RAID+ Internals — {telemetry?.activeRun?.state || 'IDLE'}
+            </span>
+            {telemetry?.activeRun?.currentStage && (
+              <span className="px-2 py-0.5 rounded bg-indigo-950/70 text-indigo-300 border border-indigo-700/50 text-[10px]">
+                Stage: {telemetry.activeRun.currentStage} (Attempt {telemetry.activeRun.attempt})
+              </span>
+            )}
+          </div>
+          <span className="text-[10px] text-slate-500">
+            {telemetry?.activeRun ? `Run ${telemetry.activeRun.id.slice(0, 8)}` : 'No active/past pipeline run for this project yet'}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-3 sm:grid-cols-6 lg:grid-cols-11 gap-1.5">
+          {['Queen', 'Planner', 'Architect', 'System', 'Designer', 'Blueprinter', 'Coder', 'Tester', 'Debugger', 'Security', 'Reviewer'].map((stage) => {
+            const execs = (telemetry?.stageExecutions || []).filter((s) => s.stageName === stage);
+            const latest = execs[execs.length - 1];
+            const state = latest?.state || 'PENDING';
+            const badgeCls =
+              state === 'RUNNING'
+                ? 'border-amber-500/70 bg-amber-950/40 text-amber-300 animate-pulse'
+                : state === 'ACCEPTED' || state === 'COMPLETED'
+                ? 'border-emerald-600/60 bg-emerald-950/40 text-emerald-300'
+                : state === 'FAILED'
+                ? 'border-rose-600/60 bg-rose-950/40 text-rose-300'
+                : 'border-slate-800 bg-slate-950/50 text-slate-500';
+            return (
+              <div key={stage} className={`border rounded px-2 py-1.5 text-[10px] ${badgeCls}`}>
+                <div className="font-bold truncate">{stage}</div>
+                <div className="text-[9px] opacity-80">{state}{latest ? ` #${latest.attempt}` : ''}</div>
+              </div>
+            );
+          })}
+        </div>
+
+        {(() => {
+          const latestPrompt = telemetry?.raidPlus?.promptEvents?.[0];
+          const latestAccept = telemetry?.raidPlus?.acceptanceEvents?.[0];
+          return (
+            <div className="space-y-2">
+              <div className="grid grid-cols-1 md:grid-cols-4 gap-2 text-[10px]">
+                <div className="bg-slate-950/70 border border-slate-800 rounded p-2.5">
+                  <div className="text-[9px] text-slate-500 uppercase font-bold">1. R+I (Static KV Prefix)</div>
+                  <div className="text-indigo-300 font-bold mt-1">
+                    {latestPrompt?.agentName || telemetry?.activeRun?.currentStage || '—'} · {latestPrompt?.mode || 'EXECUTION'}
+                  </div>
+                  <div className="text-slate-400 mt-0.5">
+                    KV: {latestPrompt?.systemPromptHash ? String(latestPrompt.systemPromptHash).slice(0, 10) : '—'} ·{' '}
+                    <span className={latestPrompt?.cacheHit ? 'text-emerald-400' : 'text-slate-400'}>
+                      {latestPrompt ? (latestPrompt.cacheHit ? 'CACHE HIT' : 'CACHE MISS') : 'AWAITING'}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="bg-slate-950/70 border border-slate-800 rounded p-2.5">
+                  <div className="text-[9px] text-slate-500 uppercase font-bold">2. A+D (Task &amp; Provenance)</div>
+                  <div className="text-slate-200 font-bold mt-1 truncate">
+                    {latestPrompt?.targetFile || (latestPrompt ? 'Stage-level artifact' : '—')}
+                  </div>
+                  <div className="flex flex-wrap gap-1 mt-1">
+                    {(latestPrompt?.provenanceTags || []).map((t) => (
+                      <span key={t} className="px-1 py-0.5 rounded bg-indigo-950/60 text-indigo-300 text-[8px]">
+                        {t}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="bg-slate-950/70 border border-slate-800 rounded p-2.5">
+                  <div className="text-[9px] text-slate-500 uppercase font-bold">3. Integrity &amp; Scope Gate</div>
+                  <div className="text-sky-300 font-bold mt-1">
+                    {latestPrompt?.integrityStatus || 'AWAITING'}
+                  </div>
+                  <div className="text-slate-400 mt-0.5">
+                    Tokens: {latestPrompt?.estimatedInputTokens ?? '—'} · Scope Grants: {telemetry?.raidPlus?.scopeGrants?.filter((g) => g.granted).length ?? 0}
+                  </div>
+                </div>
+
+                <div className="bg-slate-950/70 border border-slate-800 rounded p-2.5">
+                  <div className="text-[9px] text-slate-500 uppercase font-bold">4. Semi-Structured Acceptance</div>
+                  <div className={`font-bold mt-1 ${
+                    latestAccept?.status === 'ACCEPTED'
+                      ? 'text-emerald-300'
+                      : latestAccept?.status === 'ACCEPTED_WITH_WARNINGS'
+                      ? 'text-amber-300'
+                      : latestAccept?.status
+                      ? 'text-rose-300'
+                      : 'text-slate-400'
+                  }`}>
+                    {latestAccept?.status || 'AWAITING'}
+                  </div>
+                  <div className="text-slate-400 mt-0.5">
+                    Assumptions: {latestAccept?.assumptionsCount ?? 0} · Unresolved: {latestAccept?.unresolvedQuestionsCount ?? 0}
+                  </div>
+                </div>
+              </div>
+
+              {latestPrompt && (latestPrompt.rolePreview || latestPrompt.guardrailsPreview || latestPrompt.guidelinesPreview || latestPrompt.actionPreview || latestPrompt.dataPreview) && (
+                <details className="bg-slate-950/70 border border-slate-800 rounded p-2.5">
+                  <summary className="cursor-pointer text-[10px] font-bold text-cyan-300 uppercase tracking-wider">
+                    Inspect Latest RAID+ Prompt Understanding Layers ({latestPrompt.agentName || latestPrompt.stageName})
+                  </summary>
+                  <div className="mt-2 grid grid-cols-1 lg:grid-cols-2 gap-2 text-[9px]">
+                    {latestPrompt.rolePreview && (
+                      <div>
+                        <div className="text-indigo-400 font-bold mb-0.5">R — Role</div>
+                        <pre className="p-2 bg-slate-900 rounded whitespace-pre-wrap text-slate-300">{latestPrompt.rolePreview}</pre>
+                      </div>
+                    )}
+                    {latestPrompt.guardrailsPreview && (
+                      <div>
+                        <div className="text-rose-400 font-bold mb-0.5">I — Mandatory Guardrails (KV Prefix)</div>
+                        <pre className="p-2 bg-slate-900 rounded whitespace-pre-wrap text-slate-300">{latestPrompt.guardrailsPreview}</pre>
+                      </div>
+                    )}
+                    {latestPrompt.guidelinesPreview && (
+                      <div>
+                        <div className="text-amber-300 font-bold mb-0.5">I — Core &amp; Task Guidelines</div>
+                        <pre className="p-2 bg-slate-900 rounded whitespace-pre-wrap text-slate-300">{latestPrompt.guidelinesPreview}</pre>
+                      </div>
+                    )}
+                    {latestPrompt.actionPreview && (
+                      <div>
+                        <div className="text-emerald-300 font-bold mb-0.5">A — Action</div>
+                        <pre className="p-2 bg-slate-900 rounded whitespace-pre-wrap text-slate-300">{latestPrompt.actionPreview}</pre>
+                      </div>
+                    )}
+                    {latestPrompt.dataPreview && (
+                      <div className="lg:col-span-2">
+                        <div className="text-cyan-300 font-bold mb-0.5">D — Provenance-Tagged Data Preview</div>
+                        <pre className="p-2 bg-slate-900 rounded whitespace-pre-wrap text-slate-300 max-h-48 overflow-y-auto">{latestPrompt.dataPreview}</pre>
+                      </div>
+                    )}
+                  </div>
+                </details>
+              )}
+            </div>
+          );
+        })()}
+
+        {telemetry?.pipelineEvents && telemetry.pipelineEvents.length > 0 && (
+          <div className="max-h-48 overflow-y-auto bg-slate-950/70 border border-slate-800 rounded p-2.5 space-y-1 text-[10px]">
+            {telemetry.pipelineEvents.slice(0, 25).map((ev) => (
+              <div key={ev.id} className="flex items-start gap-2 border-b border-slate-900 pb-1 last:border-0">
+                <span className="text-slate-600 shrink-0">#{ev.sequence}</span>
+                <span className="px-1.5 py-0.5 rounded bg-slate-800 text-cyan-300 shrink-0 text-[9px]">{ev.eventType}</span>
+                {ev.stageName && <span className="text-indigo-300 font-bold shrink-0">{ev.stageName}</span>}
+                <span className="text-slate-400 truncate">
+                  {ev.payload?.targetFile ? `${ev.payload.targetFile} · ` : ''}
+                  {ev.payload?.status ? `status=${ev.payload.status} · ` : ''}
+                  {ev.payload?.systemPromptHash ? `KV=${String(ev.payload.systemPromptHash).slice(0, 8)} · ` : ''}
+                  {ev.payload?.provenanceTags?.length ? `[${ev.payload.provenanceTags.join(', ')}]` : ''}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         
         {/* Chart 1: Tool Execution Frequency */}
@@ -945,7 +1187,8 @@ export default function TelemetryDashboard() {
                 { id: 'orchestration', label: 'Stats' },
                 { id: 'schema', label: 'Schema' },
                 { id: 'ledger', label: 'Ledger' },
-                { id: 'memory', label: 'Memory' }
+                { id: 'memory', label: 'Memory' },
+                { id: 'raid', label: 'RAID+' }
               ] as const).map(tab => (
                 <button
                   key={tab.id}
@@ -1031,6 +1274,191 @@ export default function TelemetryDashboard() {
                   <pre className="p-3 bg-slate-900 border border-slate-800 rounded overflow-x-auto select-text">
                     {JSON.stringify(selectedLog.executionMemory, null, 2)}
                   </pre>
+                </div>
+              )}
+
+              {telemetrySubTab === 'raid' && (
+                <div className="space-y-4">
+                  <div>
+                    <div className="text-slate-400 font-bold mb-1.5 uppercase text-[9px] tracking-wider">
+                      Prompt &amp; KV-Cache Stability ({telemetry?.raidPlus?.promptEvents?.length ?? 0})
+                    </div>
+                    {!telemetry?.raidPlus?.promptEvents?.length ? (
+                      <div className="p-3 bg-slate-900 border border-slate-800 rounded text-slate-500">
+                        No RAID_PROMPT_COMPOSED events recorded for this project yet.
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        {telemetry.raidPlus.promptEvents.slice(0, 12).map((ev) => (
+                          <div key={ev.id} className="p-3 bg-slate-900 border border-slate-800 rounded space-y-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-indigo-400 font-bold">{ev.agentName || ev.stageName}</span>
+                              {ev.role && <span className="text-slate-300">({ev.role})</span>}
+                              {ev.autonomyTier && (
+                                <span className="px-1.5 py-0.5 rounded bg-purple-950/60 text-purple-300 border border-purple-800/40 text-[9px]">
+                                  {ev.autonomyTier}{ev.modelTag ? ` · ${ev.modelTag}` : ''}
+                                </span>
+                              )}
+                              <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">{ev.mode || 'EXECUTION'}</span>
+                              {ev.systemPromptHash && (
+                                <span className="px-1.5 py-0.5 rounded bg-emerald-950/60 text-emerald-300 border border-emerald-800/50">
+                                  KV:{ev.systemPromptHash.slice(0, 10)}
+                                </span>
+                              )}
+                              <span className={`px-1.5 py-0.5 rounded ${ev.cacheHit ? 'bg-emerald-900/50 text-emerald-300' : 'bg-slate-800 text-slate-400'}`}>
+                                {ev.cacheHit ? 'CACHE HIT' : 'CACHE MISS'}
+                              </span>
+                              {ev.integrityStatus && (
+                                <span className="px-1.5 py-0.5 rounded bg-sky-950/60 text-sky-300">
+                                  Gate: {ev.integrityStatus} ({ev.integrityChecksPassed?.length ?? 0} checks)
+                                </span>
+                              )}
+                              {ev.targetFile && <span className="text-amber-300">{ev.targetFile}</span>}
+                            </div>
+
+                            {ev.provenanceTags && ev.provenanceTags.length > 0 && (
+                              <div className="flex flex-wrap items-center gap-1">
+                                <span className="text-[9px] text-slate-500 mr-1">Provenance:</span>
+                                {ev.provenanceTags.map((tag) => (
+                                  <span key={tag} className="px-1.5 py-0.5 rounded bg-indigo-950/60 text-indigo-300 border border-indigo-800/40 text-[9px]">
+                                    {tag}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+
+                            {ev.dataSections && ev.dataSections.length > 0 && (
+                              <div className="flex flex-wrap items-center gap-1">
+                                <span className="text-[9px] text-slate-500 mr-1">D-Sections:</span>
+                                {ev.dataSections.map((sec) => (
+                                  <span key={sec} className="px-1.5 py-0.5 rounded bg-slate-800/80 text-slate-300 text-[9px]">
+                                    {sec}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+
+                            {(ev.rolePreview || ev.guardrailsPreview || ev.guidelinesPreview || ev.actionPreview || ev.dataPreview) && (
+                              <details className="bg-slate-950/70 border border-slate-800/80 rounded p-2">
+                                <summary className="cursor-pointer text-[9px] font-bold text-cyan-300 uppercase tracking-wider">
+                                  Inspect Full RAID+ Prompt Layers (R · I · A · D · Integrity Gate)
+                                </summary>
+                                <div className="mt-2 space-y-2 text-[9px]">
+                                  {ev.rolePreview && (
+                                    <div>
+                                      <div className="text-indigo-400 font-bold mb-0.5">R — Role</div>
+                                      <pre className="p-2 bg-slate-900 rounded whitespace-pre-wrap text-slate-300">{ev.rolePreview}</pre>
+                                    </div>
+                                  )}
+                                  {ev.guardrailsPreview && (
+                                    <div>
+                                      <div className="text-rose-400 font-bold mb-0.5">I — Mandatory Guardrails (Static KV Prefix)</div>
+                                      <pre className="p-2 bg-slate-900 rounded whitespace-pre-wrap text-slate-300">{ev.guardrailsPreview}</pre>
+                                    </div>
+                                  )}
+                                  {ev.guidelinesPreview && (
+                                    <div>
+                                      <div className="text-amber-300 font-bold mb-0.5">I — Core &amp; Task Guidelines</div>
+                                      <pre className="p-2 bg-slate-900 rounded whitespace-pre-wrap text-slate-300">{ev.guidelinesPreview}</pre>
+                                    </div>
+                                  )}
+                                  {ev.actionPreview && (
+                                    <div>
+                                      <div className="text-emerald-300 font-bold mb-0.5">A — Action</div>
+                                      <pre className="p-2 bg-slate-900 rounded whitespace-pre-wrap text-slate-300">{ev.actionPreview}</pre>
+                                    </div>
+                                  )}
+                                  {ev.dataPreview && (
+                                    <div>
+                                      <div className="text-cyan-300 font-bold mb-0.5">D — Provenance-Tagged Data Preview</div>
+                                      <pre className="p-2 bg-slate-900 rounded whitespace-pre-wrap text-slate-300 max-h-48 overflow-y-auto">{ev.dataPreview}</pre>
+                                    </div>
+                                  )}
+                                  {ev.integrityChecksPassed && ev.integrityChecksPassed.length > 0 && (
+                                    <div>
+                                      <div className="text-sky-300 font-bold mb-0.5">Integrity Gate Checks Passed</div>
+                                      <div className="text-slate-400">{ev.integrityChecksPassed.join(' · ')}</div>
+                                    </div>
+                                  )}
+                                </div>
+                              </details>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div>
+                    <div className="text-slate-400 font-bold mb-1.5 uppercase text-[9px] tracking-wider">
+                      Semi-Structured Acceptance ({telemetry?.raidPlus?.acceptanceEvents?.length ?? 0})
+                    </div>
+                    {!telemetry?.raidPlus?.acceptanceEvents?.length ? (
+                      <div className="p-3 bg-slate-900 border border-slate-800 rounded text-slate-500">
+                        No RAID_ACCEPTANCE_EVALUATED events recorded yet.
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {telemetry.raidPlus.acceptanceEvents.slice(0, 12).map((ev) => (
+                          <div key={ev.id} className="p-2.5 bg-slate-900 border border-slate-800 rounded space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-indigo-400 font-bold">{ev.stageName}</span>
+                              <span className={`px-1.5 py-0.5 rounded font-bold ${
+                                ev.status === 'ACCEPTED'
+                                  ? 'bg-emerald-950/70 text-emerald-300'
+                                  : ev.status === 'ACCEPTED_WITH_WARNINGS'
+                                  ? 'bg-amber-950/70 text-amber-300'
+                                  : 'bg-rose-950/70 text-rose-300'
+                              }`}>
+                                {ev.status || 'UNKNOWN'}
+                              </span>
+                              <span className="text-slate-400">
+                                Assumptions: {ev.assumptionsCount ?? 0} · Unresolved: {ev.unresolvedQuestionsCount ?? 0} · Evidence Refs: {ev.evidenceRefsCount ?? 0}
+                              </span>
+                            </div>
+                            {ev.assumptions && ev.assumptions.length > 0 && (
+                              <div className="text-amber-300/90 text-[9px]">
+                                Assumptions: {ev.assumptions.join(' | ')}
+                              </div>
+                            )}
+                            {ev.unresolvedQuestions && ev.unresolvedQuestions.length > 0 && (
+                              <div className="text-rose-300/90 text-[9px]">
+                                Unresolved: {ev.unresolvedQuestions.join(' | ')}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div>
+                    <div className="text-slate-400 font-bold mb-1.5 uppercase text-[9px] tracking-wider">
+                      Controlled Scope Expansion ({telemetry?.raidPlus?.scopeGrants?.length ?? 0})
+                    </div>
+                    {!telemetry?.raidPlus?.scopeGrants?.length ? (
+                      <div className="p-3 bg-slate-900 border border-slate-800 rounded text-slate-500">
+                        No Tier A helper grants or Tier B escalations recorded for the latest run.
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {telemetry.raidPlus.scopeGrants.map((g, i) => (
+                          <div key={`${g.requestedPath}-${i}`} className="p-2.5 bg-slate-900 border border-slate-800 rounded">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className={`px-1.5 py-0.5 rounded font-bold ${
+                                g.granted ? 'bg-emerald-950/70 text-emerald-300' : 'bg-rose-950/70 text-rose-300'
+                              }`}>
+                                {g.granted ? 'TIER A GRANTED' : g.escalationType || 'TIER B BLOCKED'}
+                              </span>
+                              <span className="text-slate-200">{g.requestedPath}</span>
+                              {g.ownerModule && <span className="text-indigo-300">({g.ownerModule})</span>}
+                            </div>
+                            <div className="text-slate-400 mt-1 text-[9px]">{g.reason}</div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
             </div>

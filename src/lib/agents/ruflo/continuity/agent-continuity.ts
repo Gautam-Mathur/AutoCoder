@@ -7,6 +7,7 @@ import {
   loadContinuityFromSsd,
   saveContinuityToSsd,
 } from '../memory-storage';
+import { registerProjectPurgeListener } from '../project-cleanup-hooks';
 
 export type InteractionMode = 'EXECUTION' | 'COLLABORATION';
 
@@ -276,11 +277,11 @@ export function invalidateContinuityBySource(params: {
 
   for (const [key, state] of store.entries()) {
     if (state.conversationId !== params.conversationId) continue;
+    const normSourcePath = params.sourceFilePath?.toLowerCase();
     const matchesFile =
-      params.sourceFilePath &&
-      state.establishedFacts.some(
-        (f) => f.sourceFilePath?.toLowerCase() === params.sourceFilePath!.toLowerCase()
-      );
+      Boolean(normSourcePath) &&
+      (state.establishedFacts.some((f) => f.sourceFilePath?.toLowerCase() === normSourcePath) ||
+        Object.keys(state.sourceHashes || {}).some((k) => k.toLowerCase() === normSourcePath));
     const matchesDecision =
       params.decisionId &&
       (state.acceptedDecisionIds.includes(params.decisionId) ||
@@ -309,8 +310,16 @@ export async function promoteDecisionAuthority(params: {
   actor: string;
   reconciledWithContracts?: boolean;
   supportingEvidence?: string;
+  referencedArtifactHashes?: Record<string, string>;
 }) {
-  const { decisionId, targetStatus, actor, reconciledWithContracts = false, supportingEvidence } = params;
+  const {
+    decisionId,
+    targetStatus,
+    actor,
+    reconciledWithContracts = false,
+    supportingEvidence,
+    referencedArtifactHashes,
+  } = params;
 
   if (actor !== 'Queen' && actor !== 'Human') {
     throw new Error(
@@ -342,6 +351,7 @@ export async function promoteDecisionAuthority(params: {
     status: targetStatus,
     actor,
     supportingEvidence: supportingEvidence || existing.supportingEvidence,
+    ...(referencedArtifactHashes ? { referencedArtifactHashes } : {}),
   });
 
   if (existing.room?.conversationId) {
@@ -354,3 +364,7 @@ export async function promoteDecisionAuthority(params: {
 export function clearContinuityStoreForTests(): void {
   getStore().clear();
 }
+
+registerProjectPurgeListener('agent-continuity', (conversationId) =>
+  invalidateContinuityBySource({ conversationId })
+);

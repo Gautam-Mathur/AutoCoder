@@ -1,11 +1,43 @@
 import { CONTRACT_VERSIONS, StageName } from './versions';
 export type { StageName };
 
+export type ProvenanceMinimumTrust =
+  | 'AGENT_ASSUMPTION'
+  | 'COMMITTED_DECISION'
+  | 'WORKSPACE_EVIDENCE'
+  | 'USER_REQUIREMENT';
+
+export type MissingInputBehaviour = 'BLOCK' | 'WARN' | 'USE_FALLBACK';
+
+export type InputPolicyTier = 'REQUIRED' | 'RECOMMENDED' | 'OPTIONAL';
+
 export type StageInputArtifact = {
   name: string;
   contract: string;
   minVersion: string;
+  tier?: InputPolicyTier;
+  purpose?: string;
+  minimumTrust?: ProvenanceMinimumTrust;
+  missingBehaviour?: MissingInputBehaviour;
 };
+
+export interface ArtifactRequirementPolicy {
+  artifactType: string;
+  contract: string;
+  minVersion: string;
+  purpose: string;
+  minimumTrust: ProvenanceMinimumTrust;
+  missingBehaviour: MissingInputBehaviour;
+}
+
+export interface StageInputPolicy {
+  required: ArtifactRequirementPolicy[];
+  recommended: ArtifactRequirementPolicy[];
+  optional: ArtifactRequirementPolicy[];
+  fallbackSources: Array<
+    'architecture.md' | 'workspace_vfs' | 'committed_decisions' | 'user_requirements'
+  >;
+}
 
 export type StageOutputArtifact = {
   name: string;
@@ -136,16 +168,28 @@ export const STAGE_CONTRACTS: Record<StageName, StageContract> = {
         name: 'architecture.md',
         contract: CONTRACT_VERSIONS.Architect.name,
         minVersion: CONTRACT_VERSIONS.Architect.version,
+        tier: 'REQUIRED',
+        purpose: 'Module structure and system design skeleton',
+        minimumTrust: 'WORKSPACE_EVIDENCE',
+        missingBehaviour: 'BLOCK',
       },
       {
         name: 'backend_spec.md',
         contract: CONTRACT_VERSIONS.System.name,
         minVersion: CONTRACT_VERSIONS.System.version,
+        tier: 'OPTIONAL',
+        purpose: 'Backend schema and API contract when project includes a backend layer',
+        minimumTrust: 'AGENT_ASSUMPTION',
+        missingBehaviour: 'WARN',
       },
       {
         name: 'ui_spec.md',
         contract: CONTRACT_VERSIONS.Designer.name,
         minVersion: CONTRACT_VERSIONS.Designer.version,
+        tier: 'OPTIONAL',
+        purpose: 'Frontend UI routes and component hierarchy when project includes a UI layer',
+        minimumTrust: 'AGENT_ASSUMPTION',
+        missingBehaviour: 'WARN',
       },
     ],
     outputArtifact: {
@@ -165,21 +209,37 @@ export const STAGE_CONTRACTS: Record<StageName, StageContract> = {
         name: 'blueprint.md',
         contract: CONTRACT_VERSIONS.Blueprinter.name,
         minVersion: CONTRACT_VERSIONS.Blueprinter.version,
+        tier: 'REQUIRED',
+        purpose: 'Authorized file ownership and dependency graph',
+        minimumTrust: 'WORKSPACE_EVIDENCE',
+        missingBehaviour: 'BLOCK',
       },
       {
         name: 'architecture.md',
         contract: CONTRACT_VERSIONS.Architect.name,
         minVersion: CONTRACT_VERSIONS.Architect.version,
+        tier: 'RECOMMENDED',
+        purpose: 'Cross-module architecture and runtime constraints',
+        minimumTrust: 'WORKSPACE_EVIDENCE',
+        missingBehaviour: 'BLOCK',
       },
       {
         name: 'backend_spec.md',
         contract: CONTRACT_VERSIONS.System.name,
         minVersion: CONTRACT_VERSIONS.System.version,
+        tier: 'OPTIONAL',
+        purpose: 'Conditional backend specification when project includes server routes or database persistence',
+        minimumTrust: 'AGENT_ASSUMPTION',
+        missingBehaviour: 'WARN',
       },
       {
         name: 'ui_spec.md',
         contract: CONTRACT_VERSIONS.Designer.name,
         minVersion: CONTRACT_VERSIONS.Designer.version,
+        tier: 'OPTIONAL',
+        purpose: 'Conditional UI specification when project includes client views',
+        minimumTrust: 'AGENT_ASSUMPTION',
+        missingBehaviour: 'WARN',
       },
     ],
     outputArtifact: {
@@ -295,4 +355,42 @@ export function getStageContract(stageName: string): StageContract {
     throw new Error(`Unknown stage contract requested: ${stageName}`);
   }
   return contract;
+}
+
+export function getStageInputPolicy(stageName: string): StageInputPolicy {
+  const contract = getStageContract(stageName);
+  const required: ArtifactRequirementPolicy[] = [];
+  const recommended: ArtifactRequirementPolicy[] = [];
+  const optional: ArtifactRequirementPolicy[] = [];
+
+  for (const input of contract.inputArtifacts) {
+    const policyItem: ArtifactRequirementPolicy = {
+      artifactType: input.name,
+      contract: input.contract,
+      minVersion: input.minVersion,
+      purpose: input.purpose || `Upstream artifact ${input.name} (${input.contract})`,
+      minimumTrust: input.minimumTrust || 'WORKSPACE_EVIDENCE',
+      missingBehaviour: input.missingBehaviour || 'BLOCK',
+    };
+    const tier = input.tier || 'REQUIRED';
+    if (tier === 'OPTIONAL') {
+      optional.push(policyItem);
+    } else if (tier === 'RECOMMENDED') {
+      recommended.push(policyItem);
+    } else {
+      required.push(policyItem);
+    }
+  }
+
+  return {
+    required,
+    recommended,
+    optional,
+    fallbackSources: [
+      'architecture.md',
+      'workspace_vfs',
+      'committed_decisions',
+      'user_requirements',
+    ],
+  };
 }

@@ -7,6 +7,7 @@ import {
   invalidateSsdCacheEntries,
   putSsdCacheEntry,
 } from '../cache/ssd-cache-manager';
+import { registerProjectPurgeListener } from '../project-cleanup-hooks';
 
 export const RETRIEVAL_ALGORITHM_VERSION = '2.0.0';
 export const CONTEXT_BUILDER_VERSION = '2.0.0';
@@ -400,3 +401,7 @@ export function clearAllContextCaches(): void {
     invalidations: 0,
   };
 }
+
+registerProjectPurgeListener('context-cache', (conversationId) =>
+  invalidateContextLayers({ conversationId })
+);

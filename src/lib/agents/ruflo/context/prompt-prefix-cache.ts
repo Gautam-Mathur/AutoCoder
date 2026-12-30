@@ -12,17 +12,18 @@ function getPrefixCache(): Map<string, string> {
 }
 
 /**
- * Section 5: Precompiles stable, deterministic system prompt prefixes keyed by agent & tool config.
+ * Section 5: Precompiles stable, deterministic system prompt prefixes keyed by agent, mode & tool config.
  * Keeping system prompts byte-for-byte stable lets Ollama/llama.cpp reuse its KV prefix cache across turns!
  */
 export function getPrecompiledSystemPrompt(params: {
   agentName: string;
+  mode?: 'EXECUTION' | 'COLLABORATION';
   basePrompt: string;
   constraintsBlock?: string;
   toolsSignature?: string;
   toolsGuidance?: string;
 }): string {
-  const key = `${params.agentName}::${params.toolsSignature || 'notools'}::${crypto
+  const key = `${params.agentName}::${params.mode || 'EXECUTION'}::${params.toolsSignature || 'notools'}::${crypto
     .createHash('md5')
     .update(`${params.basePrompt}|${params.constraintsBlock || ''}|${params.toolsGuidance || ''}`)
     .digest('hex')
