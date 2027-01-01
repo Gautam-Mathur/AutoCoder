@@ -15,6 +15,7 @@ describe('RAID+ Mode Parity & Canonical Registry', () => {
     for (const [agentName, def] of Object.entries(AGENT_DEFS)) {
       assert.strictEqual(def.name, agentName);
       assert.ok(def.role.length > 0);
+      assert.ok(def.identity.length > 0);
       assert.ok(def.specialization.length > 0);
       assert.ok(Array.isArray(def.tools));
     }
@@ -28,6 +29,7 @@ describe('RAID+ Mode Parity & Canonical Registry', () => {
       agentName: 'Architect',
       mode: 'EXECUTION',
       role: archDef.role,
+      identity: archDef.identity,
       specialization: archDef.specialization,
       roleBoundaries: archDef.roleBoundaries,
       autonomyTier: archDef.autonomyTier,
@@ -37,6 +39,7 @@ describe('RAID+ Mode Parity & Canonical Registry', () => {
       agentName: 'Coder',
       mode: 'EXECUTION',
       role: coderDef.role,
+      identity: coderDef.identity,
       specialization: coderDef.specialization,
       roleBoundaries: coderDef.roleBoundaries,
       autonomyTier: coderDef.autonomyTier,

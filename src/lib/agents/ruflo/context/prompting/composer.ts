@@ -10,6 +10,45 @@ import { getCoreModeGuidelines } from './guidelines';
 import type { ComposedRaidPrompt, ProvenanceTier, RaidPromptInput } from './types';
 
 /**
+ * Builds the stable professional identity section.
+ * It contains no target file, user request, retry state, or invocation action.
+ *
+ * @param input - Stable identity metadata for the agent role.
+ * @returns Formatted `[R — ROLE]` section string.
+ */
+export function buildRaidRoleHeader(
+  input: Pick<RaidPromptInput, 'agentName' | 'role' | 'identity' | 'specialization' | 'roleBoundaries'>
+): string {
+  const boundariesLine =
+    input.roleBoundaries && input.roleBoundaries.length > 0
+      ? `Role Boundaries: ${input.roleBoundaries.join('; ')}`
+      : '';
+
+  return [
+    `[R — ROLE]\nAgent: ${input.agentName}`,
+    `Professional Role: ${input.role}`,
+    `Identity & Decision Perspective: ${input.identity}`,
+    `Specialization: ${input.specialization}`,
+    boundariesLine,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+/**
+ * Preserves the existing registry prompt as a stage contract, not as role identity.
+ * The registry prompt's content and output scaffold are intentionally unchanged.
+ *
+ * @param baseSystemPrompt - Raw stage prompt from `registry/*.ts`.
+ * @returns Formatted `[I — STAGE CONTRACT]` block, or empty string when omitted.
+ */
+export function buildRaidStageContract(baseSystemPrompt?: string): string {
+  return baseSystemPrompt?.trim()
+    ? `[I — STAGE CONTRACT]\n${baseSystemPrompt.trim()}`
+    : '';
+}
+
+/**
  * Formats a {@link ProvenanceTier} into its canonical bracketed authority marker
  * (`IMMUTABLE` > `VERIFIED` > `OVERRIDABLE`).
  *
@@ -29,7 +68,7 @@ export function formatProvenanceTag(tier: ProvenanceTier): string {
 
 /**
  * Composes a RAID+ prompt cleanly split across Ollama KV-cache boundaries:
- * - systemPrompt: byte-stable [Role + Guardrails + Core Mode Guidelines + Base Prompt + Static Tool Protocol]
+ * - systemPrompt: byte-stable [Role Identity + Guardrails + Stage Contract + Core Mode Guidelines + Static Tool Protocol]
  * - userPrompt: dynamic [Action + Task Guidelines + Provenance-Tagged Data]
  */
 export function composeRaidPrompt(input: RaidPromptInput): ComposedRaidPrompt {
@@ -39,23 +78,13 @@ export function composeRaidPrompt(input: RaidPromptInput): ComposedRaidPrompt {
     autonomyTier: input.autonomyTier,
   });
 
-  // [R — ROLE] + [I — MANDATORY GUARDRAILS / CORE MODE GUIDELINES] live in systemPrompt (static per agent/mode/tools)
-  const boundariesLine =
-    input.roleBoundaries && input.roleBoundaries.length > 0
-      ? `Role Boundaries: ${input.roleBoundaries.join('; ')}`
-      : '';
-
-  const roleHeader = [
-    `[R — ROLE]\nYou are ${input.agentName} (${input.role}).`,
-    `Specialization: ${input.specialization}`,
-    boundariesLine,
-    input.baseSystemPrompt ? `Stage Charter:\n${input.baseSystemPrompt}` : '',
-  ]
-    .filter(Boolean)
-    .join('\n\n');
+  // Stable identity is isolated from the stage contract and invocation action.
+  const roleHeader = buildRaidRoleHeader(input);
+  const stageContract = buildRaidStageContract(input.baseSystemPrompt);
 
   const constraintsSection = [
     `[I — MANDATORY GUARDRAILS]\n${guardrails.map((g) => `- ${g}`).join('\n')}`,
+    stageContract,
     `[I — CORE MODE GUIDELINES (${input.mode})]\n${coreGuidelines}`,
     input.staticConstraints || '',
     input.modeSystemSuffix || '',
