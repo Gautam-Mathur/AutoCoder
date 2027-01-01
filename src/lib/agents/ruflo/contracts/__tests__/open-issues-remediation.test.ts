@@ -1,3 +1,11 @@
+/**
+ * @fileoverview Integration and security remediation test suite covering F-01 through F-14
+ * and contract convergence C-10 through C-22: session ownership, API key redaction,
+ * resume qualityGateOverride gating, stateless security gate regexes, npm_install injection
+ * checks, repair loop routing, workspace evidence bundles, artifact projection recovery,
+ * and cross-stage schema/version convergence.
+ */
+
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert';
 import { NextRequest } from 'next/server';
@@ -45,13 +53,20 @@ import { SECURITY_SCHEMA } from '../schemas/security';
 import { writeVirtualFile, generateWorkspaceManifest } from '../../vfs';
 import { abortPipelineExecution } from '../../pipeline-lifecycle';
 
+/** Verifies security, lifecycle, persistence, and contract convergence remediations F-01–F-14 and C-10–C-22. */
 describe('Open Issues & Contract Convergence Remediation Suite (F-01–F-14, C-10–C-22)', () => {
+  /** Unique test run prefix preventing DB collisions across runs. */
   const testPrefix = `open-remediation-${Date.now()}`;
+  /** Conversation owned by user-alpha. */
   const convOwnerA = `${testPrefix}-conv-owner-a`;
+  /** Conversation owned by user-beta. */
   const convOwnerB = `${testPrefix}-conv-owner-b`;
+  /** Active pipeline run ID for owner A. */
   const runIdA = `${testPrefix}-run-a`;
+  /** Running Coder stage execution ID for owner A. */
   const stageExecCoderA = `${testPrefix}-stage-coder-a`;
 
+  /** Seeds owner-scoped conversations, pipeline run, Coder execution, and accepted Architect/Blueprint specs. */
   before(async () => {
     await prisma.conversation.create({
       data: {
@@ -167,6 +182,7 @@ project-root/
     });
   });
 
+  /** Aborts any active orchestrator runs, cleans test database rows, and disconnects Prisma. */
   after(async () => {
     await abortPipelineExecution(convOwnerA).catch(() => {});
     await abortPipelineExecution(convOwnerB).catch(() => {});
@@ -195,6 +211,7 @@ project-root/
     await prisma.$disconnect();
   });
 
+  /** Verifies bearer session tokens authenticate the owner and reject cross-user access with HTTP 403. */
   it('F-03: enforces session authentication and conversation ownership across users', async () => {
     const tokenAlpha = createSessionToken('user-alpha');
     const tokenBeta = createSessionToken('user-beta');
@@ -219,6 +236,7 @@ project-root/
     }
   });
 
+  /** Verifies toPublicLLMSettings strips raw API keys while exposing boolean configured flags. */
   it('F-04: redacts raw provider API keys in toPublicLLMSettings projection', () => {
     const rawConfig = {
       id: 'default',
@@ -238,6 +256,7 @@ project-root/
     assert.strictEqual(projected.anthropicApiKeyConfigured, false);
   });
 
+  /** Verifies /api/pipeline/resume leaves qualityGateOverride false unless explicitly approved. */
   it('F-05: normal pipeline resume does not set qualityGateOverride unless action === approve_quality_gate', async () => {
     const tokenAlpha = createSessionToken('user-alpha');
     const resumeReq = new NextRequest('http://localhost:3000/api/pipeline/resume', {
@@ -264,6 +283,7 @@ project-root/
     await abortPipelineExecution(convOwnerA);
   });
 
+  /** Verifies validateSecurityGate catches secrets across consecutive lines, .env, JSON, and missing files. */
   it('F-14: validateSecurityGate uses stateless regexes across consecutive lines/files and scans .env/.json/.sql', () => {
     const fakeOpenAiKeyA = ['sk', '1234567890abcdef'.repeat(2) + '1234'].join('-');
     const fakeOpenAiKeyB = ['sk', 'abcdef1234567890'.repeat(2) + 'abcd'].join('-');
@@ -284,6 +304,7 @@ project-root/
     assert.ok(result.failedFiles.includes('src/missing.ts'), 'Missing required file must fail closed');
   });
 
+  /** Verifies isValidNpmPackageSpec and npm_install reject shell metacharacters and flag injection. */
   it('F-09/F-10: toolbox npm_install blocks command injection and validates npm package specifiers', async () => {
     assert.strictEqual(isValidNpmPackageSpec('lucide-react'), true);
     assert.strictEqual(isValidNpmPackageSpec('@radix-ui/react-dialog@^1.0.5'), true);
@@ -309,6 +330,7 @@ project-root/
     );
   });
 
+  /** Verifies verifyAndRepairWorkspace routes Tester FAIL -> Debugger -> Coder -> Tester PASS. */
   it('F-01: verifyAndRepairWorkspace routes Tester FAIL to Debugger and succeeds when next Tester cycle passes', async () => {
     const calls: string[] = [];
     let testerCount = 0;
@@ -351,6 +373,7 @@ project-root/
     assert.deepStrictEqual(calls, ['Tester', 'Debugger', 'Coder', 'Tester']);
   });
 
+  /** Verifies buildWorkspaceEvidenceBundle indexes non-control-plane files with EV-NNN IDs and hashes. */
   it('F-02: buildWorkspaceEvidenceBundle indexes non-control-plane files with EV-NNN IDs and SHA-256 hashes', async () => {
     await writeVirtualFile(convOwnerA, 'plan.md', '# Control Plane Plan', {
       pipelineRunId: runIdA,
@@ -378,6 +401,7 @@ project-root/
     assert.ok(!formatted.includes('plan.md'), 'Control plane files must be excluded from workspace evidence bundle');
   });
 
+  /** Verifies commitAcceptedArtifact separates contractHash from contentHash and reconciles PENDING projections. */
   it('F-07 & F-12: commitAcceptedArtifact tracks projectionStatus SYNCED, reconciles PENDING, and separates contractHash from contentHash', async () => {
     const planContent = `### Project Name\nDemo\n\n### Project Goal\nGoal\n\n### MVP Scope\n- Item\n\n### Technical Constraints\nNone\n\n### Risks\nNone`;
     const art = await commitAcceptedArtifact({
@@ -420,6 +444,7 @@ project-root/
     assert.strictEqual((afterReconcile as any)?.projectionStatus, 'SYNCED');
   });
 
+  /** Verifies all 11 stages converge on v1.2.0 across versions, schemas, registry, and WorkspaceManifest. */
   it('C-10 through C-22 & F-13: verifies runtime schema, version, and registry convergence across all 11 stages', async () => {
     const schemasByStage: Record<StageName, { contractName: string; version: string }> = {
       Queen: QUEEN_SCHEMA,

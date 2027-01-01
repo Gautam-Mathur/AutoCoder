@@ -1,3 +1,10 @@
+/**
+ * @fileoverview Unit tests for contract version compatibility checks, artifact
+ * consumability preconditions, canonical contract name enforcement, language
+ * policy selection, repair-plan file extraction, tiered input policies, and
+ * context provenance integrity gating.
+ */
+
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
 import {
@@ -13,7 +20,9 @@ import { getExpectedContractName, getExpectedContractVersion, commitAcceptedArti
 import { getTargetLanguagePolicy } from '../../coder-context';
 import { extractRepairPlanFromDebuggerOutput, normalizeFailures } from '../../repair-coordinator';
 
+/** Verifies contract compatibility, consumability, input policy tiers, and provenance boundaries. */
 describe('Contract Compatibility', () => {
+  /** Verifies semver compatibility passes when produced version meets or exceeds minVersion. */
   it('passes when produced version is greater than or equal to minVersion', () => {
     const res = checkArtifactCompatibility({
       produced: { name: 'plan.md', contract: 'PlannerOutput', version: '1.0.0' },
@@ -22,6 +31,7 @@ describe('Contract Compatibility', () => {
     assert.strictEqual(res.compatible, true);
   });
 
+  /** Verifies semver check fails with a version mismatch error when produced version is too low. */
   it('fails when produced version is less than minVersion', () => {
     const res = checkArtifactCompatibility({
       produced: { name: 'plan.md', contract: 'PlannerOutput', version: '0.9.0' },
@@ -31,6 +41,7 @@ describe('Contract Compatibility', () => {
     assert.match(res.error || '', /Version mismatch/);
   });
 
+  /** Verifies assertArtifactCompatibility throws a CONTRACT COMPATIBILITY ERROR on mismatch. */
   it('throws on assertArtifactCompatibility when incompatible', () => {
     assert.throws(
       () =>
@@ -43,6 +54,7 @@ describe('Contract Compatibility', () => {
     );
   });
 
+  /** Verifies artifact consumability requires ACCEPTED status along with matching hashes and versions. */
   it('verifies artifact consumable conditions strictly', () => {
     const valid = verifyArtifactConsumable({
       name: 'plan.md',
@@ -73,6 +85,7 @@ describe('Contract Compatibility', () => {
     assert.strictEqual(invalidStatus.consumable, false);
   });
 
+  /** Verifies getExpectedContractName maps all 11 stages canonically and throws on unknown stages. */
   it('proves getExpectedContractName returns canonical names and rejects unknown stages (Patch B)', () => {
     assert.strictEqual(getExpectedContractName('Queen'), 'QueenOutput');
     assert.strictEqual(getExpectedContractName('Planner'), 'PlannerOutput');
@@ -92,6 +105,7 @@ describe('Contract Compatibility', () => {
     );
   });
 
+  /** Verifies commitAcceptedArtifact rejects mismatched legacy contract names before persistence. */
   it('rejects conflicting contract names at persistence boundary with structured error (Patch B / RESUME-01)', async () => {
     await assert.rejects(
       async () => {
@@ -108,6 +122,7 @@ describe('Contract Compatibility', () => {
     );
   });
 
+  /** Verifies getTargetLanguagePolicy selects the right language and rules from file extension. */
   it('determines language policy accurately by file extension (Patch SAFE-F2A)', () => {
     const jsPolicy = getTargetLanguagePolicy('src/app.js');
     assert.strictEqual(jsPolicy.language, 'javascript');
@@ -124,6 +139,7 @@ describe('Contract Compatibility', () => {
     assert.strictEqual(jsonPolicy.language, 'json');
   });
 
+  /** Verifies extractRepairPlanFromDebuggerOutput targets Patches Applied files and ignores diagnostic-only mentions. */
   it('extracts repair plan prioritizing Patches Applied including root manifests (Patch SAFE-F1R)', () => {
     const debuggerOutput = `### Issues Addressed
 Diagnostic error in src/lib/unused.ts when referencing global config.
@@ -149,6 +165,7 @@ Syntax check passed.`;
     assert.strictEqual(plan.affectedFiles.includes('src/lib/unused.ts'), false);
   });
 
+  /** Verifies tiered StageInputPolicy warns on missing optional specs while blocking missing required inputs. */
   it('supports tiered StageInputPolicy allowing optional specs with WARN while blocking missing REQUIRED inputs', () => {
     const coderPolicy = getStageInputPolicy('Coder');
     assert.ok(coderPolicy.required.some((r) => r.artifactType === 'blueprint.md'));
@@ -194,6 +211,7 @@ Syntax check passed.`;
     );
   });
 
+  /** Verifies evaluateContextIntegrity blocks prompts where AGENT_ASSUMPTION leaks into MANDATORY REQUIREMENTS. */
   it('blocks provenance violations when AGENT_ASSUMPTION leaks into MANDATORY REQUIREMENTS', () => {
     const leaked = evaluateContextIntegrity({
       conversationId: 'c1',
@@ -203,15 +221,13 @@ Syntax check passed.`;
       stageName: 'Coder',
       assignment: 'Implement src/index.ts',
       systemContext: 'Base system instructions\nOutput strictly matches required stage contract schema.',
-      userContext:
-        '=== MANDATORY REQUIREMENTS ===\n- [AGENT_ASSUMPTION | OVERRIDABLE] Use Postgres\n\n=== COMMITTED DECISIONS (BINDING EXECUTION AUTHORITY) ===\n- [UNRESOLVED_DISCUSSION | UNTRUSTED] Maybe GraphQL',
+      userContext: '=== MANDATORY REQUIREMENTS ===\n- [AGENT_ASSUMPTION | OVERRIDABLE] Use Postgres',
       sourceRefs: [
         { kind: 'ARTIFACT', id: 'blueprint.md', contentHash: 'abc12345' },
       ],
       mandatoryReqCodes: [],
       requiredArtifactNames: ['blueprint.md'],
       expectedArtifactHashes: { 'blueprint.md': 'abc12345' },
-      committedDecisionTitles: [],
       cacheHit: false,
       estimatedInputTokens: 400,
       maxInputTokens: 4000,

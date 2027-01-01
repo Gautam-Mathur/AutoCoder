@@ -1,3 +1,9 @@
+/**
+ * @fileoverview Full runtime integration tests for Ruflo tool-calling across providers and stages.
+ * Covers Ollama/OpenAI/Anthropic native tool-call inference, `executeToolLoop` loop guards and
+ * budget caps, tool result truncation, Coder dual-mode scope confinement, Debugger `apply_diff`
+ * repair without redundant Coder runs, and local-model XML/fenced text tool-call extraction.
+ */
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'fs';
@@ -28,6 +34,9 @@ import {
 } from '../toolbox';
 import { readVirtualFile, writeVirtualFile } from '../vfs';
 
+/**
+ * Encodes an array of JSON objects into an NDJSON `ReadableStream` simulating Ollama streaming.
+ */
 function buildNdjsonStream(lines: any[]): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
   return new ReadableStream({
@@ -40,6 +49,7 @@ function buildNdjsonStream(lines: any[]): ReadableStream<Uint8Array> {
   });
 }
 
+// Top-level integration suite for multi-provider tool calling, tool loop, and Coder/Debugger contracts
 describe('Toolbox Full Runtime Integration Suite', () => {
   const prefix = `toolbox-runtime-${Date.now()}`;
   const convId = `${prefix}-conv`;
@@ -222,7 +232,9 @@ Frontend-only project.`;
     await prisma.conversation.deleteMany({ where: { id: convId } });
   });
 
+  // Section 1: Provider-specific tool schema translation and tool_calls parsing
   describe('1. Multi-Provider Native Tool-Calling Inference (Ollama / OpenAI / Anthropic)', () => {
+    // Verifies Ollama NDJSON streaming tool_calls and format:json suppression when tools exist
     it('streams Ollama NDJSON tool_calls, suppresses format:json when tools are present, and forwards tool history', async () => {
       const capturedPayloads: any[] = [];
       const chunks: string[] = [];
@@ -278,6 +290,7 @@ Frontend-only project.`;
       assert.deepEqual(turn.toolCalls[0].arguments, { file_path: 'src/utils.ts' });
     });
 
+    // Verifies OpenAI JSON-stringified tool arguments parse cleanly without response_format conflict
     it('parses OpenAI tool_calls with JSON-stringified arguments cleanly', async () => {
       const capturedPayloads: any[] = [];
       const turn = await runInferenceTurn(
@@ -322,6 +335,7 @@ Frontend-only project.`;
       assert.deepEqual(turn.toolCalls[0].arguments, { file_path: 'src/app.ts' });
     });
 
+    // Verifies Anthropic /v1/messages input_schema conversion and tool_use/tool_result blocks
     it('converts tools and tool_use/tool_result blocks for Anthropic /v1/messages', async () => {
       const capturedPayloads: any[] = [];
       const tools = getToolsForAgent(['read_file', 'check_syntax']).map(toolToOllamaFormat);
@@ -371,7 +385,9 @@ Frontend-only project.`;
     });
   });
 
+  // Section 2: executeToolLoop lifecycle, Loop Guard, maxIterations wrap-up, AbortSignal, and result truncation
   describe('2. Tool Loop Execution, Loop Guard, Budget Caps, Truncation & Abort', () => {
+    // Verifies multi-turn write_file -> check_syntax -> completion flow and event emissions
     it('executes multi-turn read_file -> write_file -> check_syntax flow and emits progress logs', async () => {
       const events: any[] = [];
       let turnIndex = 0;
@@ -445,6 +461,7 @@ Frontend-only project.`;
       );
     });
 
+    // Verifies Loop Guard breaks out after repeated identical non-mutating tool calls
     it('halts repeated identical non-mutating tool calls via Loop Guard', async () => {
       let turnIndex = 0;
       const loopRes = await executeToolLoop({
@@ -480,6 +497,7 @@ Frontend-only project.`;
       assert.ok(turnIndex <= 5, `Expected early exit on loop guard, got ${turnIndex} turns`);
     });
 
+    // Verifies final budget-exhausted turn disables tools and AbortSignal cancels mid-loop
     it('enforces maxIterations wrap-up turn without tools and aborts cleanly on AbortSignal', async () => {
       let wrapUpSawTools: any = 'unset';
       const cappedRes = await executeToolLoop({
@@ -540,6 +558,7 @@ Frontend-only project.`;
       );
     });
 
+    // Verifies serializeToolResultForModel truncates oversized content while preserving metadata keys
     it('truncates oversized tool results safely while keeping critical metadata intact', () => {
       const largeResult = {
         found: true,
@@ -557,7 +576,9 @@ Frontend-only project.`;
     });
   });
 
+  // Section 3: End-to-end Coder/Debugger contract execution and direct-patch coordinateRepair
   describe('3. Full Runtime Contract Execution: Coder & Debugger + CoordinateRepair', () => {
+    // Verifies Coder tool writes resist prose overwrite and out-of-scope file writes fail closed
     it('Coder dual-mode preserves tool-written code against closing summary, blocks cross-file mutation, and supports text fallback', async () => {
       const ledger = new StageLedger(convId, await loadExecutiveMemory(convId));
 
@@ -659,6 +680,7 @@ Frontend-only project.`;
       );
     });
 
+    // Verifies Debugger apply_diff fixes VFS directly and coordinateRepair re-tests without Coder
     it('Debugger performs live surgical apply_diff via executeContractStage and coordinateRepair skips redundant Coder pass', async () => {
       const ledger = new StageLedger(convId, await loadExecutiveMemory(convId));
       // Introduce a deliberate arithmetic bug in src/utils.ts via new Coder RUNNING execution
@@ -798,9 +820,11 @@ Frontend-only project.`;
     });
   });
 
+  // Section 4: Fallback XML/fenced tool-call extraction, markup stripping, and code sanitizer guards
   describe('Local Model Text-Based Tool Calling & Sanitizer Defense Suite', () => {
     const dummyTools = getToolsForAgent(AGENT_DEFS.Coder.tools);
 
+    // Extracts zero-argument Qwen XML tool call tags from prose
     it('extracts Qwen XML tool calls when Ollama streams them into turn content', () => {
       const qwenRaw = `<function=list_files>\n</function>\n</tool_call>`;
       const extracted = extractTextToolCalls(qwenRaw, dummyTools);
@@ -810,6 +834,7 @@ Frontend-only project.`;
       assert.deepStrictEqual(extracted[0].toolCall.arguments, {});
     });
 
+    // Extracts XML tool calls carrying <parameter=...> tags
     it('extracts tool calls with parameters from XML tags', () => {
       const qwenWithParams = `<tool_call>\n<function=read_file>\n<parameter=file_path>package.json</parameter>\n</function>\n</tool_call>`;
       const extracted = extractTextToolCalls(qwenWithParams, dummyTools);
@@ -819,6 +844,7 @@ Frontend-only project.`;
       assert.strictEqual(extracted[0].toolCall.arguments.file_path, 'package.json');
     });
 
+    // Extracts JSON tool call payloads from ```tool_call markdown fences
     it('extracts tool calls from markdown code fences', () => {
       const fenceCall = "```tool_call\n{\"name\": \"write_file\", \"arguments\": {\"file_path\": \"README.md\", \"content\": \"# Test\"}}\n```";
       const extracted = extractTextToolCalls(fenceCall, dummyTools);
@@ -829,12 +855,14 @@ Frontend-only project.`;
       assert.strictEqual(extracted[0].toolCall.arguments.content, '# Test');
     });
 
+    // Ensures pure XML tool markup strips cleanly to an empty string
     it('stripRawToolCallMarkup strips pseudo-XML and returns empty for pure tool calls', () => {
       const pureToolCall = `<function=list_files>\n</function>\n</tool_call>`;
       const stripped = stripRawToolCallMarkup(pureToolCall);
       assert.strictEqual(stripped, '');
     });
 
+    // Ensures prose outside XML tool tags is preserved when stripping markup
     it('stripRawToolCallMarkup preserves surrounding markdown explanation', () => {
       const mixed = `Checking existing files before proceeding:\n<function=list_files>\n</function>\n</tool_call>\nDone.`;
       const stripped = stripRawToolCallMarkup(mixed);
@@ -844,6 +872,7 @@ Frontend-only project.`;
       assert.strictEqual(stripped.includes('</tool_call>'), false);
     });
 
+    // Rejects raw tool-call strings leaked into package.json, README.md, or TS files
     it('sanitizeCoderOutputForFile rejects pure tool calls for package.json and README.md', () => {
       const rawToolCall = `<function=list_files>\n</function>\n</tool_call>`;
       assert.strictEqual(sanitizeCoderOutputForFile(rawToolCall, 'package.json'), '');
@@ -851,6 +880,7 @@ Frontend-only project.`;
       assert.strictEqual(sanitizeCoderOutputForFile(rawToolCall, 'src/index.ts'), '');
     });
 
+    // Preserves valid JSON and TypeScript source outputs through sanitizeCoderOutputForFile
     it('sanitizeCoderOutputForFile preserves valid JSON and valid code', () => {
       const validJson = `{\n  "name": "my-app",\n  "version": "1.0.0"\n}`;
       assert.strictEqual(sanitizeCoderOutputForFile(validJson, 'package.json'), validJson);
@@ -859,6 +889,7 @@ Frontend-only project.`;
       assert.strictEqual(sanitizeCoderOutputForFile(validTs, 'src/math.ts'), validTs);
     });
 
+    // Executes XML-extracted list_files inside executeToolLoop and feeds results back to turn 2
     it('executes text-based tool calls in executeToolLoop and feeds tool results back to the model', async () => {
       await writeVirtualFile(convId, 'src/utils.ts', 'export function sum(a: number, b: number) { return a + b; }', {
         pipelineRunId: runId,

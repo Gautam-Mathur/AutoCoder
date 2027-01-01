@@ -1,3 +1,9 @@
+/**
+ * @fileoverview Integration tests for Phase 6 two-tier controlled scope expansion.
+ * Verifies bounded Tier A intra-module helper auto-grants, run-level grant caps,
+ * audit logging, fail-closed Tier B escalations (control-plane, config, API/schema,
+ * cross-module, unowned directories), and VFS `writeVirtualFile` / `loadAuthorizedFileSet` integration.
+ */
 import { after, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert';
 import { prisma } from '../../../db';
@@ -12,11 +18,15 @@ import {
   tryAutoGrantIntraModuleHelper,
 } from '../workspace-policy';
 
+// Suite covering Tier A bounded helper auto-grants and Tier B fail-closed boundaries
 describe('Stage H (Phase 6): Two-Tier Controlled Scope Expansion', () => {
   const convId = `phase6-scope-${Date.now()}`;
   let runId = '';
   let coderStageExecId = '';
 
+  /**
+   * Builds a baseline {@link AuthorizedFileSet} fixture with two isolated modules (`billing` and `auth`).
+   */
   const baseFileSet = (): AuthorizedFileSet => ({
     architectureImplementationFiles: ['src/modules/billing/invoice.ts', 'src/modules/auth/session.ts'],
     architectureAllFiles: ['package.json', 'src/modules/billing/invoice.ts', 'src/modules/auth/session.ts'],
@@ -42,6 +52,7 @@ describe('Stage H (Phase 6): Two-Tier Controlled Scope Expansion', () => {
     await prisma.conversation.deleteMany({ where: { id: convId } }).catch(() => {});
   });
 
+  // Verifies Tier A grants succeed up to MAX_TIER_A_GRANTS_PER_RUN, cap overflow fails closed, and all attempts are audited
   it('auto-grants Tier A intra-module helper inside an owned module directory, enforces cap, and audits', () => {
     const fileSet = baseFileSet();
 
@@ -79,6 +90,7 @@ describe('Stage H (Phase 6): Two-Tier Controlled Scope Expansion', () => {
     assert.strictEqual(audit.filter((a) => a.granted).length, MAX_TIER_A_GRANTS_PER_RUN);
   });
 
+  // Verifies non-implementation, cross-module, protected route/schema, control-plane, and generic root paths escalate as Tier B
   it('fails closed (Tier B escalation required) for cross-module, config, control-plane, API/schema, and root files', () => {
     const fileSet = baseFileSet();
 
@@ -138,6 +150,7 @@ describe('Stage H (Phase 6): Two-Tier Controlled Scope Expansion', () => {
     assert.strictEqual(rootFile.escalationType, 'UNOWNED_PREFIX');
   });
 
+  // Verifies end-to-end VFS enforcement and persistence of Tier A grants across loadAuthorizedFileSet reloads
   it('integrates Tier A helper auto-grant with VFS writeVirtualFile & loadAuthorizedFileSet', async () => {
     await prisma.conversation.create({
       data: {

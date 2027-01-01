@@ -1,3 +1,15 @@
+/**
+ * @fileoverview Markdown section extraction and Blueprint `Specs Required` parsing helpers.
+ */
+
+/**
+ * Extracts a Markdown section starting at a heading matching `sectionName` up to the
+ * next heading of the same or higher level.
+ *
+ * @param content - Full Markdown document content.
+ * @param sectionName - Target heading title (plain text, escaped for regex matching).
+ * @returns Trimmed section text including its heading, or empty string if not found.
+ */
 export function extractMdSection(content: string, sectionName: string): string {
   const escaped = sectionName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const headerMatch = content.match(new RegExp(`(#{1,4})\\s*${escaped}`, 'i'));
@@ -7,6 +19,7 @@ export function extractMdSection(content: string, sectionName: string): string {
   const startIdx = headerMatch.index;
   const rest = content.substring(startIdx + headerMatch[0].length);
 
+  // Stop before the next heading at level <= headingLevel so nested subheadings stay included
   const endPattern = new RegExp(`\\n#{1,${headingLevel}}\\s+[^#]`);
   const nextHeading = rest.match(endPattern);
 
@@ -16,6 +29,12 @@ export function extractMdSection(content: string, sectionName: string): string {
   return content.substring(startIdx).trim();
 }
 
+/**
+ * Parses `**Specs Required**: file#section, ...` entries from a Blueprint file section.
+ *
+ * @param blueprintSection - Markdown block for a single file in `blueprint.md`.
+ * @returns Array of `{ file, section }` spec pointers, excluding `None` or incomplete entries.
+ */
 export function parseSpecsRequired(blueprintSection: string): Array<{ file: string; section: string }> {
   const match = blueprintSection.match(/\*\*Specs Required\*\*:\s*(.+)/i);
   if (!match || match[1].trim().toLowerCase() === 'none') {

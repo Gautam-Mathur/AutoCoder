@@ -1,8 +1,17 @@
 'use client';
 
+/**
+ * @fileoverview Sandboxed Live DOM Preview tab component.
+ * Renders the bundled HTML/CSS/JS output (`previewDoc`) inside a sandboxed `<iframe>`
+ * with browser-chrome header controls and reload trigger.
+ */
+
 import React from 'react';
 import { Eye, RefreshCw } from 'lucide-react';
 
+/**
+ * Props for `LivePreviewTab`.
+ */
 interface LivePreviewTabProps {
   previewDoc: string;
   previewLoading: boolean;
@@ -11,6 +20,9 @@ interface LivePreviewTabProps {
   onReload: () => void;
 }
 
+/**
+ * Renders a sandboxed browser preview frame for generated `index.html` applications.
+ */
 export function LivePreviewTab({
   previewDoc,
   previewLoading,

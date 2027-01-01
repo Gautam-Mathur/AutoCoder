@@ -1,3 +1,9 @@
+/**
+ * @fileoverview Canonical context resolution for surgical code repairs.
+ * Resolves exact linked host HTML templates, stylesheets, local TypeScript/JavaScript
+ * module imports, DOM contracts, and compact prior-cycle line diffs for a target file.
+ */
+
 import path from 'path';
 import ts from 'typescript';
 import { isControlPlaneArtifact, normalizeProjectPath } from './workspace-policy';
@@ -6,6 +12,10 @@ import { parseHtmlDocument } from './dom-contract-validator';
 import { resolveModule, parseTsConfigOptions } from './module-resolver';
 import type { CanonicalRepairContext } from './repair-types';
 
+/**
+ * Parses a JS/TS file with the TypeScript compiler API and collects all static
+ * `import` and re-`export` module specifier strings.
+ */
 function extractLocalModuleSpecifiers(filePath: string, content: string): string[] {
   const specs: string[] = [];
   const scriptKind = filePath.endsWith('.tsx')
@@ -46,6 +56,7 @@ export function buildCompactLineDiff(
   const maxLines = Math.max(beforeLines.length, afterLines.length);
   const hunks: string[] = [`--- a/${filePath}`, `+++ b/${filePath}`];
 
+  // Emit changed line pairs with 1-based line numbers
   for (let i = 0; i < maxLines; i++) {
     const prev = beforeLines[i];
     const next = afterLines[i];
@@ -72,6 +83,7 @@ export async function resolveCanonicalRepairContext(
   const allVirtualFiles = await listVirtualFiles(conversationId);
   const fileContents = new Map<string, string>();
 
+  // Snapshot all non-control-plane VFS files under normalized POSIX paths
   for (const filePath of allVirtualFiles) {
     const content = await readVirtualFile(conversationId, filePath);
     if (typeof content === 'string') {
@@ -144,6 +156,7 @@ export async function resolveCanonicalRepairContext(
       const specifiers = extractLocalModuleSpecifiers(normalizedTarget, targetCurrentContent);
 
       for (const spec of specifiers) {
+        // Skip bare package imports; only resolve relative, alias (@/), or root-relative imports
         if (!spec.startsWith('.') && !spec.startsWith('@/') && !spec.startsWith('/')) continue;
         const resolved = resolveModule(normalizedTarget, spec, {
           files: workspaceFilePaths,

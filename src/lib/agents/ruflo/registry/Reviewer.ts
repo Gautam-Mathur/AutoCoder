@@ -1,9 +1,24 @@
+/**
+ * @module registry/Reviewer
+ * Agent definition for the Reviewer stage, responsible for producing an
+ * evidence-grounded `review_report.md` evaluating release readiness, quality
+ * score, architectural conformance, and requirement coverage.
+ */
+
+/** Canonical stage/agent name identifier. */
 export const name = "Reviewer";
+
+/** Low sampling temperature for consistent, evidence-backed release scoring. */
 export const temperature = 0.2;
+
+/** Maximum output token budget for `review_report.md` generation. */
 export const maxTokens = 8192;
+
+/** Empty tool allowlist; Reviewer operates read-only over injected review context. */
 export const allowedTools: string[] = [];
 
 // RAID+ Stage Charter (7B Scaffold): Evidence-backed final review report mapped to review_report.md schema.
+/** System prompt defining the Reviewer agent's evidence rules and `review_report.md` scaffold. */
 export const systemPrompt = `You are a senior software Reviewer agent in a strict evidence-grounded verification pipeline.
 Compare accepted specifications, architecture, workspace files, and deterministic test/lint/security evidence to judge release readiness.
 

@@ -1,7 +1,13 @@
 'use client';
 
-import React from 'react';
-import Editor from '@monaco-editor/react';
+/**
+ * @fileoverview Workspace Code Explorer tab component.
+ * Combines a hierarchical VFS file tree (highlighting live inflow/outflow/completed files)
+ * with a read-only Monaco Editor displaying live streaming cursor decorations.
+ */
+
+import React, { useEffect, useRef, useState } from 'react';
+import Editor, { type OnMount } from '@monaco-editor/react';
 import { ChevronDown, ChevronRight, Database, Download, FileCode, Folder, FolderOpen, Settings } from 'lucide-react';
 import {
   buildFileTree,
@@ -13,6 +19,9 @@ import {
   STAGE_INFLOW_FILES,
 } from './workspace-helpers';
 
+/**
+ * Props for `CodeExplorerTab`.
+ */
 interface CodeExplorerTabProps {
   conversationId: string | null;
   activeTitle: string;
@@ -32,6 +41,9 @@ interface CodeExplorerTabProps {
   inflowTools: InflowToolActivity[];
 }
 
+/**
+ * Returns a color-coded file icon matching the given filename extension.
+ */
 function getFileIcon(fileName: string) {
   const ext = fileName.split('.').pop()?.toLowerCase();
   switch (ext) {
@@ -52,6 +64,77 @@ function getFileIcon(fileName: string) {
   }
 }
 
+/**
+ * Diffs `prevText` and `nextText` by shared prefix/suffix lines to locate the exact
+ * 1-based line and column where streaming tokens are currently inserting code.
+ */
+function computeLiveEditCursor(
+  prevText: string,
+  nextText: string
+): { lineNumber: number; column: number } | null {
+  const nextLines = nextText.split('\n');
+  if (!prevText) {
+    let idx = nextLines.length - 1;
+    while (idx > 0 && nextLines[idx].length === 0) idx--;
+    return { lineNumber: idx + 1, column: nextLines[idx].length + 1 };
+  }
+
+  const prevLines = prevText.split('\n');
+  let prevEnd = prevLines.length;
+  while (prevEnd > 0 && prevLines[prevEnd - 1].trim() === '') prevEnd--;
+  let nextEnd = nextLines.length;
+  while (nextEnd > 0 && nextLines[nextEnd - 1].trim() === '') nextEnd--;
+
+  let prefixCount = 0;
+  const minLen = Math.min(prevEnd, nextEnd);
+  while (prefixCount < minLen && prevLines[prefixCount] === nextLines[prefixCount]) {
+    prefixCount++;
+  }
+
+  let suffixCount = 0;
+  while (
+    suffixCount < minLen - prefixCount &&
+    prevLines[prevEnd - 1 - suffixCount] === nextLines[nextEnd - 1 - suffixCount]
+  ) {
+    suffixCount++;
+  }
+
+  if (prefixCount === nextEnd && prevEnd === nextEnd) {
+    return null;
+  }
+
+  const lastChangedIdx = Math.min(
+    Math.max(0, nextEnd - 1),
+    Math.max(prefixCount, nextEnd - 1 - suffixCount)
+  );
+  const nextLine = nextLines[lastChangedIdx] ?? '';
+
+  if (prevEnd === nextEnd && lastChangedIdx === prefixCount) {
+    const prevLine = prevLines[lastChangedIdx] ?? '';
+    let charSuffix = 0;
+    const minChars = Math.min(prevLine.length, nextLine.length);
+    while (
+      charSuffix < minChars &&
+      prevLine[prevLine.length - 1 - charSuffix] === nextLine[nextLine.length - 1 - charSuffix]
+    ) {
+      charSuffix++;
+    }
+    return {
+      lineNumber: lastChangedIdx + 1,
+      column: Math.max(1, nextLine.length - charSuffix + 1),
+    };
+  }
+
+  return {
+    lineNumber: lastChangedIdx + 1,
+    column: nextLine.length + 1,
+  };
+}
+
+/**
+ * Renders the file tree sidebar, project ZIP export button, inflow tool strip,
+ * and Monaco Editor with live streaming line/cursor decorations.
+ */
 export function CodeExplorerTab({
   conversationId,
   activeTitle,
@@ -70,6 +153,84 @@ export function CodeExplorerTab({
   inflowFiles,
   inflowTools,
 }: CodeExplorerTabProps) {
+  const editorRef = useRef<Parameters<OnMount>[0] | null>(null);
+  const monacoRef = useRef<Parameters<OnMount>[1] | null>(null);
+  const decorationsRef = useRef<ReturnType<Parameters<OnMount>[0]['createDecorationsCollection']> | null>(null);
+  const prevStreamingFileRef = useRef<string | null>(null);
+  const prevStreamingContentRef = useRef<string>('');
+  const [editorReady, setEditorReady] = useState(false);
+  const [liveCursorPos, setLiveCursorPos] = useState<{ lineNumber: number; column: number } | null>(null);
+
+  /** Captures Monaco editor/instance references and initializes the live cursor decoration collection. */
+  const handleEditorMount: OnMount = (editor, monaco) => {
+    editorRef.current = editor;
+    monacoRef.current = monaco;
+    decorationsRef.current = editor.createDecorationsCollection([]);
+    setEditorReady(true);
+  };
+
+  // Update Monaco live-edit line highlight and blinking cursor while the selected file streams
+  useEffect(() => {
+    const isLiveStreamingSelected =
+      Boolean(selectedFile) &&
+      activeStreamingFile === selectedFile &&
+      agentActivityState === 'synthesizing_outflow' &&
+      fileContent.length > 0;
+
+    if (!isLiveStreamingSelected) {
+      decorationsRef.current?.clear();
+      prevStreamingFileRef.current = selectedFile || null;
+      prevStreamingContentRef.current = selectedFile ? fileContent : '';
+      setLiveCursorPos(null);
+      return;
+    }
+
+    if (!editorReady) return;
+    const editor = editorRef.current;
+    const monaco = monacoRef.current;
+    const decorations = decorationsRef.current;
+    const model = editor?.getModel();
+    if (!editor || !monaco || !decorations || !model) return;
+
+    const prevText =
+      prevStreamingFileRef.current === selectedFile ? prevStreamingContentRef.current : '';
+    const computed = computeLiveEditCursor(prevText, fileContent);
+    prevStreamingFileRef.current = selectedFile;
+    prevStreamingContentRef.current = fileContent;
+
+    const pos = computed ?? liveCursorPos;
+    if (!pos) return;
+    if (computed) {
+      setLiveCursorPos(computed);
+    }
+
+    const lineNumber = Math.min(Math.max(1, pos.lineNumber), model.getLineCount());
+    const column = Math.min(Math.max(1, pos.column), model.getLineMaxColumn(lineNumber));
+
+    decorations.set([
+      {
+        range: new monaco.Range(lineNumber, 1, lineNumber, 1),
+        options: {
+          isWholeLine: true,
+          className: 'autocoder-live-line',
+        },
+      },
+      {
+        range: new monaco.Range(lineNumber, column, lineNumber, column),
+        options: {
+          beforeContentClassName: 'autocoder-live-cursor',
+          stickiness: monaco.editor.TrackedRangeStickiness.NeverGrowsWhenTypingAtEdges,
+        },
+      },
+    ]);
+
+    editor.revealLineInCenterIfOutsideViewport(lineNumber, monaco.editor.ScrollType.Smooth);
+  }, [fileContent, selectedFile, activeStreamingFile, agentActivityState, editorReady]);
+
+  /**
+   * Recursively renders a directory or file node in the file explorer tree with
+   * live INFLOW / TARGET / OUTFLOW / DONE status badges.
+   */
   const renderFileNode = (node: FileNode, depth = 0): React.ReactNode => {
     if (node.isDirectory) {
       const isExpanded = !!expandedDirs[node.path];
@@ -236,7 +397,12 @@ export function CodeExplorerTab({
             {activeStreamingFile === selectedFile && agentActivityState === 'synthesizing_outflow' ? (
               <div className="flex items-center gap-1.5 text-[10px] font-bold text-amber-400 bg-amber-500/10 border border-amber-500/30 px-2 py-0.5 rounded animate-pulse">
                 <span className="w-2 h-2 rounded-full bg-amber-400 animate-ping"></span>
-                {currentStage === 'Coder' ? '💻 CODER LIVE STREAMING...' : 'LIVE OUTFLOW GENERATING...'}
+                <span>{currentStage === 'Coder' ? '💻 CODER LIVE STREAMING...' : 'LIVE OUTFLOW GENERATING...'}</span>
+                {liveCursorPos && (
+                  <span className="ml-1 font-mono text-[9.5px] text-emerald-300 bg-emerald-500/15 border border-emerald-500/30 px-1.5 py-0.2 rounded">
+                    Ln {liveCursorPos.lineNumber}, Col {liveCursorPos.column}
+                  </span>
+                )}
               </div>
             ) : activeStreamingFile && activeStreamingFile !== selectedFile && agentActivityState === 'synthesizing_outflow' ? (
               <button
@@ -265,6 +431,7 @@ export function CodeExplorerTab({
             theme="vs-dark"
             language={selectedFile ? getEditorLanguage(selectedFile) : 'typescript'}
             value={fileContent}
+            onMount={handleEditorMount}
             options={{
               readOnly: true,
               minimap: { enabled: false },

@@ -1,3 +1,10 @@
+/**
+ * @module pipeline-lifecycle
+ * Barrel facade re-exporting pipeline event bus, abort state/helpers,
+ * infrastructure pause recovery, execution history logging, request
+ * classification, and preview workspace utilities.
+ */
+
 export { pipelineEvents, type PipelineEventCallback } from './pipeline-event-bus';
 export {
   activePipelines,

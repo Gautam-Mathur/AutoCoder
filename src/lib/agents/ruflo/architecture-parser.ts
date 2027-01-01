@@ -1,3 +1,8 @@
+/**
+ * @file Authoritative parser for `architecture.md` artifacts.
+ * Extracts structured sections, folder tree files, `Project Files` inventory,
+ * module ownership declarations, dependency graphs, and canonical entry points.
+ */
 import {
   classifyArchitectureFile,
   requiresModuleOwnership,
@@ -5,6 +10,9 @@ import {
   ArchitectureFilePolicy,
 } from './architecture-file-policy';
 
+/**
+ * Structured representation of a single module block parsed from `### Modules`.
+ */
 export interface ParsedArchitectureModule {
   name: string;
   responsibility: string;
@@ -22,6 +30,10 @@ export interface ParsedArchitectureModule {
   endLine: number;
 }
 
+/**
+ * Full intermediate parse result for `architecture.md`, including raw section text,
+ * ownership index, module dependency graph, and parser diagnostics.
+ */
 export interface ParsedArchitecture {
   sections: {
     techStack: string;
@@ -39,12 +51,18 @@ export interface ParsedArchitecture {
   parserWarnings?: string[];
 }
 
+/**
+ * Normalized file entry in {@link CanonicalArchitecture}.
+ */
 export interface CanonicalArchitectureFile {
   path: string;
   class: ArchitectureFileClass;
   ownerModule: string | null;
 }
 
+/**
+ * Normalized architecture contract consumed by downstream stages and validators.
+ */
 export interface CanonicalArchitecture {
   files: CanonicalArchitectureFile[];
   modules: ParsedArchitectureModule[];
@@ -55,6 +73,9 @@ export interface CanonicalArchitecture {
   };
 }
 
+/**
+ * Ordered list of top-level `###` sections required in `architecture.md`.
+ */
 const REQUIRED_SECTIONS = [
   'Tech Stack',
   'Project Folder Structure',
@@ -63,20 +84,38 @@ const REQUIRED_SECTIONS = [
   'Conventions',
 ];
 
+/** Matches module heading lines (`###`/`####`, bullet, numbered, or bolded module title). */
 const MODULE_HEADER_RE = /^(?:#{2,4}\s+|[-*]\s+|\d+\.\s+)?(?:\*\*\s*([^*\r\n:]+?)\s*:?\*\*|#{4}\s+([^\r\n:]+?))\s*:?\s*$/;
+/** Matches `- Responsibility:` or `- Purpose:` module fields (with optional bold/underline). */
 const RESPONSIBILITY_RE = /^[-*]\s*(?:\*\*|__)?(?:Responsibility|Purpose)(?:\*\*|__)?\s*:\s*(.*)$/i;
+/** Matches `- Owned Files:` module field declarations. */
 const OWNED_FILES_RE = /^[-*]\s*(?:\*\*|__)?Owned\s+Files?(?:\*\*|__)?\s*:\s*(.*)$/i;
+/** Matches `- Module Type:` or `- Logical Module:` declarations. */
 const MODULE_TYPE_RE = /^[-*]\s*(?:\*\*|__)?(?:Module\s+Type|Logical\s+Module)(?:\*\*|__)?\s*:\s*(.*)$/i;
+/** Matches `- Inputs:` module field declarations. */
 const INPUTS_RE = /^[-*]\s*(?:\*\*|__)?Inputs?(?:\*\*|__)?\s*:\s*(.*)$/i;
+/** Matches `- Outputs:` module field declarations. */
 const OUTPUTS_RE = /^[-*]\s*(?:\*\*|__)?Outputs?(?:\*\*|__)?\s*:\s*(.*)$/i;
+/** Matches `- Responsible Agent:` or `- Owner Agent:` metadata lines. */
 const RESPONSIBLE_AGENT_RE = /^[-*]\s*(?:\*\*|__)?(?:Responsible\s+Agent|Owner\s+Agent)(?:\*\*|__)?\s*:\s*(.*)$/i;
+/** Matches `- Depends On:` dependency list fields. */
 const DEPENDS_ON_RE = /^[-*]\s*(?:\*\*|__)?Depends\s+On(?:\*\*|__)?\s*:\s*(.*)$/i;
+/** Matches `- Supports Features:` feature mapping fields. */
 const SUPPORTS_FEATURES_RE = /^[-*]\s*(?:\*\*|__)?Supports\s+Features?(?:\*\*|__)?\s*:\s*(.*)$/i;
+/** Fallback matcher for arbitrary `Key: Value` bullet lines inside a module block. */
 const UNKNOWN_FIELD_RE = /^[-*]\s*(?:\*\*|__)?([A-Za-z][A-Za-z0-9 _-]{1,40})(?:\*\*|__)?\s*:\s*(.*)$/;
+/** Extra module metadata keys tolerated with a warning rather than a hard parser error. */
 const BENIGN_EXTRA_MODULE_FIELD_RE =
   /^(?:Additional\s+Routes?|Routes?|API\s+Routes?|Endpoints?|Notes?|Security(?:\s+Notes?)?|Implementation\s+Notes?|Description|Summary|Constraints?)$/i;
+/** Detects prose placeholders such as `[feature components]` or `...` segments instead of real file paths. */
 const DIRECTORY_PLACEHOLDER_SEGMENT_RE = /\[[^\]]*\s+[^\]]*\]|(?:^|\/)\.\.\.(?:\/|$)/;
 
+/**
+ * Strips inline comments, markdown formatting, and leading `./` or `/` prefixes from an owned-file token.
+ *
+ * @param token - Raw file path token from `Owned Files`.
+ * @returns Cleaned relative POSIX-style file path.
+ */
 function cleanOwnedFileToken(token: string): string {
   return token
     .trim()
@@ -348,6 +387,13 @@ export function parseArchitectureModulesSection(architectureContent: string): {
   return { modules, errors, warnings };
 }
 
+/**
+ * Parses a full `architecture.md` document, validating required singleton sections,
+ * section ordering, folder-tree vs `Project Files` parity, and module ownership/dependencies.
+ *
+ * @param architectureContent - Raw markdown text of `architecture.md`.
+ * @returns Parsed sections, normalized file lists, ownership map, module graph, and parser errors/warnings.
+ */
 export function parseArchitecture(architectureContent: string): ParsedArchitecture {
   const parserErrors: string[] = [];
 
@@ -462,6 +508,7 @@ export function parseArchitecture(architectureContent: string): ParsedArchitectu
     const isDir = cleanName.endsWith('/');
     const nameWithoutSlash = cleanName.replace(/\/$/, '');
 
+    // Pop directory stack entries whose indentation column is >= the current node so siblings/uncles resolve accurately
     while (pathStack.length > 0 && pathStack[pathStack.length - 1].depth >= nameStartCol) {
       pathStack.pop();
     }
@@ -577,6 +624,13 @@ export function parseArchitecture(architectureContent: string): ParsedArchitectu
   };
 }
 
+/**
+ * Extracts either the `Frontend Entry Point` or `Backend Entry Point` path from `### Tech Stack`.
+ *
+ * @param techStack - Raw text of the `### Tech Stack` section.
+ * @param label - Which entry point field to read (`'Frontend'` or `'Backend'`).
+ * @returns Cleaned entry point path, or `null` when absent or explicitly `None`/`N/A`.
+ */
 function extractEntryPoint(techStack: string, label: 'Frontend' | 'Backend'): string | null {
   const match = techStack.match(new RegExp(`${label} Entry Point(?:\\*\\*)?\\s*:\\s*(?:\\*\\*)?\\s*([^\\n]+)`, 'i'));
   if (!match) return null;
@@ -611,6 +665,13 @@ export function buildCanonicalArchitecture(parsed: ParsedArchitecture): Canonica
   };
 }
 
+/**
+ * Convenience wrapper that parses `architecture.md` and converts it into a {@link CanonicalArchitecture}
+ * if no parser errors were encountered.
+ *
+ * @param architectureContent - Raw markdown text of `architecture.md`.
+ * @returns Canonical architecture object (or `null` on failure) alongside parser error messages.
+ */
 export function parseCanonicalArchitecture(
   architectureContent: string
 ): { architecture: CanonicalArchitecture | null; errors: string[] } {

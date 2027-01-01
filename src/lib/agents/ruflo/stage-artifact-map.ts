@@ -1,5 +1,13 @@
+/**
+ * @fileoverview Static stage-to-VFS-artifact mappings, expected opening Markdown
+ * headers for streaming prefix alignment, and per-extension target language policies.
+ */
+
 import path from 'path';
 
+/**
+ * Maps each document-producing Ruflo agent stage to its canonical VFS output filename.
+ */
 export const VFS_OUTPUT_MAP: Record<string, string> = {
   Queen: 'plan.md',
   Planner: 'requirements.md',
@@ -11,6 +19,9 @@ export const VFS_OUTPUT_MAP: Record<string, string> = {
   Reviewer: 'review_report.md',
 };
 
+/**
+ * Expected leading `### <Header>` title per stage, used to seed/validate Markdown structure.
+ */
 export const EXPECTED_FIRST_HEADERS: Record<string, string> = {
   Queen: 'Project Name',
   Planner: 'Features',
@@ -23,11 +34,18 @@ export const EXPECTED_FIRST_HEADERS: Record<string, string> = {
   Debugger: 'Issues Addressed',
 };
 
+/**
+ * Language classification and strict syntax rules injected for a Coder target file.
+ */
 export type TargetLanguagePolicy = {
   language: 'javascript' | 'typescript' | 'html' | 'css' | 'json' | 'markdown' | 'unknown';
   rules: string[];
 };
 
+/**
+ * Resolves the target file's language category and syntax guardrails from its extension
+ * (e.g., forbidding TypeScript assertions inside `.js`/`.jsx` files).
+ */
 export function getTargetLanguagePolicy(targetFile: string): TargetLanguagePolicy {
   const ext = path.extname(targetFile).toLowerCase();
   if (ext === '.js' || ext === '.jsx') {
@@ -64,6 +82,9 @@ export function getTargetLanguagePolicy(targetFile: string): TargetLanguagePolic
   return { language: 'unknown', rules: ['Follow standard language conventions for this file type.'] };
 }
 
+/**
+ * Returns `true` only when `agentName` owns a mapped VFS artifact and persistence is enabled.
+ */
 export function shouldPersistAgentOutput(agentName: string, persistOutput: boolean): boolean {
   return Boolean(VFS_OUTPUT_MAP[agentName]) && persistOutput;
 }

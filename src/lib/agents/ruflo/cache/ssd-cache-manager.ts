@@ -1,16 +1,30 @@
+/**
+ * @file Disk-backed SSD cache manager with manifest tracking and LRU/TTL budget enforcement.
+ * Stores context packs, AST summaries, LLM responses, and build caches under `_ssd_cache/`
+ * with atomic writes, free-disk safety checks, and a configurable storage ceiling.
+ */
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { getPerformanceConfig } from '../runtime/perf-config';
 
+/**
+ * Logical partition bucket within `_ssd_cache`.
+ */
 export type SsdCacheBucket =
   | 'context-packs'
   | 'ast-summaries'
   | 'llm-responses'
   | 'build-cache';
 
+/**
+ * Default hard storage ceiling (5 GiB) across `_ssd_cache` and project memory directories.
+ */
 export const DEFAULT_SSD_MAX_BYTES = 5 * 1024 * 1024 * 1024; // Fixed 5 GB SSD budget
 
+/**
+ * Manifest index metadata for a single cached SSD entry.
+ */
 export interface SsdCacheEntryMeta {
   id: string;
   bucket: SsdCacheBucket;
@@ -18,7 +32,6 @@ export interface SsdCacheEntryMeta {
   bytes: number;
   conversationId?: string;
   scopeHash?: string;
-  threadId?: string;
   mode?: string;
   dependsOnPaths?: string[];
   createdAt: number;
@@ -26,6 +39,9 @@ export interface SsdCacheEntryMeta {
   ttlMs: number;
 }
 
+/**
+ * Persistent on-disk manifest structure tracking hit/miss/eviction counters and entry index.
+ */
 export interface SsdCacheManifest {
   schemaVersion: string;
   maxBytes: number;
@@ -36,17 +52,22 @@ export interface SsdCacheManifest {
   entries: Record<string, SsdCacheEntryMeta>;
 }
 
+/**
+ * Serialized wrapper written to each individual SSD cache JSON file.
+ */
 export interface SsdCacheEnvelope<T> {
   id: string;
   bucket: SsdCacheBucket;
   conversationId?: string;
   scopeHash?: string;
-  threadId?: string;
   createdAt: number;
   ttlMs: number;
   value: T;
 }
 
+/**
+ * Aggregate SSD storage usage and hit-rate metrics returned by {@link getSsdCacheStats}.
+ */
 export interface SsdCacheStats {
   memoryRootDir: string;
   usedBytes: number;
@@ -65,7 +86,9 @@ export interface SsdCacheStats {
   buckets: Record<SsdCacheBucket, { count: number; bytes: number }>;
 }
 
+/** Current schema version for `manifest.json`. */
 const MANIFEST_VERSION = '1.0.0';
+/** Ordered list of all valid {@link SsdCacheBucket} partitions. */
 const ALL_BUCKETS: SsdCacheBucket[] = [
   'context-packs',
   'ast-summaries',
@@ -73,10 +96,14 @@ const ALL_BUCKETS: SsdCacheBucket[] = [
   'build-cache',
 ];
 
+/** Process-global singleton holding in-memory manifest caches keyed by resolved root path. */
 const globalSsdCache = global as unknown as {
   __autocoderSsdManifestByRoot?: Map<string, SsdCacheManifest>;
 };
 
+/**
+ * Returns the process-wide map of loaded {@link SsdCacheManifest} instances keyed by root path.
+ */
 function getManifestMap(): Map<string, SsdCacheManifest> {
   if (!globalSsdCache.__autocoderSsdManifestByRoot) {
     globalSsdCache.__autocoderSsdManifestByRoot = new Map();
@@ -84,6 +111,12 @@ function getManifestMap(): Map<string, SsdCacheManifest> {
   return globalSsdCache.__autocoderSsdManifestByRoot;
 }
 
+/**
+ * Resolves and ensures the existence of the SSD memory root directory, returning its realpath.
+ *
+ * @param overrideDir - Optional explicit directory override (used in tests).
+ * @returns Canonicalized filesystem path to the SSD memory root.
+ */
 export function resolveSsdRootDir(overrideDir?: string): string {
   const configured = overrideDir?.trim() || process.env.AUTOCODER_MEMORY_DIR?.trim();
   const base = configured ? path.resolve(configured) : path.join(process.cwd(), 'agent-memory');
@@ -93,6 +126,13 @@ export function resolveSsdRootDir(overrideDir?: string): string {
   return fs.realpathSync(base);
 }
 
+/**
+ * Resolves the effective SSD byte budget from explicit override, `AUTOCODER_SSD_MAX_BYTES`,
+ * or runtime performance configuration.
+ *
+ * @param overrideMaxBytes - Optional explicit byte ceiling (>= 1024).
+ * @returns Maximum allowed SSD cache bytes.
+ */
 export function resolveSsdMaxBytes(overrideMaxBytes?: number): number {
   if (typeof overrideMaxBytes === 'number' && Number.isFinite(overrideMaxBytes) && overrideMaxBytes >= 1024) {
     return Math.floor(overrideMaxBytes);
@@ -105,6 +145,9 @@ export function resolveSsdMaxBytes(overrideMaxBytes?: number): number {
   return Math.max(64, cfgMb) * 1024 * 1024;
 }
 
+/**
+ * Ensures and returns the `_ssd_cache` subdirectory inside `memoryRoot`.
+ */
 function resolveCacheBaseDir(memoryRoot: string): string {
   const dir = path.join(memoryRoot, '_ssd_cache');
   if (!fs.existsSync(dir)) {
@@ -113,10 +156,16 @@ function resolveCacheBaseDir(memoryRoot: string): string {
   return dir;
 }
 
+/**
+ * Computes a deterministic SHA-256 entry ID scoped to `(bucket, key)`.
+ */
 function hashCacheKey(bucket: SsdCacheBucket, key: string): string {
   return crypto.createHash('sha256').update(`${bucket}::${key}`).digest('hex');
 }
 
+/**
+ * Atomically writes `content` to `filePath` via a unique sibling temp file + `renameSync`.
+ */
 function atomicWrite(filePath: string, content: string): void {
   const dir = path.dirname(filePath);
   if (!fs.existsSync(dir)) {
@@ -127,6 +176,9 @@ function atomicWrite(filePath: string, content: string): void {
   fs.renameSync(tmpPath, filePath);
 }
 
+/**
+ * Loads (or initializes) the in-memory and on-disk {@link SsdCacheManifest} for `memoryRoot`.
+ */
 function loadManifest(memoryRoot: string): SsdCacheManifest {
   const map = getManifestMap();
   const existing = map.get(memoryRoot);
@@ -169,12 +221,18 @@ function loadManifest(memoryRoot: string): SsdCacheManifest {
   return loaded;
 }
 
+/**
+ * Persists the updated {@link SsdCacheManifest} atomically to `manifest.json`.
+ */
 function saveManifest(memoryRoot: string, manifest: SsdCacheManifest): void {
   const cacheDir = resolveCacheBaseDir(memoryRoot);
   const manifestPath = path.join(cacheDir, 'manifest.json');
   atomicWrite(manifestPath, JSON.stringify(manifest));
 }
 
+/**
+ * Recursively computes total file size in bytes under `dirPath` using an iterative stack.
+ */
 function computeDirectorySizeBytes(dirPath: string): number {
   if (!fs.existsSync(dirPath)) return 0;
   let total = 0;
@@ -320,6 +378,13 @@ export function enforceSsdStorageBudget(params?: {
   };
 }
 
+/**
+ * Reads and validates a cached SSD entry, verifying conversationId/scopeHash match,
+ * TTL freshness, and path containment within `_ssd_cache`.
+ *
+ * @param params - Bucket, lookup key, and optional isolation/root parameters.
+ * @returns Deserialized cached value, or `null` on miss/expiration/corruption.
+ */
 export function getSsdCacheEntry<T>(params: {
   bucket: SsdCacheBucket;
   key: string;
@@ -377,13 +442,19 @@ export function getSsdCacheEntry<T>(params: {
   }
 }
 
+/**
+ * Writes a value to the SSD cache after checking single-entry size limits (<= 40% of budget
+ * capped at 32 MiB), free-disk safety (>= 1 GiB), and enforcing {@link enforceSsdStorageBudget}.
+ *
+ * @param params - Bucket, key, payload value, metadata tags, TTL, and optional overrides.
+ * @returns `true` if persisted; `false` if SSD caching is disabled or safety limits prevented write.
+ */
 export function putSsdCacheEntry<T>(params: {
   bucket: SsdCacheBucket;
   key: string;
   value: T;
   conversationId?: string;
   scopeHash?: string;
-  threadId?: string;
   mode?: string;
   dependsOnPaths?: string[];
   ttlMs?: number;
@@ -403,7 +474,6 @@ export function putSsdCacheEntry<T>(params: {
     bucket: params.bucket,
     conversationId: params.conversationId,
     scopeHash: params.scopeHash,
-    threadId: params.threadId,
     createdAt: now,
     ttlMs,
     value: params.value,
@@ -448,7 +518,6 @@ export function putSsdCacheEntry<T>(params: {
     bytes: byteSize,
     conversationId: params.conversationId,
     scopeHash: params.scopeHash,
-    threadId: params.threadId,
     mode: params.mode,
     dependsOnPaths: params.dependsOnPaths,
     createdAt: now,
@@ -459,10 +528,15 @@ export function putSsdCacheEntry<T>(params: {
   return true;
 }
 
+/**
+ * Deletes SSD cache entries matching the supplied bucket, conversationId, and/or predicate.
+ *
+ * @param params - Filter criteria for selective cache invalidation.
+ * @returns Number of entries removed.
+ */
 export function invalidateSsdCacheEntries(params: {
   bucket?: SsdCacheBucket;
   conversationId?: string;
-  threadId?: string;
   predicate?: (meta: SsdCacheEntryMeta) => boolean;
   memoryRootDir?: string;
 }): number {
@@ -474,7 +548,6 @@ export function invalidateSsdCacheEntries(params: {
   for (const [id, meta] of Object.entries(manifest.entries)) {
     if (params.bucket && meta.bucket !== params.bucket) continue;
     if (params.conversationId && meta.conversationId !== params.conversationId) continue;
-    if (params.threadId && meta.threadId !== params.threadId) continue;
     if (params.predicate && !params.predicate(meta)) continue;
 
     const absPath = path.resolve(cacheDir, meta.relPath);
@@ -493,6 +566,12 @@ export function invalidateSsdCacheEntries(params: {
   return removed;
 }
 
+/**
+ * Computes live SSD cache storage utilization, hit-rate telemetry, and per-bucket breakdowns.
+ *
+ * @param overrideDir - Optional explicit SSD root directory.
+ * @returns Current {@link SsdCacheStats} snapshot.
+ */
 export function getSsdCacheStats(overrideDir?: string): SsdCacheStats {
   const root = resolveSsdRootDir(overrideDir);
   const manifest = loadManifest(root);
@@ -547,6 +626,11 @@ export function getSsdCacheStats(overrideDir?: string): SsdCacheStats {
   };
 }
 
+/**
+ * Removes `_ssd_cache` on disk and clears the in-memory manifest entry for `overrideDir` (test helper).
+ *
+ * @param overrideDir - Optional explicit SSD root directory.
+ */
 export function clearSsdCacheForTests(overrideDir?: string): void {
   const root = resolveSsdRootDir(overrideDir);
   const cacheDir = path.join(root, '_ssd_cache');

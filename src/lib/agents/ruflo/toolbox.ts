@@ -1,3 +1,9 @@
+/**
+ * @fileoverview Tool registry, parameter schema validator, and sandboxed executor for Ruflo agents.
+ * Exposes VFS file operations (`read_file`, `write_file`, `apply_diff`, `delete_file`, `list_files`),
+ * project build/lint/test runners (`check_syntax`, `npm_install`, `typecheck`, `build_project`, `run_tests`),
+ * and SSD memory inspection tools (`memory_list`, `memory_read`, `memory_search`, `memory_grep`, `memory_query`).
+ */
 import {
   readVirtualFile,
   writeVirtualFile,
@@ -29,32 +35,31 @@ import {
 import { createContentHash } from './contracts/fingerprints';
 import { AGENT_DEFS } from './agents';
 import { prisma } from '../../db';
-import {
-  archiveMeetingRoom,
-  createMeetingThread,
-  getOrCreateMeetingRoom,
-  getRelevantMeetingContext,
-  joinMeetingRoom,
-  leaveMeetingRoom,
-  postMeetingMessage,
-  proposeDecisionRecord,
-  updateDecisionStatus,
-} from './meeting-room/room-service';
-import { isMeetingRoomEnabled } from './meeting-room/config';
 
+/** Promisified `child_process.execFile` used to run project binaries without shell interpolation. */
 const execFileAsync = promisify(execFile);
 
+/** Strict allowlist regex for npm package names and optional version/tag specifiers. */
 const SAFE_NPM_PACKAGE_SPEC_REGEX =
   /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*(?:@[a-z0-9-._~^>=<|-]+)?$/i;
 
+/**
+ * Validates that an npm package specifier contains no shell metacharacters, leading flags,
+ * or oversized strings before passing it to `npm install`.
+ */
 export function isValidNpmPackageSpec(spec: string): boolean {
   if (!spec || typeof spec !== 'string') return false;
   const trimmed = spec.trim();
   if (!trimmed || trimmed.length > 214) return false;
+  // Reject shell metacharacters and CLI flag injection (leading hyphen)
   if (/[;&|`$<>\\!\n\r]/.test(trimmed) || trimmed.startsWith('-')) return false;
   return SAFE_NPM_PACKAGE_SPEC_REGEX.test(trimmed);
 }
 
+/**
+ * Execution context passed to tool handlers for authorization, scope confinement,
+ * and audit attribution.
+ */
 export interface ToolExecutionContext {
   conversationId: string;
   pipelineRunId: string;
@@ -66,6 +71,10 @@ export interface ToolExecutionContext {
   activeOwnerModule?: string;
 }
 
+/**
+ * Resolves and confines the physical `projects/<conversationId>` working directory,
+ * validating both `conversationId` format and symlink realpath containment.
+ */
 function resolveConversationProjectDir(conversationId: string): string {
   if (
     typeof conversationId !== 'string' ||
@@ -84,6 +93,7 @@ function resolveConversationProjectDir(conversationId: string): string {
     throw new Error(`Project directory does not exist for conversation ${conversationId}.`);
   }
 
+  // Verify realpath confinement so symlinks cannot escape projectsRoot
   const realRoot = fs.realpathSync(projectsRoot);
   const realProject = fs.realpathSync(projectDir);
   if (realProject !== realRoot && !realProject.startsWith(realRoot + path.sep)) {
@@ -92,6 +102,10 @@ function resolveConversationProjectDir(conversationId: string): string {
   return realProject;
 }
 
+/**
+ * Flushes the conversation's VFS to disk and executes a whitelisted project binary (`npm`, `npx`)
+ * inside the confined project directory with a sanitized environment and timeout.
+ */
 async function runProjectBinary(
   binary: string,
   args: string[],
@@ -149,12 +163,18 @@ async function runProjectBinary(
   }
 }
 
+/**
+ * Schema descriptor for a single input parameter accepted by a {@link ToolDefinition}.
+ */
 export interface ToolParameter {
   type: 'string' | 'number' | 'integer' | 'boolean';
   description: string;
   required: boolean;
 }
 
+/**
+ * Declarative definition and execution handler for an agent-callable tool.
+ */
 export interface ToolDefinition {
   name: string;
   description: string;
@@ -162,6 +182,10 @@ export interface ToolDefinition {
   execute: (args: Record<string, any>, contextOrConversationId: string | ToolExecutionContext) => Promise<any>;
 }
 
+/**
+ * Master registry of all tools available to Ruflo pipeline agents.
+ * Mutating tools require an active `pipelineRunId` and delegate authorization to `vfs.ts`.
+ */
 export const TOOL_REGISTRY: ToolDefinition[] = [
   {
     name: 'read_file',
@@ -490,307 +514,6 @@ export const TOOL_REGISTRY: ToolDefinition[] = [
   },
 
   {
-    name: 'meeting_room_get_context',
-    description:
-      'Retrieves selective, relevant technical context (decisions, open threads, and messages filtered by file) from the active Meeting Room.',
-    parameters: {
-      file_path: {
-        type: 'string',
-        description: 'Optional relative file path to scope relevant discussions.',
-        required: false,
-      },
-      thread_id: {
-        type: 'string',
-        description: 'Optional specific thread ID to focus retrieval on.',
-        required: false,
-      },
-    },
-    execute: async (args, contextOrConversationId) => {
-      if (!isMeetingRoomEnabled()) {
-        return { enabled: false, context: '' };
-      }
-      const ctx = typeof contextOrConversationId === 'string'
-        ? ({ conversationId: contextOrConversationId, pipelineRunId: '' } as ToolExecutionContext)
-        : contextOrConversationId;
-      const isExecutionStage = ctx.stageName === 'Coder' || ctx.stageName === 'Debugger';
-      const contextText = await getRelevantMeetingContext({
-        conversationId: ctx.conversationId,
-        targetFiles: args.file_path ? [args.file_path] : [],
-        threadId: args.thread_id || null,
-        mode: isExecutionStage ? 'EXECUTION' : 'COLLABORATION',
-      });
-      return { enabled: true, context: contextText || 'No Meeting Room context yet.' };
-    },
-  },
-
-  {
-    name: 'meeting_room_get_messages',
-    description: 'Reads recent engineering discussion messages from the project Meeting Room.',
-    parameters: {
-      thread_id: {
-        type: 'string',
-        description: 'Optional thread ID filter.',
-        required: false,
-      },
-      limit: {
-        type: 'integer',
-        description: 'Max messages to return (default 15, max 50).',
-        required: false,
-      },
-    },
-    execute: async (args, contextOrConversationId) => {
-      const ctx = typeof contextOrConversationId === 'string'
-        ? ({ conversationId: contextOrConversationId, pipelineRunId: '' } as ToolExecutionContext)
-        : contextOrConversationId;
-      const room = await prisma.meetingRoom.findFirst({
-        where: { conversationId: ctx.conversationId },
-        orderBy: [{ status: 'asc' }, { updatedAt: 'desc' }],
-      });
-      if (!room) return { roomFound: false, messages: [] };
-      const isExecutionStage = ctx.stageName === 'Coder' || ctx.stageName === 'Debugger';
-      const take = Math.min(Math.max(args.limit || 15, 1), 50);
-      const msgs = await prisma.meetingMessage.findMany({
-        where: {
-          roomId: room.id,
-          ...(args.thread_id ? { threadId: args.thread_id } : {}),
-          ...(isExecutionStage ? { messageType: 'STATUS_UPDATE' } : {}),
-        },
-        orderBy: { createdAt: 'desc' },
-        take,
-      });
-      return {
-        roomFound: true,
-        roomId: room.id,
-        status: room.status,
-        messages: msgs.reverse(),
-      };
-    },
-  },
-
-  {
-    name: 'meeting_room_send_message',
-    description:
-      'Posts a technical discussion message, code snippet, challenge, or question in the active Meeting Room using trusted runtime agent identity.',
-    parameters: {
-      content: {
-        type: 'string',
-        description: 'Technical discussion content (Markdown supported).',
-        required: true,
-      },
-      message_type: {
-        type: 'string',
-        description: 'One of: DISCUSSION, CHALLENGE, REVIEW_REQUEST, ASSISTANCE_REQUEST, CODE_SHARE.',
-        required: false,
-      },
-      topic: {
-        type: 'string',
-        description: 'Optional topic title if starting a dedicated thread.',
-        required: false,
-      },
-      referenced_file: {
-        type: 'string',
-        description: 'Optional relative repository file path referenced in the message.',
-        required: false,
-      },
-      code_snippet: {
-        type: 'string',
-        description: 'Optional proposed code snippet or diagnostic excerpt (never auto-modifies source files).',
-        required: false,
-      },
-    },
-    execute: async (args, contextOrConversationId) => {
-      const ctx = typeof contextOrConversationId === 'string'
-        ? ({ conversationId: contextOrConversationId, pipelineRunId: '' } as ToolExecutionContext)
-        : contextOrConversationId;
-      const authorName = ctx.stageName!;
-      const room = await getOrCreateMeetingRoom({
-        conversationId: ctx.conversationId,
-        pipelineRunId: ctx.pipelineRunId || null,
-        stageName: authorName,
-      });
-      await joinMeetingRoom({ roomId: room.id, agentName: authorName });
-
-      let threadId: string | undefined;
-      if (args.topic && args.topic.trim()) {
-        const thread = await createMeetingThread({
-          roomId: room.id,
-          topic: args.topic.trim(),
-          title: args.topic.trim(),
-          createdBy: authorName,
-        });
-        threadId = thread.id;
-      }
-
-      const msg = await postMeetingMessage({
-        roomId: room.id,
-        threadId,
-        authorName,
-        authorType: 'AGENT',
-        messageType: (args.message_type as any) || 'DISCUSSION',
-        content: args.content,
-        codeSnippet: args.code_snippet || null,
-        referencedFiles: args.referenced_file ? [args.referenced_file] : [],
-      });
-      return { success: true, roomId: room.id, messageId: msg.id };
-    },
-  },
-
-  {
-    name: 'meeting_room_reply',
-    description: 'Replies to an existing message inside the active Meeting Room thread.',
-    parameters: {
-      parent_message_id: {
-        type: 'string',
-        description: 'The ID of the parent MeetingMessage to reply to.',
-        required: true,
-      },
-      content: {
-        type: 'string',
-        description: 'Reply message content.',
-        required: true,
-      },
-      referenced_file: {
-        type: 'string',
-        description: 'Optional referenced file path.',
-        required: false,
-      },
-    },
-    execute: async (args, contextOrConversationId) => {
-      const ctx = typeof contextOrConversationId === 'string'
-        ? ({ conversationId: contextOrConversationId, pipelineRunId: '' } as ToolExecutionContext)
-        : contextOrConversationId;
-      const authorName = ctx.stageName!;
-      const parent = await prisma.meetingMessage.findUnique({
-        where: { id: args.parent_message_id },
-      });
-      if (!parent) throw new Error(`Parent message "${args.parent_message_id}" not found.`);
-      const msg = await postMeetingMessage({
-        roomId: parent.roomId,
-        threadId: parent.threadId,
-        parentId: parent.id,
-        authorName,
-        authorType: 'AGENT',
-        messageType: 'DISCUSSION',
-        content: args.content,
-        referencedFiles: args.referenced_file ? [args.referenced_file] : [],
-      });
-      return { success: true, messageId: msg.id, threadId: msg.threadId };
-    },
-  },
-
-  {
-    name: 'meeting_room_mention_agent',
-    description: 'Requests technical assistance or code review from another registered AutoCoder agent in the active Meeting Room.',
-    parameters: {
-      target_agent: {
-        type: 'string',
-        description: 'Registered agent name (e.g. Architect, System, Designer, Coder, Debugger, Security, Reviewer).',
-        required: true,
-      },
-      request: {
-        type: 'string',
-        description: 'Specific question, assistance request, or review request.',
-        required: true,
-      },
-      referenced_file: {
-        type: 'string',
-        description: 'Optional file path requiring coordination.',
-        required: false,
-      },
-    },
-    execute: async (args, contextOrConversationId) => {
-      const ctx = typeof contextOrConversationId === 'string'
-        ? ({ conversationId: contextOrConversationId, pipelineRunId: '' } as ToolExecutionContext)
-        : contextOrConversationId;
-      const authorName = ctx.stageName!;
-      if (!AGENT_DEFS[args.target_agent]) {
-        throw new Error(`Unknown agent "${args.target_agent}".`);
-      }
-      const room = await getOrCreateMeetingRoom({
-        conversationId: ctx.conversationId,
-        pipelineRunId: ctx.pipelineRunId || null,
-        stageName: authorName,
-      });
-      const msg = await postMeetingMessage({
-        roomId: room.id,
-        authorName,
-        authorType: 'AGENT',
-        messageType: 'ASSISTANCE_REQUEST',
-        content: `@${args.target_agent} ${args.request}`,
-        mentions: [args.target_agent],
-        referencedFiles: args.referenced_file ? [args.referenced_file] : [],
-        isImportant: true,
-      });
-      return { success: true, roomId: room.id, messageId: msg.id, mentioned: args.target_agent };
-    },
-  },
-
-  {
-    name: 'meeting_room_propose_decision',
-    description:
-      'Proposes a structured technical Decision Record in the Meeting Room (status: PROPOSED). Does not grant permissions or bypass verification gates.',
-    parameters: {
-      title: { type: 'string', description: 'Short decision title.', required: true },
-      context: { type: 'string', description: 'Technical context.', required: true },
-      problem: { type: 'string', description: 'Problem statement.', required: true },
-      decision: { type: 'string', description: 'Proposed technical decision.', required: true },
-      associated_file: { type: 'string', description: 'Optional associated file path.', required: false },
-    },
-    execute: async (args, contextOrConversationId) => {
-      const ctx = typeof contextOrConversationId === 'string'
-        ? ({ conversationId: contextOrConversationId, pipelineRunId: '' } as ToolExecutionContext)
-        : contextOrConversationId;
-      const authorName = ctx.stageName!;
-      const room = await getOrCreateMeetingRoom({
-        conversationId: ctx.conversationId,
-        pipelineRunId: ctx.pipelineRunId || null,
-        stageName: authorName,
-      });
-      const rec = await proposeDecisionRecord({
-        roomId: room.id,
-        title: args.title,
-        context: args.context,
-        problem: args.problem,
-        decision: args.decision,
-        associatedFiles: args.associated_file ? [args.associated_file] : [],
-        status: 'PROPOSED',
-        proposedBy: authorName,
-      });
-      return { success: true, decisionId: rec.id, status: rec.status };
-    },
-  },
-
-  {
-    name: 'meeting_room_record_decision',
-    description:
-      'Updates an existing Decision Record status (UNDER_DISCUSSION, ACCEPTED, REJECTED, DEFERRED). Never authorizes bypassing pipeline gates.',
-    parameters: {
-      decision_id: { type: 'string', description: 'Existing decision ID.', required: true },
-      status: {
-        type: 'string',
-        description: 'One of: UNDER_DISCUSSION, ACCEPTED, REJECTED, DEFERRED.',
-        required: true,
-      },
-      evidence: { type: 'string', description: 'Supporting technical evidence.', required: false },
-    },
-    execute: async (args, contextOrConversationId) => {
-      const ctx = typeof contextOrConversationId === 'string'
-        ? ({ conversationId: contextOrConversationId, pipelineRunId: '' } as ToolExecutionContext)
-        : contextOrConversationId;
-      const allowed = new Set(['UNDER_DISCUSSION', 'ACCEPTED', 'REJECTED', 'DEFERRED']);
-      if (!allowed.has(args.status)) {
-        throw new Error(`Invalid decision status "${args.status}".`);
-      }
-      const updated = await updateDecisionStatus({
-        decisionId: args.decision_id,
-        status: args.status as any,
-        actor: ctx.stageName!,
-        supportingEvidence: args.evidence,
-      });
-      return { success: true, decisionId: updated.id, status: updated.status };
-    },
-  },
-  {
     name: 'memory_list',
     description:
       'Lists persistent SSD-backed project memory entries (accepted artifacts, workspace files, canonical requirements, committed decisions, and findings) with version and freshness status.',
@@ -1053,6 +776,10 @@ export const TOOL_REGISTRY: ToolDefinition[] = [
   },
 ];
 
+/**
+ * Read-only SSD memory tool names automatically permitted for any active LLM stage
+ * (where `AGENT_DEFS[stageName].modelTier !== null`).
+ */
 export const MEMORY_READ_TOOLS = [
   'memory_search',
   'memory_grep',
@@ -1060,8 +787,12 @@ export const MEMORY_READ_TOOLS = [
   'memory_read',
   'memory_list',
 ] as const;
+/** Fast membership set for {@link MEMORY_READ_TOOLS}. */
 const MEMORY_READ_TOOL_SET = new Set<string>(MEMORY_READ_TOOLS);
 
+/**
+ * Filters {@link TOOL_REGISTRY} to the subset of tool definitions matching `toolNames`.
+ */
 export function getToolsForAgent(toolNames: string[]): ToolDefinition[] {
   return TOOL_REGISTRY.filter((tool) => toolNames.includes(tool.name));
 }
@@ -1103,6 +834,7 @@ export async function executeTool(
   const validatedArgs: Record<string, any> = {};
 
   try {
+    // Enforce stage-level tool ACL before parameter validation or execution
     if (!context.stageName) {
       throw new Error('Authorization Exception: stageName is required for tool execution.');
     }
@@ -1115,6 +847,7 @@ export async function executeTool(
       );
     }
 
+    // Reject primitive or array payloads and any undeclared extra parameters
     if (
       toolArgs !== undefined &&
       toolArgs !== null &&
@@ -1188,6 +921,9 @@ export async function executeTool(
   }
 }
 
+/**
+ * Converts a {@link ToolDefinition} into OpenAI/Ollama-compatible function tool JSON schema.
+ */
 export function toolToOllamaFormat(tool: ToolDefinition): object {
   const properties: Record<string, any> = {};
   const required: string[] = [];
@@ -1216,6 +952,9 @@ export function toolToOllamaFormat(tool: ToolDefinition): object {
   };
 }
 
+/**
+ * Converts a {@link ToolDefinition} into Anthropic Messages API tool schema (`input_schema`).
+ */
 export function toolToAnthropicFormat(tool: ToolDefinition): object {
   const properties: Record<string, any> = {};
   const required: string[] = [];
@@ -1241,6 +980,9 @@ export function toolToAnthropicFormat(tool: ToolDefinition): object {
   };
 }
 
+/**
+ * Serializes a list of {@link ToolDefinition} items for the target inference provider (`'anthropic'` or `'ollama'`).
+ */
 export function toolsToProviderFormat(
   tools: ToolDefinition[],
   provider: string = 'ollama'

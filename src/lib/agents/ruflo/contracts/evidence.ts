@@ -1,7 +1,17 @@
+/**
+ * @fileoverview Deterministic workspace source-evidence indexing and prompt formatting.
+ *
+ * Computes workspace hashes from non-control-plane VirtualFile records and packages
+ * authorized source files with stable `EV-NNN` IDs, SHA-256 digests, and line-numbered
+ * excerpts for grounded Security and Reviewer audits.
+ */
 import { listAllVirtualFileRecords, listProjectVirtualFileRecords } from '../vfs';
 import { createContentHash } from './fingerprints';
 import { isControlPlaneArtifact, normalizeProjectPath } from '../workspace-policy';
 
+/**
+ * Single indexed workspace source file included in an audit evidence bundle.
+ */
 export interface SourceEvidenceItem {
   id: string;
   filePath: string;
@@ -11,6 +21,9 @@ export interface SourceEvidenceItem {
   excerpt: string;
 }
 
+/**
+ * Complete deterministic snapshot of workspace source evidence bound to `workspaceHash`.
+ */
 export interface SourceEvidenceBundle {
   workspaceHash: string;
   generatedAt: string;
@@ -49,6 +62,7 @@ export async function buildWorkspaceEvidenceBundle(
     ? new Set(Array.from(authorizedFiles).map((f) => normalizeProjectPath(f)))
     : null;
 
+  // Exclude control-plane artifacts and unauthorized paths, then sort lexicographically for stable EV-NNN IDs.
   const projectRecords = records
     .map((r) => ({
       normPath: normalizeProjectPath(r.filePath),
@@ -72,6 +86,7 @@ export async function buildWorkspaceEvidenceBundle(
     const numberedLines = lines
       .map((line, i) => `${i + 1}: ${line}`)
       .join('\n');
+    // Cap per-file excerpt length to prevent oversized files from blowing prompt budgets.
     const excerpt =
       numberedLines.length > maxExcerptCharsPerFile
         ? `${numberedLines.slice(0, maxExcerptCharsPerFile)}\n... [truncated ${numberedLines.length - maxExcerptCharsPerFile} chars]`

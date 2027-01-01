@@ -1,8 +1,14 @@
 'use client';
 
+/**
+ * @fileoverview Structured summary card component rendered inside the workspace console
+ * log feed whenever an agent stage completes (`AGENT_COMPLETE`).
+ */
+
 import React from 'react';
 import { getFileBasename, safeParseJson } from './workspace-helpers';
 
+/** Visual metadata (emoji icon, card heading, accent class) keyed by RuFlo agent name. */
 const STAGE_CONFIG: Record<string, { icon: string; title: string; color: string }> = {
   Queen: { icon: '👑', title: 'Project Plan', color: 'text-purple-400' },
   Planner: { icon: '📋', title: 'Requirements', color: 'text-indigo-400' },
@@ -17,6 +23,12 @@ const STAGE_CONFIG: Record<string, { icon: string; title: string; color: string 
   Reviewer: { icon: '📝', title: 'Code Review', color: 'text-purple-400' },
 };
 
+/**
+ * Renders a stage-specific summary card for an agent's JSON or markdown output payload.
+ *
+ * @param props.agentName - Name of the RuFlo pipeline agent that produced `rawData`.
+ * @param props.rawData - Raw JSON string or object emitted on stage completion.
+ */
 export function AgentOutputCard({ agentName, rawData }: { agentName: string; rawData: any }) {
   if (!rawData) return null;
   let data = safeParseJson(rawData);
@@ -28,6 +40,7 @@ export function AgentOutputCard({ agentName, rawData }: { agentName: string; raw
     }
   }
 
+  // Render markdown/text-only stage artifacts in a compact scrollable card
   if (typeof data.content === 'string' && !data.project && !data.architecture && !data.features) {
     const cfg = STAGE_CONFIG[agentName] || { icon: '📄', title: agentName, color: 'text-slate-300' };
 
@@ -41,12 +54,14 @@ export function AgentOutputCard({ agentName, rawData }: { agentName: string; raw
     );
   }
 
+  // Unwrap rich telemetry wrappers if present
   if (data.outflow && typeof data.outflow === 'object') {
     data = data.outflow;
   } else if (data.parsedJson && typeof data.parsedJson === 'object') {
     data = data.parsedJson;
   }
 
+  // Dispatch to per-agent structured summary layouts
   switch (agentName) {
     case 'Queen': {
       if (data.contextType === 'validationError' || data.status === 'Rejected') {

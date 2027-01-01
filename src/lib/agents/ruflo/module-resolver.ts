@@ -1,9 +1,21 @@
+/**
+ * @fileoverview Lightweight workspace module path resolver for static analysis and
+ * Logic Flow graph construction. Parses `tsconfig.json` `baseUrl`/`paths` aliases
+ * and resolves relative imports, path aliases, baseUrl lookups, and sibling assets
+ * against a known workspace file list.
+ */
+
+/** Inputs required to resolve module specifiers within a virtual workspace. */
 export interface ModuleResolutionContext {
+  /** Known workspace-relative file paths. */
   files: string[];
+  /** Optional TypeScript `compilerOptions.baseUrl` (defaults to `.`). */
   baseUrl?: string;
+  /** Optional TypeScript `compilerOptions.paths` alias map. */
   paths?: Record<string, string[]>;
 }
 
+/** Default Next.js / Vite path aliases applied when `tsconfig.json` omits or extends `paths`. */
 const DEFAULT_TS_PATHS: Record<string, string[]> = {
   '@/*': ['./src/*', './*'],
   '~/*': ['./src/*', './*'],
@@ -11,6 +23,9 @@ const DEFAULT_TS_PATHS: Record<string, string[]> = {
 
 /**
  * Parses compilerOptions from a raw tsconfig.json or jsconfig.json content string.
+ *
+ * @param tsConfigContent - Raw JSON/JSONC string of `tsconfig.json` or `jsconfig.json`.
+ * @returns Normalized `baseUrl` and merged `paths` alias map, falling back to defaults on parse failure.
  */
 export function parseTsConfigOptions(tsConfigContent: string): { baseUrl?: string; paths?: Record<string, string[]> } {
   if (!tsConfigContent) {
@@ -35,6 +50,11 @@ export function parseTsConfigOptions(tsConfigContent: string): { baseUrl?: strin
 
 /**
  * Resolves an import specifier relative to the importing file and project file set.
+ *
+ * @param importer - Workspace-relative path of the importing file.
+ * @param specifier - Import or asset specifier string.
+ * @param context - Project file list and optional tsconfig `baseUrl`/`paths`.
+ * @returns Matched workspace file path preserving original casing, or `null` if unresolved.
  */
 export function resolveModule(
   importer: string,
@@ -44,6 +64,7 @@ export function resolveModule(
   const { files, baseUrl = '.', paths = DEFAULT_TS_PATHS } = context;
   const fileSet = new Set(files.map(f => f.replace(/\\/g, '/').replace(/^[/\\]+/, '').toLowerCase()));
 
+  /** Probes exact path, JS/TS extensions, and `index.*` barrel variants case-insensitively. */
   const resolvePathCandidates = (basePath: string): string | null => {
     const clean = basePath.replace(/\\/g, '/').replace(/^[/\\]+/, '');
     const candidates = [

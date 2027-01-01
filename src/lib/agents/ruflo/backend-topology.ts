@@ -1,7 +1,18 @@
+/**
+ * @file Deterministic backend topology resolver for Ruflo project contracts.
+ * Determines whether a server-side backend is `REQUIRED`, `FORBIDDEN`, or `OPTIONAL_OR_MOCK`
+ * and selects the target runtime (`express` vs `nextjs_route_handlers` vs `none`).
+ */
 import { ProjectContract } from './contracts';
 
+/**
+ * Tri-state requirement classification for server-side backend generation.
+ */
 export type BackendRequirementStatus = 'REQUIRED' | 'FORBIDDEN' | 'OPTIONAL_OR_MOCK';
 
+/**
+ * Resolved backend requirement status, runtime target, and supporting evidence trail.
+ */
 export interface BackendTopologyDecision {
   status: BackendRequirementStatus;
   runtime: 'express' | 'nextjs_route_handlers' | 'none';

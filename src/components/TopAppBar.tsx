@@ -1,5 +1,11 @@
 'use client';
 
+/**
+ * @fileoverview Global top application header bar.
+ * Provides brand navigation, an active provider model selector, system health indicator,
+ * and contextual pipeline gate approval / resume controls.
+ */
+
 import React, { useState } from 'react';
 import { useApp } from '@/context/AppContext';
 import {
@@ -12,11 +18,19 @@ import {
 } from 'lucide-react';
 import { useRouter } from 'next/navigation';
 
+/**
+ * Persistent top bar component rendered across all Autocoder routes.
+ */
 export default function TopAppBar() {
   const router = useRouter();
   const { activeId, providerConnected, availableModels, activeModel, setActiveModel, addLog, currentStage, pipelineStatus } = useApp();
+  /** Tracks in-flight resume/approval requests to prevent duplicate submissions. */
   const [resuming, setResuming] = useState(false);
 
+  /**
+   * Calls `/api/pipeline/resume` to approve the Architect quality gate or resume an
+   * interrupted/failed pipeline, then broadcasts a `pipeline-resumed` window event.
+   */
   const handleResumeOrRetry = async () => {
     if (!activeId) return;
     setResuming(true);

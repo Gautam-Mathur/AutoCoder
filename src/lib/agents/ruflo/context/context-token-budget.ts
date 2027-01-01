@@ -1,7 +1,18 @@
+/**
+ * @file Model-aware token estimation and priority-tiered (P0–P7) context budget packing.
+ * Reserves system/contract capacity independently and strictly preserves mandatory P0–P2 sections.
+ */
+/** Version tag for token estimation calibration; included in deterministic context cache keys. */
 export const TOKEN_ESTIMATOR_VERSION = '2.0.0';
 
+/**
+ * Priority tier assigned to context sections (`P0` highest/mandatory -> `P7` lowest/optional).
+ */
 export type ContextPriorityTier = 'P0' | 'P1' | 'P2' | 'P3' | 'P4' | 'P5' | 'P6' | 'P7';
 
+/**
+ * Discrete context block candidate submitted to {@link packPriorityContextSections}.
+ */
 export interface PriorityContextSection {
   id: string;
   priority: ContextPriorityTier;
@@ -11,6 +22,9 @@ export interface PriorityContextSection {
   exactCodePreserve?: boolean;
 }
 
+/**
+ * Budget allocation breakdown separating system/contract overhead from optional input capacity.
+ */
 export interface TokenBudgetSplit {
   maxInputTokens: number;
   maxOutputTokens: number;
@@ -19,6 +33,9 @@ export interface TokenBudgetSplit {
   optionalCapacityTokens: number;
 }
 
+/**
+ * Thrown when mandatory (`P0`/`P1`/`P2` or `mandatory: true`) context sections exceed `maxInputTokens`.
+ */
 export class ContextBudgetOverflowError extends Error {
   constructor(message: string) {
     super(message);
@@ -26,6 +43,9 @@ export class ContextBudgetOverflowError extends Error {
   }
 }
 
+/**
+ * Per-model-family character-per-token ratios and conservative safety multipliers.
+ */
 const MODEL_CHARS_PER_TOKEN: Array<{ match: RegExp; charsPerToken: number; safetyMargin: number }> = [
   { match: /qwen/i, charsPerToken: 3.4, safetyMargin: 1.1 },
   { match: /gemma/i, charsPerToken: 3.5, safetyMargin: 1.1 },
@@ -70,6 +90,9 @@ export function computeTokenBudgetSplit(params: {
   };
 }
 
+/**
+ * Numeric sort rank mapping `P0` (0) through `P7` (7) for deterministic packing order.
+ */
 const PRIORITY_RANK: Record<ContextPriorityTier, number> = {
   P0: 0,
   P1: 1,
@@ -81,6 +104,9 @@ const PRIORITY_RANK: Record<ContextPriorityTier, number> = {
   P7: 7,
 };
 
+/**
+ * Result returned by {@link packPriorityContextSections}.
+ */
 export interface PackedBudgetResult {
   includedSections: PriorityContextSection[];
   droppedSectionIds: string[];

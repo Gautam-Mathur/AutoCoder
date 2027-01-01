@@ -1,6 +1,21 @@
+/**
+ * @module pipeline-history
+ * Provides best-effort persistence helpers for writing stage execution logs
+ * and structured JSON telemetry into SQLite `ExecutionHistory`.
+ */
+
 import { prisma } from '../../db';
 import type { PipelineEventCallback } from './pipeline-event-bus';
 
+/**
+ * Persists a plain-text stage execution log entry to `ExecutionHistory`.
+ * Errors are logged and swallowed so telemetry failures never abort the pipeline.
+ *
+ * @param conversationId - Target conversation identifier.
+ * @param stage - Stage or component name emitting the log.
+ * @param status - Execution status string (e.g. `'Completed'`, `'Failed'`).
+ * @param message - Human-readable log message.
+ */
 export async function writeHistoryLog(conversationId: string, stage: string, status: string, message: string) {
   try {
     await prisma.executionHistory.create({
@@ -16,6 +31,12 @@ export async function writeHistoryLog(conversationId: string, stage: string, sta
   }
 }
 
+/**
+ * Persists structured JSON telemetry for an agent execution into `ExecutionHistory`.
+ * Errors are logged and swallowed to keep telemetry non-fatal.
+ *
+ * @param params - Telemetry metadata and optional rich log payload.
+ */
 export async function writeRichTelemetryLog(params: {
   conversationId: string;
   agentName: string;

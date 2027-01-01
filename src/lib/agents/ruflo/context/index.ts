@@ -1,3 +1,7 @@
+/**
+ * @file Public barrel export for the Ruflo context assembly, caching, integrity gate,
+ * token budgeting, RAID+ prompting, and agent continuity subsystem.
+ */
 export * from './agent-context-builder';
 export * from './context-cache';
 export * from './context-integrity-gate';

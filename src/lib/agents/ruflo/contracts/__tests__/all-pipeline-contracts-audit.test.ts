@@ -1,3 +1,9 @@
+/**
+ * @fileoverview End-to-end audit test suite covering stage contract validation
+ * across all 11 pipeline stages, including golden happy-path fixtures and
+ * worst-case structural/semantic mismatch scenarios.
+ */
+
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { validateStageCandidate, StageAcceptanceContext } from '../../stage-acceptance';
@@ -11,6 +17,9 @@ import { CONTRACT_VERSIONS, StageName } from '../versions';
 /**
  * Reusable audit helper to validate any pipeline stage candidate artifact
  * against its full contract invariants, upstream context, and evidence.
+ *
+ * @param params - Stage name, raw candidate content, optional upstream artifacts, and verification evidence.
+ * @returns Normalized validity status, error list, and warning list from `validateStageCandidate`.
  */
 export async function auditStageCandidateContract(params: {
   stage: StageName;
@@ -42,9 +51,11 @@ export async function auditStageCandidateContract(params: {
   };
 }
 
+/** Verifies happy-path acceptance and worst-case rejection scenarios for all 11 pipeline stage contracts. */
 describe('All Pipeline Contracts & Worst-Case Mismatches Audit Suite', () => {
   // ─── Golden Reference Fixtures for All 11 Stages ──────────────────────────
 
+  /** Valid Queen stage plan fixture satisfying all required headings. */
   const validQueen = `### Project Name
 E-Commerce Storefront
 
@@ -63,6 +74,7 @@ A fast, modern online shopping application with Stripe checkout.
 ### Risks
 - Handling payment gateway timeouts gracefully`;
 
+  /** Valid Planner requirements fixture defining Feature-001 through Feature-003. */
   const validPlanner = `### Features
 - Feature-001: Product Catalog Browsing
 - Feature-002: Product Search Functionality
@@ -77,6 +89,7 @@ A fast, modern online shopping application with Stripe checkout.
 - AC-1: Given a search query, matching products are displayed within 500ms.
 - AC-2: Checkout button redirects to Stripe payment session.`;
 
+  /** Valid Architect fixture with disjoint module file ownership and acyclic dependencies. */
   const validArchitect = `### Tech Stack
 - **Frontend**: React
 - **Frontend Entry Point**: src/app/page.tsx
@@ -162,6 +175,7 @@ project-root/
 - **Function Naming**: camelCase
 - **Import Style**: ES6 modules`;
 
+  /** Valid System backend specification aligned with the SQLite/Prisma architecture. */
   const validSystem = `### Database Design
 \`\`\`prisma
 datasource db {
@@ -191,6 +205,7 @@ model Product {
 - GET /api/products -> src/app/api/products/route.ts
 - POST /api/checkout -> src/app/api/checkout/route.ts`;
 
+  /** Valid Designer UI specification tracing all Planner features. */
   const validDesigner = `### Design System
 - Colors: Primary #0052FF, Neutral #111827
 - Typography: Inter, sans-serif
@@ -217,6 +232,7 @@ model Product {
 ### Global Feedback
 - Toast notifications for cart actions`;
 
+  /** Valid Blueprinter file-by-file blueprint covering all Architect implementation files. */
   const validBlueprint = `### File: src/styles/globals.css
 - **Owner Module**: Storefront UI
 - **Purpose**: Global application styles
@@ -287,6 +303,7 @@ model Product {
 - **Specs Required**: Storefront page
 - **Exports**: export default function HomePage`;
 
+  /** Golden workspace file map matching the Architect and Blueprint file sets. */
   const validWorkspaceFiles: Record<string, string> = {
     'src/app/page.tsx': 'export default function HomePage() { return <div>Home</div>; }',
     'src/app/layout.tsx': 'export default function RootLayout({ children }: { children: any }) { return <html><body>{children}</body></html>; }',
@@ -304,6 +321,7 @@ model Product {
     'README.md': '# Store',
   };
 
+  /** Serialized Coder workspace manifest computed from `validWorkspaceFiles`. */
   const validCoderManifest = JSON.stringify(
     {
       schemaVersion: '1.2.0',
@@ -325,8 +343,10 @@ model Product {
     2
   );
 
+  /** Synthetic 64-hex workspace fingerprint shared across verification stage fixtures. */
   const testWorkspaceHash = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
+  /** Valid Tester PASS report bound to `testWorkspaceHash`. */
   const validTester = `# Test Report
 
 ### Result
@@ -346,6 +366,7 @@ None
 ### Workspace Hash
 ${testWorkspaceHash}`;
 
+  /** Valid Debugger Markdown report targeting a workspace source file. */
   const validDebugger = `# Debug Report
 
 ### Issues Addressed
@@ -363,6 +384,7 @@ ${testWorkspaceHash}`;
 ### Verification
 - Ran check_syntax: passed 0 errors.`;
 
+  /** Valid Security SECURE report bound to `testWorkspaceHash`. */
   const validSecurity = `# Security Report
 
 ### Overall Status
@@ -386,6 +408,7 @@ None. Workspace adheres to all baseline security invariants.
 ### Workspace Hash
 ${testWorkspaceHash}`;
 
+  /** Valid Reviewer PASS report bound to `testWorkspaceHash`. */
   const validReviewer = `# Review Report
 
 ### Overall Assessment
@@ -409,6 +432,7 @@ ${testWorkspaceHash}`;
 
   // ─── Happy Path: All 11 Stages Must Pass ───────────────────────────────────
 
+  /** Verifies every one of the 11 stage validators accepts its golden reference fixture. */
   it('1. Baseline Happy Path: verifies all 11 stages pass their contract validators cleanly', async () => {
     const upstream: Record<string, string> = {
       'plan.md': validQueen,
@@ -469,7 +493,9 @@ ${testWorkspaceHash}`;
 
   // ─── Architect Worst-Case Invariant & Mismatch Matrix ──────────────────────
 
+  /** Verifies Architect contract rejects ownership conflicts, orphan/unclaimed files, cycles, and bad paths. */
   describe('Architect Contract Worst-Case Scenarios', () => {
+    /** Verifies duplicate Owned Files claims across multiple modules are rejected. */
     it('catches DUPLICATE file ownership across multiple modules (the exact observed failure)', async () => {
       // Modify validArchitect so both "API Routes" and "Payment Service" claim "src/app/api/route.ts"
       const duplicateOwnershipArch = validArchitect.replace(
@@ -488,6 +514,7 @@ ${testWorkspaceHash}`;
       );
     });
 
+    /** Verifies module-owned files missing from Project Folder Structure are rejected. */
     it('catches orphan module files claimed by a module but absent from Project Folder Structure', async () => {
       const orphanFileArch = validArchitect.replace(
         '- Owned Files: src/lib/prisma.ts, prisma/schema.prisma',
@@ -499,6 +526,7 @@ ${testWorkspaceHash}`;
       assert.ok(res.errors.some((e) => e.includes('absent from Project Folder Structure')));
     });
 
+    /** Verifies implementation files declared in tree/files but omitted from all modules are rejected. */
     it('catches unclaimed implementation files in tree but missing from all module Owned Files', async () => {
       const unclaimedFileArch = validArchitect.replace(
         '│   │   └── SearchBar.tsx',
@@ -513,6 +541,7 @@ ${testWorkspaceHash}`;
       assert.ok(res.errors.some((e) => e.includes('is not claimed by any module')));
     });
 
+    /** Verifies mutual/cyclic module dependencies are detected and rejected. */
     it('catches cyclic module dependencies (Module A -> Module B -> Module A)', async () => {
       const cycleArch = validArchitect.replace(
         '**Database Module**\n- Responsibility: Manages SQLite database and Prisma client\n- Owned Files: src/lib/prisma.ts, prisma/schema.prisma\n- Depends On: None',
@@ -524,6 +553,7 @@ ${testWorkspaceHash}`;
       assert.ok(res.errors.some((e) => e.toLowerCase().includes('cycle') || e.toLowerCase().includes('circular')));
     });
 
+    /** Verifies a module depending on itself is detected and rejected. */
     it('catches self-referencing module dependencies (Module A -> Module A)', async () => {
       const selfDepArch = validArchitect.replace(
         '**Database Module**\n- Responsibility: Manages SQLite database and Prisma client\n- Owned Files: src/lib/prisma.ts, prisma/schema.prisma\n- Depends On: None',
@@ -535,6 +565,7 @@ ${testWorkspaceHash}`;
       assert.ok(res.errors.some((e) => e.toLowerCase().includes('self') || e.toLowerCase().includes('cycle')));
     });
 
+    /** Verifies unnamed dynamic route segments such as [...] are rejected. */
     it('catches unnamed dynamic route segments like [...] or []', async () => {
       const unnamedRouteArch = validArchitect.replace(
         'src/app/api/products/route.ts',
@@ -546,6 +577,7 @@ ${testWorkspaceHash}`;
       assert.ok(res.errors.some((e) => e.includes('unnamed') || e.includes('[...]')));
     });
 
+    /** Verifies static assets placed under src/public/ instead of root public/ are rejected. */
     it('catches invalid static asset directory placement (src/public/ instead of root public/)', async () => {
       const srcPublicArch = validArchitect.replace(
         'public/\n│   └── favicon.ico',
@@ -560,6 +592,7 @@ ${testWorkspaceHash}`;
       assert.ok(res.errors.some((e) => e.includes('src/public')));
     });
 
+    /** Verifies file paths or npm package specifiers in Depends On are rejected. */
     it('catches file paths or npm packages listed in Depends On instead of module names', async () => {
       const badDepArch = validArchitect.replace(
         '- Depends On: Products API',
@@ -574,7 +607,9 @@ ${testWorkspaceHash}`;
 
   // ─── System Stage Worst-Case & Cross-Stage Contradiction Matrix ───────────
 
+  /** Verifies System contract catches cross-stage contradictions and unmapped endpoint handlers. */
   describe('System Contract Worst-Case Scenarios', () => {
+    /** Verifies auth-required endpoints fail when Architecture declares Authentication: None. */
     it('catches cross-stage contradiction when Architecture declares Authentication: None but System requires auth on endpoints', async () => {
       const authEndpointSystem = validSystem.replace(
         '- POST /api/checkout -> src/app/api/checkout/route.ts',
@@ -595,6 +630,7 @@ ${testWorkspaceHash}`;
       assert.ok(res.errors.some((e) => e.includes('Specification Contradiction') && e.includes('Authentication is set to NONE')));
     });
 
+    /** Verifies No Backend Required fails when Architecture specifies a Database or ORM. */
     it('catches cross-stage contradiction when backend_spec declares No Backend Required but architecture requires Database/ORM', async () => {
       const noBackendSystem = `### No Backend Required\nNo backend, database, or API endpoints are needed. This is a frontend-only application.`;
 
@@ -612,6 +648,7 @@ ${testWorkspaceHash}`;
       assert.ok(res.errors.some((e) => e.includes('Specification Contradiction') && e.includes('No Backend Required')));
     });
 
+    /** Verifies endpoint file paths missing from Architecture Project Files are rejected. */
     it('catches API endpoint file paths that do not exist in architecture project files', async () => {
       const unmappedEndpointSystem = validSystem.replace(
         '- POST /api/checkout -> src/app/api/checkout/route.ts',
@@ -633,7 +670,9 @@ ${testWorkspaceHash}`;
 
   // ─── Designer Stage Worst-Case Traceability Matrix ────────────────────────
 
+  /** Verifies Designer contract enforces Feature-NNN traceability and mandatory headings. */
   describe('Designer Contract Worst-Case Scenarios', () => {
+    /** Verifies omitting a Planner Feature-NNN ID from Designer output fails validation. */
     it('catches missing Feature-NNN traceability when a Planner feature is omitted from Designer', async () => {
       // Valid planner has Feature-001, Feature-002, Feature-003.
       // In this designer candidate, Feature-003 is omitted.
@@ -651,6 +690,7 @@ ${testWorkspaceHash}`;
       assert.ok(res.errors.some((e) => e.includes('Feature ID "Feature-003"') && e.includes('missing from Designer')));
     });
 
+    /** Verifies omitting mandatory Designer headings such as ### Global Feedback fails validation. */
     it('catches missing mandatory sections in Designer report', async () => {
       const missingSectionDesigner = validDesigner.replace('### Global Feedback\n- Toast notifications for cart actions', '');
       const res = await auditStageCandidateContract({ stage: 'Designer', content: missingSectionDesigner });
@@ -661,7 +701,9 @@ ${testWorkspaceHash}`;
 
   // ─── Blueprinter Worst-Case Authorization Matrix ──────────────────────────
 
+  /** Verifies Blueprinter authorization catches both unauthorized extra files and omitted files. */
   describe('Blueprinter Contract Worst-Case Scenarios', () => {
+    /** Verifies unauthorized files added to blueprint.md outside architecture.md are rejected. */
     it('rejects Blueprinter candidate that invents unauthorized files not in architecture.md', async () => {
       const rogueBlueprint = `${validBlueprint}\n\n### File: src/components/RogueBackdoor.tsx\n- **Owner Module**: Storefront UI\n- **Purpose**: Rogue injection\n- **Dependencies**: None\n- **Specs Required**: Code\n- **Exports**: None`;
 
@@ -670,6 +712,7 @@ ${testWorkspaceHash}`;
       assert.ok(errors.some((e) => e.includes('RogueBackdoor.tsx')));
     });
 
+    /** Verifies omitting an architecture implementation file from blueprint.md is flagged as an error. */
     it('rejects Blueprinter candidate that omits required implementation files declared in architecture.md', async () => {
       // Remove src/app/api/checkout/route.ts from blueprint
       const incompleteBlueprint = validBlueprint.replace(/### File: src\/app\/api\/checkout\/route\.ts[\s\S]*?(?=### File:)/, '');
@@ -682,7 +725,9 @@ ${testWorkspaceHash}`;
 
   // ─── Coder & Sanitizer Worst-Case Matrix ──────────────────────────────────
 
+  /** Verifies Coder sanitizer strips pseudo-XML tool tags and manifest validator rejects non-JSON. */
   describe('Coder Contract & Sanitizer Defense Worst-Case Scenarios', () => {
+    /** Verifies pure pseudo-XML tool-call output is sanitized to an empty string across file types. */
     it('rejects pure pseudo-XML tool calls and returns empty from sanitizer', () => {
       const rawXml = `<function=list_files>\n</function>\n</tool_call>`;
       const sanitizedJson = sanitizeCoderOutputForFile(rawXml, 'package.json');
@@ -694,6 +739,7 @@ ${testWorkspaceHash}`;
       assert.strictEqual(sanitizedTs, '');
     });
 
+    /** Verifies non-JSON prose submitted as the Coder manifest is rejected. */
     it('rejects malformed or non-JSON content submitted as Coder workspace manifest', async () => {
       const nonJsonContent = 'I am done writing code!';
       const res = await auditStageCandidateContract({ stage: 'Coder', content: nonJsonContent });
@@ -704,7 +750,9 @@ ${testWorkspaceHash}`;
 
   // ─── Tester Worst-Case Invariants ─────────────────────────────────────────
 
+  /** Verifies Tester contract rejects invalid Result tokens and stale workspace hashes. */
   describe('Tester Contract Worst-Case Scenarios', () => {
+    /** Verifies Tester reports with non-canonical Result tokens such as MAYBE are rejected. */
     it('rejects test report with unknown or invalid Result token', async () => {
       const invalidTokenTester = validTester.replace('### Result\nPASS', '### Result\nMAYBE');
       const res = await auditStageCandidateContract({
@@ -715,6 +763,7 @@ ${testWorkspaceHash}`;
       assert.strictEqual(res.valid, false);
     });
 
+    /** Verifies Tester reports bound to a stale workspace hash are rejected. */
     it('rejects test report with stale workspace hash', async () => {
       const staleTester = validTester.replace(testWorkspaceHash, 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef');
       const res = await auditStageCandidateContract({
@@ -729,7 +778,9 @@ ${testWorkspaceHash}`;
 
   // ─── Debugger Worst-Case Invariants ───────────────────────────────────────
 
+  /** Verifies Debugger contract blocks patches targeting control-plane artifacts. */
   describe('Debugger Contract Worst-Case Scenarios', () => {
+    /** Verifies Debugger output referencing architecture.md as a patch target is rejected. */
     it('rejects Debugger candidate that attempts to patch control-plane artifacts', async () => {
       const controlPlanePatchDebugger = validDebugger.replaceAll(
         'src/components/ProductCard.tsx',
@@ -744,7 +795,9 @@ ${testWorkspaceHash}`;
 
   // ─── Security Worst-Case Evidence Cross-Check Matrix ──────────────────────
 
+  /** Verifies Security contract cross-checks claimed SECURE status against workspace evidence. */
   describe('Security Contract Worst-Case Scenarios', () => {
+    /** Verifies Security cannot claim SECURE when workspace files contain blocking security findings. */
     it('rejects FALSE PASS: report claims SECURE (score 95) when workspace contains an unguarded DOM dereference', async () => {
       const vulnerableFiles = {
         ...validWorkspaceFiles,
@@ -767,6 +820,7 @@ ${testWorkspaceHash}`;
       );
     });
 
+    /** Verifies Security reports bound to a stale workspace hash are rejected. */
     it('rejects Security report with stale workspace hash', async () => {
       const staleSecurity = validSecurity.replace(testWorkspaceHash, 'cafebabecafebabecafebabecafebabecafebabecafebabecafebabecafebabe');
       const res = await auditStageCandidateContract({
@@ -781,7 +835,9 @@ ${testWorkspaceHash}`;
 
   // ─── Reviewer Worst-Case Invariants ───────────────────────────────────────
 
+  /** Verifies Reviewer contract structural acceptance, remediation warnings, and hash checks. */
   describe('Reviewer Contract Worst-Case Scenarios', () => {
+    /** Verifies Reviewer scores below 80 remain structurally accepted while emitting a warning. */
     it('accepts Reviewer candidate with quality score below 80 structurally and emits remediation warning', async () => {
       const lowScoreReviewer = validReviewer.replace('### Quality Score\n92', '### Quality Score\n72');
       const res = await auditStageCandidateContract({
@@ -793,6 +849,7 @@ ${testWorkspaceHash}`;
       assert.ok(res.warnings.some((w) => w.includes('below release threshold 80')));
     });
 
+    /** Verifies Architectural Conformance FAIL is structurally accepted with a remediation warning. */
     it('accepts Reviewer candidate when Architectural Conformance is FAIL structurally for repair routing', async () => {
       const failingReviewer = validReviewer.replace('### Architectural Conformance\nPASS', '### Architectural Conformance\nFAIL');
       const res = await auditStageCandidateContract({
@@ -804,6 +861,7 @@ ${testWorkspaceHash}`;
       assert.ok(res.warnings.some((w) => w.includes('Architectural conformance is FAIL')));
     });
 
+    /** Verifies Reviewer reports bound to a stale workspace hash are rejected. */
     it('rejects Reviewer report with stale workspace hash', async () => {
       const staleReviewer = validReviewer.replace(testWorkspaceHash, '1111222233334444555566667777888811112222333344445555666677778888');
       const res = await auditStageCandidateContract({

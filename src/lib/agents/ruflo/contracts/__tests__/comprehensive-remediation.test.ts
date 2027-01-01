@@ -1,3 +1,12 @@
+/**
+ * @fileoverview Comprehensive remediation test suite covering Workstreams A–J and
+ * Section 22: run-scoped authorization, security scanner comment/string precision,
+ * canonical file policy separation, repair coordinator failure normalization and
+ * fail-closed boundaries, pre-acceptance specification consistency, disparity
+ * inventory checks, generated project validation, artifact projection recovery,
+ * crash-safe repair attempts, repair budgets, and cryptographic gate exceptions.
+ */
+
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { describe, it, before, after } from 'node:test';
@@ -62,11 +71,16 @@ import {
   resolveAcceptedStageInputs,
 } from '../../artifact-store';
 
+/** Verifies end-to-end remediation invariants across Workstreams A–J and Section 22. */
 describe('AutoCoder Comprehensive Remediation Suite (Workstreams A-G, Sections 18-22)', () => {
+  /** Primary conversation ID for Workstream A–G tests. */
   const convId = 'comp-test-conv-001';
+  /** Active seeded pipeline run ID. */
   const runId1 = 'comp-run-001';
+  /** Secondary empty pipeline run ID used to verify run-scoping isolation. */
   const runId2 = 'comp-run-002';
 
+  /** Valid Architecture fixture authorizing `src/app/page.tsx`, `Calculator.tsx`, and `favicon.ico`. */
   const validArchMd = `### Tech Stack
 - **Frontend**: Next.js
 - **Frontend Entry Point**: src/app/page.tsx
@@ -104,6 +118,7 @@ project-root/
 - **File Naming**: camelCase
 `;
 
+  /** Valid Blueprint fixture matching `validArchMd`. */
   const validBlueprintMd = `### File: src/app/page.tsx
 - **Owner Module**: Frontend Application
 - **Purpose**: Main landing page.
@@ -119,6 +134,7 @@ project-root/
 - **Exports**: export function Calculator()
 `;
 
+  /** Seeds conversation, leased run 1, Architect/Blueprint artifacts, and RUNNING Coder stage execution. */
   before(async () => {
     // Setup test conversation
     await prisma.conversation.upsert({
@@ -193,6 +209,7 @@ project-root/
     });
   });
 
+  /** Deletes all seeded DB records for `convId`. */
   after(async () => {
     await prisma.gateDecision.deleteMany({ where: { conversationId: convId } });
     await prisma.verificationRun.deleteMany({ where: { conversationId: convId } });
@@ -204,7 +221,9 @@ project-root/
   });
 
   // ─── Workstream B: Final Gate & Run Scoping ──────────────────────────────────
+  /** Verifies AuthorizedFileSet scoping, array shape, traversal blocking, and control-plane immunity. */
   describe('Workstream B: Final Gate & Run Scoping', () => {
+    /** Verifies blueprintFiles is a standard Array with `.length` rather than a Set. */
     it('proves blueprintFiles is an array and length > 0 check evaluates correctly', async () => {
       const auth = await loadAuthorizedFileSet(convId, runId1);
       assert.ok(Array.isArray(auth.blueprintFiles), 'blueprintFiles must be an Array');
@@ -214,6 +233,7 @@ project-root/
       assert.strictEqual(auth.blueprintFiles.length > 0, true);
     });
 
+    /** Verifies loadAuthorizedFileSet does not leak accepted artifacts across pipeline runs. */
     it('scopes loadAuthorizedFileSet strictly to the provided pipelineRunId', async () => {
       // Run 1 has architecture and blueprint
       const authRun1 = await loadAuthorizedFileSet(convId, runId1);
@@ -228,6 +248,7 @@ project-root/
       );
     });
 
+    /** Verifies assertAuthorizedFileMutation rejects relative `../` traversal paths. */
     it('assertAuthorizedFileMutation rejects path traversal attempts (../)', async () => {
       await assert.rejects(
         async () => {
@@ -244,6 +265,7 @@ project-root/
       );
     });
 
+    /** Verifies assertAuthorizedFileMutation rejects direct writes to control-plane artifacts. */
     it('assertAuthorizedFileMutation rejects control plane modifications', async () => {
       await assert.rejects(
         async () => {
@@ -262,7 +284,9 @@ project-root/
   });
 
   // ─── Workstream E & Section 20.5: Security Scanner Precision ─────────────────
+  /** Verifies security gate ignores comments/strings, catches executable sinks, and evaluates criticality. */
   describe('Workstream E: Security Scanner Precision & Check Criticality', () => {
+    /** Verifies eval() inside single-line and block comments does not trigger UNSAFE_EVAL. */
     it('ignores eval( in single-line and multiline comments', () => {
       const codeWithComments = `
         // eval(userInput); do not use eval
@@ -276,6 +300,7 @@ project-root/
       assert.strictEqual(evalBlocks.length, 0, 'Comments must not trigger UNSAFE_EVAL');
     });
 
+    /** Verifies eval() inside string literals does not trigger UNSAFE_EVAL. */
     it('ignores eval( inside non-executable string literals', () => {
       const codeWithString = `
         const message = "Please do not use eval(code) in your plugins";
@@ -286,6 +311,7 @@ project-root/
       assert.strictEqual(evalBlocks.length, 0, 'String literals must not trigger UNSAFE_EVAL');
     });
 
+    /** Verifies executable eval() and new Function() calls are flagged as blocking findings. */
     it('flags executable eval() and new Function() calls', () => {
       const executableEval = `
         const result = eval(userInput);
@@ -296,6 +322,7 @@ project-root/
       assert.strictEqual(evalBlocks.length, 2, 'Executable eval and new Function must be flagged');
     });
 
+    /** Verifies parameterized SQL and SQL in comments do not trigger SQL_INJECTION_RISK. */
     it('ignores safe parameterized SQL and queries in comments', () => {
       const safeSql = `
         // SELECT * FROM users WHERE id = ' + userId
@@ -308,6 +335,7 @@ project-root/
       assert.strictEqual(sqlWarnings.length, 0, 'Safe parameterized SQL or commented SQL must not trigger warning');
     });
 
+    /** Verifies dynamic SQL string concatenation triggers a SQL_INJECTION_RISK warning. */
     it('flags dynamic SQL concatenation outside comments', () => {
       const unsafeSql = `
         const query = "SELECT * FROM users WHERE id = " + userId;
@@ -317,6 +345,7 @@ project-root/
       assert.strictEqual(sqlWarnings.length, 1, 'Dynamic SQL concatenation must trigger warning');
     });
 
+    /** Verifies decideRelease blocks failed/inconclusive blocking checks and ignores legacy bypass flags. */
     it('decideRelease correctly evaluates check criticalities and exception overrides', () => {
       // 1. All passed
       const decisionClean = decideRelease([
@@ -357,7 +386,9 @@ project-root/
   });
 
   // ─── Workstream C: Canonical File Policy ─────────────────────────────────────
+  /** Verifies computeAuthorizedFileSet separates coderAuthorizedFiles from setupManagedFiles. */
   describe('Workstream C: Canonical File Policy', () => {
+    /** Verifies static assets go into setupManagedFiles while writable code stays in coderAuthorizedFiles. */
     it('separates requiredProjectFiles, coderAuthorizedFiles, and setupManagedFiles', () => {
       const { authorizedFileSet, errors } = computeAuthorizedFileSet(validArchMd, validBlueprintMd);
       assert.strictEqual(errors.length, 0);
@@ -376,7 +407,9 @@ project-root/
   });
 
   // ─── Workstream A & G: Canonical Repair Coordinator & Integration ────────────
+  /** Verifies repair failure normalization, plan validation, fail-closed guards, and repair execution. */
   describe('Workstream A & G: Canonical Repair Coordinator', () => {
+    /** Verifies Tester failure bullets normalize into deterministic FAIL-NNN records. */
     it('normalizes Tester failure outputs into stable deterministic failure IDs', () => {
       const testerReport = `# Test Report
 ### Result
@@ -400,6 +433,7 @@ ${'a'.repeat(64)}
       assert.strictEqual(normalized[2].id, 'FAIL-003');
     });
 
+    /** Verifies validateRepairPlan rejects unknown failure IDs, control-plane targets, and stale versions. */
     it('validateRepairPlan rejects plans with unknown failure IDs or unauthorized targets', () => {
       const failures = [
         { id: 'FAIL-001', source: 'tester' as const, message: 'Broken calc', affectedFiles: ['src/components/Calculator.tsx'] },
@@ -460,6 +494,7 @@ ${'a'.repeat(64)}
       assert.ok(valStale.issues.some((i) => i.code === 'STALE_BASE_VERSION'));
     });
 
+    /** Verifies isRepairSuccessful requires all 6 post-repair evidence invariants simultaneously. */
     it('isRepairSuccessful verifies all 6 conditions in Section 18.2 strictly', () => {
       const goodEvidence: RepairEvidence = {
         planValid: true,
@@ -493,6 +528,7 @@ ${'a'.repeat(64)}
       assert.strictEqual(isRepairSuccessful(checkFailed), false);
     });
 
+    /** Verifies end-to-end Tester FAIL -> Debugger -> Coder VFS repair -> Tester PASS cycle. */
     it('executes full repair cycle: Tester FAIL -> Debugger plan -> Coder authorized repair -> Tester PASS', async () => {
       // 1. Write an initial broken file into the workspace
       await writeVirtualFile(convId, 'src/components/Calculator.tsx', 'export const calc = broken + syntax;', {
@@ -566,6 +602,7 @@ ${'a'.repeat(64)}
       assert.notStrictEqual(initialHash, postHash, 'Workspace hash must have changed after Coder repair');
     });
 
+    /** Verifies authorization loader errors abort repair without calling Coder or trusting Tester paths. */
     it('regression: fails closed on authorization-loader failure (never invokes Coder or falls back to Tester paths)', async () => {
       let coderInvoked = false;
       const emittedEvents: any[] = [];
@@ -646,6 +683,7 @@ ${'a'.repeat(64)}
       assert.strictEqual(coderInvoked, false);
     });
 
+    /** Verifies null plans, empty failure IDs, and unknown failure IDs fail closed without invoking Coder. */
     it('regression: fails closed on invalid repair plan (unknown failure IDs, empty failure IDs, or missing plan)', async () => {
       const authSet = await loadAuthorizedFileSet(convId, runId1);
       const normalized: NormalizedFailure[] = [
@@ -731,6 +769,7 @@ ${'a'.repeat(64)}
       assert.strictEqual(coderInvoked, false, 'Coder must NOT be invoked when repair plan is invalid');
     });
 
+    /** Verifies unauthorized file paths in repair plans fail closed without invoking Coder. */
     it('regression: fails closed on unauthorized targets', async () => {
       const authSet = await loadAuthorizedFileSet(convId, runId1);
       const normalized: NormalizedFailure[] = [
@@ -791,6 +830,7 @@ ${'a'.repeat(64)}
       assert.strictEqual(coderInvoked, false, 'Coder must NOT be invoked when target is unauthorized');
     });
 
+    /** Verifies missing or stale baseWorkspaceVersion in repair plans fails closed without invoking Coder. */
     it('regression: fails closed on stale workspace revisions', async () => {
       const authSet = await loadAuthorizedFileSet(convId, runId1);
       const normalized: NormalizedFailure[] = [
@@ -866,6 +906,7 @@ ${'a'.repeat(64)}
       assert.strictEqual(coderInvoked, false, 'Coder must NOT be invoked when plan is based on a stale revision');
     });
 
+    /** Verifies repair plans targeting architecture.md or blueprint.md fail closed without invoking Coder. */
     it('regression: fails closed on control-plane targets', async () => {
       const authSet = await loadAuthorizedFileSet(convId, runId1);
       const normalized: NormalizedFailure[] = [
@@ -926,6 +967,7 @@ ${'a'.repeat(64)}
       assert.strictEqual(coderInvoked, false, 'Coder must NOT be invoked when target is a control plane file');
     });
 
+    /** Verifies dependency-injected authorizedFileSet supports isolated unit tests while preserving guards. */
     it('preserves legitimate isolated-test behavior using dependency injection without weakening authorization', async () => {
       const customAuth: AuthorizedFileSet = {
         architectureImplementationFiles: ['src/utils/math.ts'],
@@ -983,7 +1025,9 @@ ${'a'.repeat(64)}
   });
 
   // ─── Workstream F: Pre-acceptance Specification Consistency Checks ───────────
+  /** Verifies pre-acceptance validation rejects System outputs contradicting upstream specs. */
   describe('Workstream F: Pre-acceptance Specification Consistency Checks', () => {
+    /** Verifies System candidate declaring auth-required endpoints fails when Architecture says Authentication: None. */
     it('validateStageCandidate for System rejects candidate with specification contradictions before commit', async () => {
       const upstreamWithNoAuth = {
         'plan.md': `### Project Name
@@ -1079,7 +1123,9 @@ File: src/app/api/route.ts
     });
   });
 
+  /** Verifies the contract-prompt disparity inventory documents all 42 verified disparities. */
   describe('Workstream H: Contract-Prompt Disparity Inventory (Section 18.6)', () => {
+    /** Verifies DISP-01 through DISP-42 exist with baseline commit reference and verified status. */
     it('verifies all 42 disparities are documented with stable IDs, baseline commits, and verification evidence', () => {
       const inventoryPath = 'docs/remediation/contract-prompt-disparities.md';
       assert.ok(fs.existsSync(inventoryPath), 'Disparity inventory file must exist');
@@ -1103,7 +1149,9 @@ File: src/app/api/route.ts
     });
   });
 
+  /** Verifies whole-project TypeScript validation and route probing on generated projects. */
   describe('Workstream I: Generated Application Verification (Section 12)', () => {
+    /** Verifies a clean Next.js App Router fixture passes validateGeneratedProject and probeGeneratedProjectRoutes. */
     it('validates a known-good project fixture passes whole-project TypeScript compilation and route probing', async () => {
       const files: Record<string, string> = {
         'package.json': JSON.stringify({ name: 'test-app', version: '1.0.0' }),
@@ -1131,6 +1179,7 @@ File: src/app/api/route.ts
       assert.ok(probe.probedRoutes.every((r) => r.ok));
     });
 
+    /** Verifies missing React hook imports and missing API route handler files fail explicitly. */
     it('detects unimported React hooks and missing route handlers as explicit failures', async () => {
       const brokenFiles: Record<string, string> = {
         'src/components/Counter.tsx': `export function Counter() {\n  const [count, setCount] = useState(0);\n  return <button>{count}</button>;\n}`,
@@ -1154,12 +1203,18 @@ File: src/app/api/route.ts
     });
   });
 
+  /** Verifies projection reconciliation, artifact integrity hashing, and multi-run isolation. */
   describe('Workstream J: Artifact Persistence, Recovery and Fault Injection (Section 13)', () => {
+    /** Primary conversation ID for persistence recovery tests. */
     const recoveryConvId = 'rec-test-conv-001';
+    /** Secondary conversation ID for multi-run isolation tests. */
     const recoveryConvId2 = 'rec-test-conv-002';
+    /** Primary pipeline run ID for recovery tests. */
     const recRunId1 = 'rec-run-001';
+    /** Secondary pipeline run ID for cross-run isolation tests. */
     const recRunId2 = 'rec-run-002';
 
+    /** Seeds recovery test conversations and pipeline runs. */
     before(async () => {
       await prisma.conversation.upsert({
         where: { id: recoveryConvId },
@@ -1206,6 +1261,7 @@ File: src/app/api/route.ts
       });
     });
 
+    /** Verifies reconcilePendingProjections restores PENDING rows to SYNCED idempotently. */
     it('recovers PENDING and FAILED projection states to SYNCED idempotently', async () => {
       const art = await commitAcceptedArtifact({
         conversationId: recoveryConvId,
@@ -1231,6 +1287,7 @@ File: src/app/api/route.ts
       assert.strictEqual(idempotentCount, 0);
     });
 
+    /** Verifies tampering with persisted artifact content triggers an Artifact hash mismatch error. */
     it('fails closed when an artifact content hash is corrupted', async () => {
       const art = await commitAcceptedArtifact({
         conversationId: recoveryConvId,
@@ -1257,6 +1314,7 @@ File: src/app/api/route.ts
       );
     });
 
+    /** Verifies accepted artifacts in recRunId2 cannot satisfy stage inputs for recRunId1. */
     it('enforces multi-run isolation: artifacts from Run B cannot satisfy Run A', async () => {
       await commitAcceptedArtifact({
         conversationId: recoveryConvId2,
@@ -1279,7 +1337,9 @@ File: src/app/api/route.ts
     });
   });
 
+  /** Verifies crash recovery state machine, global repair budgets, and trusted Ed25519 gate exceptions. */
   describe('Section 22: Crash-Safe Recovery, Global Budgets & Trusted Gate Authority', () => {
+    /** Verifies reconcileRepairAttemptCrash distinguishes PLANNED, COMMITTED receipt, and STAGED states. */
     it('Gate 2A: reconcileRepairAttemptCrash recovers committed revisions without re-applying patches', () => {
       const attempt = createDurableRepairAttempt({
         workspaceId: 'ws-001',
@@ -1311,6 +1371,7 @@ File: src/app/api/route.ts
       assert.strictEqual(resStaged.reconciledAttempt.state, 'RECOVERY_REQUIRED');
     });
 
+    /** Verifies RepairBudget enforces attempt caps and wall-clock deadlines. */
     it('Gate 2B: RepairBudget enforces global limits across retries and wall-clock time', () => {
       const budget = createRepairBudget({
         pipelineRunId: 'run-budget-001',
@@ -1342,6 +1403,7 @@ File: src/app/api/route.ts
       );
     });
 
+    /** Verifies Ed25519 exceptions allow release while self-approval, expiry, and legacy flags block. */
     it('Gate 4A: Trusted gate authority rejects agent self-approval, forgery, and expired exceptions', () => {
       const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
       const pubPem = publicKey.export({ type: 'spki', format: 'pem' }) as string;

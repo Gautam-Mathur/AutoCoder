@@ -1,3 +1,12 @@
+/**
+ * @fileoverview Core TypeScript domain contracts for project specifications, verification
+ * diagnostics, audit telemetry, and cross-artifact symbol indexing in the Ruflo pipeline.
+ */
+
+/**
+ * Describes a single capability within the project contract, along with constructs
+ * that are permitted or prohibited when implementing it.
+ */
 export interface CapabilityDefinition {
   id: string;
   name: string;
@@ -7,6 +16,10 @@ export interface CapabilityDefinition {
   forbiddenConstructs: string[];
 }
 
+/**
+ * Captures provenance evidence linking a contract assertion back to a specific
+ * source document, field, and extracted value.
+ */
 export interface ContractEvidence {
   source: string;
   field: string;
@@ -14,6 +27,9 @@ export interface ContractEvidence {
   excerpt?: string;
 }
 
+/**
+ * Defines ownership and runtime boundaries for a subsystem or layer of the project.
+ */
 export interface ImplementationBoundary {
   id: string;
   kind: 'frontend' | 'backend' | 'database' | 'shared' | 'config';
@@ -22,6 +38,9 @@ export interface ImplementationBoundary {
   runtime?: string;
 }
 
+/**
+ * Contract specification for a single HTTP API endpoint expected in the generated project.
+ */
 export interface ApiEndpointContract {
   method: string;
   path: string;
@@ -31,11 +50,18 @@ export interface ApiEndpointContract {
   source?: string;
 }
 
+/**
+ * Contract specification for a data model and its field-to-type mappings.
+ */
 export interface ModelContract {
   name: string;
   fields: Record<string, string>;
 }
 
+/**
+ * Top-level synthesized project contract aggregating stack, database, auth, routing,
+ * endpoints, models, dependencies, and module boundaries across specification stages.
+ */
 export interface ProjectContract {
   contractHash?: string;
   mvpId?: string;
@@ -70,12 +96,18 @@ export interface ProjectContract {
   implementationBoundaries?: ImplementationBoundary[];
 }
 
+/**
+ * Outcome of validating a contract or artifact against deterministic invariants.
+ */
 export interface ContractValidation {
   valid: boolean;
   errors: string[];
   warnings: string[];
 }
 
+/**
+ * Structured diagnostic emitted by verification stages (spec, blueprint, compiler, runtime, security).
+ */
 export interface VerificationError {
   code: string;
   source:
@@ -95,12 +127,18 @@ export interface VerificationError {
   dependency?: string;
 }
 
+/**
+ * Lightweight version snapshot entry recording a content hash and diff summary.
+ */
 export interface VersionRecord {
   timestamp: string;
   hash: string;
   diff: string;
 }
 
+/**
+ * Execution audit log entry capturing stage timing, token consumption, and outcome status.
+ */
 export interface AuditLogEntry {
   id: string;
   timestamp: string;
@@ -111,6 +149,9 @@ export interface AuditLogEntry {
   errorDetails?: string;
 }
 
+/**
+ * Cross-project symbol index tracking discovered entities, APIs, UI components, and exports.
+ */
 export interface ProjectKnowledgeIndex {
   entities: string[];
   apis: string[];

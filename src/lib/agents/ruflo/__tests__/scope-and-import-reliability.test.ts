@@ -1,11 +1,19 @@
+/**
+ * @fileoverview Test suite covering Queen operational-scope validation, TypeScript AST export
+ * extraction (`analyzeSourceExports`, `extractDependencyInterfaceAST`), and deterministic
+ * cross-file import/export integrity checking (`validateImportExportIntegrity`).
+ */
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
 import { analyzeSourceExports, extractDependencyInterfaceAST } from '../source-analysis';
 import { validateImportExportIntegrity } from '../import-export-validator';
 import { validateStageCandidate } from '../stage-acceptance';
 
+// Top-level suite for operational-scope validation and static import/export reliability
 describe('AutoCoder Scope & Import/Export Implementation Suite', () => {
+  // Validates Queen stage acceptance on operational scope sections and FR-ID formatting
   describe('Workstream A: Queen Operational-Scope & Validation', () => {
+    // Accepts a complete Queen markdown specification with Operational Scope and FR IDs
     it('accepts Queen output with full operational scope and FR IDs', async () => {
       const validQueenOperational = `### Project Name
 Task Workflow Engine
@@ -68,6 +76,7 @@ Must use TypeScript and Node.js.
       assert.strictEqual(res.accepted, true, `Validation failed: ${res.errors.join('; ')}`);
     });
 
+    // Rejects Queen candidate lacking an Operational Scope section
     it('rejects Queen output when scope is completely missing', async () => {
       const invalidQueen = `### Project Name
 No Scope App
@@ -93,6 +102,7 @@ None.`;
       assert.ok(res.errors.some((e) => e.includes('Missing required scope section')));
     });
 
+    // Accepts Queen output while emitting a warning when FR-001 style IDs are omitted
     it('warns when Functional Requirements are missing stable IDs', async () => {
       const queenNoFrIds = `### Project Name
 App Without FR IDs
@@ -125,7 +135,9 @@ None.`;
     });
   });
 
+  // Validates AST parsing of default/named/re-export declarations and type-only exports
   describe('Workstream C: AST Export Extraction Coverage', () => {
+    // Verifies all JS/TS export forms and signature formatting in extractDependencyInterfaceAST
     it('accurately parses async default functions, named exports, classes, interfaces, and re-exports', () => {
       const source = `
 export default async function fetchData(url: string, options?: RequestInit): Promise<any> {
@@ -196,7 +208,9 @@ export type { SecretConfig } from './secret';
     });
   });
 
+  // Validates cross-file import resolution against exported symbols and blueprint declarations
   describe('Workstream E: Deterministic Import/Export Validator', () => {
+    // Flags DEFAULT_EXPORT_NOT_FOUND, EXPORT_NOT_FOUND, and MODULE_NOT_FOUND errors
     it('detects missing local files, missing named exports, and missing default exports', () => {
       const fileMap = new Map<string, string>([
         [
@@ -226,6 +240,7 @@ export function calculate() { return add(1, 2); }
       assert.strictEqual(missingNamed?.importedName, 'subtract');
     });
 
+    // Verifies matching default and named imports pass with zero errors
     it('passes cleanly when relative imports and named/default exports match exactly', () => {
       const fileMap = new Map<string, string>([
         [
@@ -253,6 +268,7 @@ export default function Page() {
       assert.strictEqual(result.valid, true, `Expected valid imports, got errors: ${result.errors.map(e => e.message).join('; ')}`);
     });
 
+    // Verifies UNDECLARED_BLUEPRINT_DEPENDENCY warning when a declared dependency is absent
     it('warns on undeclared blueprint dependencies when declared graph is supplied', () => {
       const fileMap = new Map<string, string>([
         ['src/app.ts', `export const app = true;`],

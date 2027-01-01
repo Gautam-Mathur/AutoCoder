@@ -1,3 +1,8 @@
+/**
+ * @file Static core mode guidelines and dynamic per-invocation task guidelines for RAID+ prompts.
+ * Separates autonomy-tier static guidance (placed in `systemPrompt`) from invocation-specific
+ * target/syntax/retry rules (placed in `userPrompt`) to preserve KV-cache prefix hits.
+ */
 import type { AutonomyTier, RaidPromptMode } from './types';
 
 /**
@@ -8,17 +13,7 @@ export function getCoreModeGuidelines(params: {
   mode: RaidPromptMode;
   autonomyTier?: AutonomyTier;
 }): string {
-  const { mode, autonomyTier } = params;
-
-  if (mode === 'COLLABORATION') {
-    return [
-      'Talk naturally like a senior engineer collaborating around a whiteboard in crisp, concrete sentences.',
-      'SOLUTION-FIRST RULE: Whenever raising a problem, risk, or challenge, include a concrete PROPOSED SOLUTION with implementation details, trade-offs, dependencies, and acceptance criteria.',
-      'COLLECTIVE REASONING RULE: Read teammate points carefully; advance existing solutions or reply NO_CONTRIBUTION rather than repeating.',
-      'EVIDENCE GROUNDING RULE: Strictly distinguish PROPOSED architecture/files from EXISTING files in VFS.',
-      'If recommending a formal decision, optionally append one line: DECISION_PROPOSAL: <title> | <decision summary>.',
-    ].join('\n');
-  }
+  const { autonomyTier } = params;
 
   switch (autonomyTier) {
     case 'scaffolded_7b':
@@ -49,6 +44,7 @@ export function selectTaskGuidelines(params: {
   const { agentName, mode, targetFile, attempt = 1, isPatchMode, isRepairMode } = params;
   const rules: string[] = [];
 
+  // Scope tool mutations strictly to the active target file when running in EXECUTION mode
   if (mode === 'EXECUTION' && targetFile) {
     rules.push(`Target file scope: "${targetFile}". All tool writes/diffs MUST target ONLY "${targetFile}".`);
     if (agentName === 'Coder') {
@@ -56,6 +52,7 @@ export function selectTaskGuidelines(params: {
     }
   }
 
+  // Enforce pure ECMAScript for JS/JSX files because tsc checkJs rejects TS type syntax (TS8010/TS8011)
   if (targetFile && /\.(js|mjs|cjs|jsx)$/i.test(targetFile)) {
     rules.push(
       'JavaScript Syntax Rule: use pure standard ECMAScript only. NEVER emit TypeScript `as Type` casts or `: Type` type annotations (causes TS8010/TS8011 under checkJs). Use `instanceof` guards or JSDoc.'

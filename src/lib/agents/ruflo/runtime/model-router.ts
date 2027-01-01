@@ -1,5 +1,14 @@
+/**
+ * @fileoverview Central Model Router mapping Ruflo agent names to concrete model
+ * tiers and provider tags via `AGENT_DEFS`, preserving deterministic-only stages
+ * and refusing silent fallback when an explicitly verified model tag is missing.
+ */
+
 import { AGENT_DEFS, type ModelTier } from '../agents';
 
+/**
+ * Resolved model routing decision for an agent invocation.
+ */
 export interface ModelRouteResolution {
   agentName: string;
   modelTier: ModelTier;
@@ -9,7 +18,13 @@ export interface ModelRouteResolution {
   reason?: string;
 }
 
+/**
+ * Error thrown when an agent cannot be routed or its configured model is unavailable.
+ */
 export class ModelRoutingError extends Error {
+  /**
+   * Creates a `ModelRoutingError` with the provided diagnostic message.
+   */
   constructor(message: string) {
     super(message);
     this.name = 'ModelRoutingError';
@@ -20,7 +35,6 @@ export class ModelRoutingError extends Error {
  * Section 13: Central Model Router.
  * - Maps agentName strictly via canonical AGENT_DEFS (never lets agents pick arbitrary models dynamically).
  * - Preserves deterministic-only agents (Tester -> modelTier: null).
- * - Enforces configured 7B minimum tier for COLLABORATION unless OLLAMA_COLLAB_MODEL is explicitly overridden.
  * - Refuses silent fallback when an explicitly verified installedModels list omits the configured tag.
  */
 export function resolveAgentModelRoute(params: {
@@ -30,8 +44,6 @@ export function resolveAgentModelRoute(params: {
   installedModels?: string[];
   tierModels?: Partial<Record<'7B' | '14B' | '30B', string>>;
   enableTierRouting?: boolean;
-  mode?: 'EXECUTION' | 'COLLABORATION';
-  explicitCollabModel?: string;
 }): ModelRouteResolution {
   const {
     agentName,
@@ -40,8 +52,6 @@ export function resolveAgentModelRoute(params: {
     installedModels,
     tierModels,
     enableTierRouting = process.env.AUTOCODER_TIER_ROUTING !== 'false',
-    mode = 'EXECUTION',
-    explicitCollabModel,
   } = params;
 
   const def = AGENT_DEFS[agentName];
@@ -49,6 +59,7 @@ export function resolveAgentModelRoute(params: {
     throw new ModelRoutingError(`Unknown agent "${agentName}" cannot be routed through central model router.`);
   }
 
+  // Default undefined tiers to 14B; null explicitly designates deterministic-only stages
   const tier: ModelTier = def.modelTier === undefined ? '14B' : def.modelTier;
   if (tier === null) {
     return {
@@ -61,22 +72,11 @@ export function resolveAgentModelRoute(params: {
     };
   }
 
+  // Route Ollama models by execution tier when tier routing is enabled and a tier mapping exists
   let targetTag = configuredModel;
   let routeReason = 'configured fallback model';
   if (provider === 'ollama' && enableTierRouting) {
-    if (mode === 'COLLABORATION') {
-      const explicitOverride = explicitCollabModel?.trim();
-      if (explicitOverride) {
-        targetTag = explicitOverride;
-        routeReason = 'explicit OLLAMA_COLLAB_MODEL override';
-      } else if (tierModels?.['7B']) {
-        targetTag = tierModels['7B']!;
-        routeReason = '7B minimum floor for COLLABORATION';
-      } else if (tierModels?.[tier]) {
-        targetTag = tierModels[tier]!;
-        routeReason = `execution tier ${tier} (no 7B tag configured)`;
-      }
-    } else if (tierModels && tierModels[tier]) {
+    if (tierModels && tierModels[tier]) {
       targetTag = tierModels[tier]!;
       routeReason = `execution tier ${tier}`;
     }

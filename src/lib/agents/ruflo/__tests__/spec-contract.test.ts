@@ -1,3 +1,9 @@
+/**
+ * @fileoverview Comprehensive regression suite for specification contracts, framework boundaries,
+ * API route validation, blueprint graphs, architecture module ownership, and context composition.
+ * Covers Kanban contract tests (A-T), Regressions 1-16, Architect RCA tests (A-N),
+ * full E-Commerce integration fixtures, Next.js route regressions (1-13), and Patches 37-65.
+ */
 import assert from 'node:assert';
 import { extractProjectContract, validateProjectContract, validateArchitectureArtifact, detectExplicitNoAuth, detectExplicitAuthRequired, parseArchitectureModules } from '../spec-contract';
 import { validateFrameworkBoundaries } from '../framework-validator';
@@ -7,6 +13,11 @@ import { validateApiContracts } from '../api-contract-validator';
 import { syncHtmlAssetLinks, validateBlueprintGraph } from '../blueprint-graph';
 import { validateArchitectOutput, composeAgentUserContent, shouldPersistAgentOutput } from '../coder-context';
 
+/**
+ * Executes the full Kanban and E-Commerce specification contract regression suite
+ * covering contract extraction, cross-artifact validation, framework boundaries,
+ * blueprint graph rules, architecture module parsing, and coder context helpers.
+ */
 export async function runKanbanContractTests(): Promise<void> {
   // Test A: Exact Kanban authentication contradiction
   const contractA = extractProjectContract({

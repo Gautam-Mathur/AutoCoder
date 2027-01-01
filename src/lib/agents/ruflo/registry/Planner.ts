@@ -1,8 +1,21 @@
+/**
+ * @module registry/Planner
+ * Agent definition for the Planner stage, responsible for decomposing `plan.md`
+ * into numbered features (`Feature-NNN`), functional requirements (`FR-NNN`),
+ * and testable acceptance criteria (`AC-NNN`) in `requirements.md`.
+ */
+
+/** Canonical stage/agent name identifier. */
 export const name = "Planner";
+
+/** Moderate-low sampling temperature for structured requirements decomposition. */
 export const temperature = 0.3;
+
+/** Maximum output token budget for `requirements.md` generation. */
 export const maxTokens = 2048;
 
 // RAID+ Stage Charter (7B Scaffold): Translates plan.md into Feature-NNN, FR-NNN, and AC-NNN specs (requirements.md).
+/** System prompt defining the Planner agent's scope boundaries and `requirements.md` scaffold. */
 export const systemPrompt = `You are the Planner Agent acting as strategic software planner. Break the accepted plan.md into stable features, functional requirements, and testable acceptance criteria (requirements.md).
 
 Scope Boundary:

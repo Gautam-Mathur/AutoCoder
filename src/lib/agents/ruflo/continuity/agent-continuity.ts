@@ -1,7 +1,11 @@
+/**
+ * @file Derived per-agent continuity state manager backed by L1 memory and SSD storage.
+ * Tracks established facts and tracked source hashes, automatically rebuilding from
+ * authoritative Prisma/VFS records whenever any tracked file mutates or drifts.
+ */
 import { prisma } from '../../../db';
 import { createContentHash } from '../contracts/fingerprints';
 import { readVirtualFilesBatch } from '../vfs';
-import { updateDecisionStatus } from '../meeting-room/room-service';
 import {
   deleteContinuityFromSsd,
   loadContinuityFromSsd,
@@ -9,8 +13,12 @@ import {
 } from '../memory-storage';
 import { registerProjectPurgeListener } from '../project-cleanup-hooks';
 
-export type InteractionMode = 'EXECUTION' | 'COLLABORATION';
+/** Execution interaction mode recorded in agent continuity snapshots. */
+export type InteractionMode = 'EXECUTION';
 
+/**
+ * Single derived fact summarizing an accepted artifact or mandatory requirement.
+ */
 export interface EstablishedFactRef {
   statement: string;
   sourceArtifactId?: string;
@@ -19,6 +27,9 @@ export interface EstablishedFactRef {
   recordedAt: string;
 }
 
+/**
+ * Per-(conversation, pipelineRun, agent) derived continuity snapshot.
+ */
 export interface AgentContinuityState {
   pipelineRunId: string;
   conversationId: string;
@@ -27,22 +38,19 @@ export interface AgentContinuityState {
   currentObjective: string;
   currentAssignment: string;
   establishedFacts: EstablishedFactRef[];
-  acceptedDecisionIds: string[];
-  committedDecisionIds: string[];
-  rejectedDecisionIds: string[];
-  unresolvedQuestionIds: string[];
   relevantArtifactIds: string[];
-  recentMeetingMessageIds: string[];
   sourceHashes: Record<string, string>;
   lastInteractionMode: InteractionMode;
   lastStage?: string;
   updatedAt: string;
 }
 
+/** Global singleton holding the in-memory L1 continuity map across reloads. */
 const globalContinuity = global as unknown as {
   __autocoderContinuityStore?: Map<string, AgentContinuityState>;
 };
 
+/** Returns the singleton L1 continuity store map. */
 function getStore(): Map<string, AgentContinuityState> {
   if (!globalContinuity.__autocoderContinuityStore) {
     globalContinuity.__autocoderContinuityStore = new Map();
@@ -50,13 +58,28 @@ function getStore(): Map<string, AgentContinuityState> {
   return globalContinuity.__autocoderContinuityStore;
 }
 
+/** Builds the composite lookup key `(conversationId, pipelineRunId, agentName)`. */
 function makeKey(conversationId: string, pipelineRunId: string, agentName: string): string {
   return `${conversationId}::${pipelineRunId || 'default'}::${agentName}`;
 }
 
+/** Saves `state` to L1 memory and best-effort mirrors it to SSD continuity storage. */
+function persistContinuityState(key: string, state: AgentContinuityState): AgentContinuityState {
+  getStore().set(key, state);
+  try {
+    saveContinuityToSsd({
+      conversationId: state.conversationId,
+      pipelineRunId: state.pipelineRunId,
+      agentName: state.agentName,
+      state,
+    });
+  } catch {}
+  return state;
+}
+
 /**
- * Section 5.4: Rebuilds an agent's continuity cleanly from authoritative DB & VFS records.
- * Derived continuity NEVER becomes an independent source of authority over VFS/Contracts/Decisions.
+ * Rebuilds an agent's continuity cleanly from authoritative DB & VFS records.
+ * Derived continuity NEVER becomes an independent source of authority over VFS/Contracts.
  */
 export async function rebuildAgentContinuityFromAuthoritative(params: {
   conversationId: string;
@@ -65,7 +88,6 @@ export async function rebuildAgentContinuityFromAuthoritative(params: {
   mode?: InteractionMode;
   stageName?: string;
   assignment?: string;
-  threadId?: string;
 }): Promise<AgentContinuityState> {
   const {
     conversationId,
@@ -74,10 +96,9 @@ export async function rebuildAgentContinuityFromAuthoritative(params: {
     mode = 'EXECUTION',
     stageName,
     assignment = '',
-    threadId,
   } = params;
 
-  const [conversation, artifacts, room, requirements, issues] = await Promise.all([
+  const [conversation, artifacts, requirements] = await Promise.all([
     prisma.conversation
       .findUnique({ where: { id: conversationId }, select: { originalPrompt: true, currentStage: true } })
       .catch(() => null),
@@ -91,40 +112,11 @@ export async function rebuildAgentContinuityFromAuthoritative(params: {
         orderBy: { version: 'desc' },
       })
       .catch(() => []),
-    prisma.meetingRoom
-      .findFirst({
-        where: { conversationId },
-        orderBy: [{ status: 'asc' }, { updatedAt: 'desc' }],
-      })
-      .catch(() => null),
     prisma.requirementTraceItem
       .findMany({ where: { conversationId }, orderBy: { reqCode: 'asc' } })
       .catch(() => []),
-    prisma.collaborationIssue
-      .findMany({
-        where: { conversationId, status: { in: ['OPEN', 'CHALLENGED', 'BLOCKED'] } },
-        take: 10,
-      })
-      .catch(() => []),
   ]);
 
-  const [decisions, recentMsgs] = room
-    ? await Promise.all([
-        prisma.meetingDecisionRecord
-          .findMany({ where: { roomId: room.id }, orderBy: { updatedAt: 'desc' } })
-          .catch(() => []),
-        prisma.meetingMessage
-          .findMany({
-            where: { roomId: room.id, ...(threadId ? { threadId } : {}) },
-            orderBy: { createdAt: 'desc' },
-            take: 10,
-            select: { id: true },
-          })
-          .catch(() => []),
-      ])
-    : [[], []];
-
-  // Cross-verify VFS hashes against current authoritative virtual workspace files
   const artifactPaths = artifacts.map((a) => a.filePath);
   const vfsMap = await readVirtualFilesBatch(conversationId, artifactPaths).catch(() => new Map<string, string>());
 
@@ -156,7 +148,8 @@ export async function rebuildAgentContinuityFromAuthoritative(params: {
     }
   }
 
-  const prev = getStore().get(makeKey(conversationId, pipelineRunId, agentName));
+  const key = makeKey(conversationId, pipelineRunId, agentName);
+  const prev = getStore().get(key);
   const nextState: AgentContinuityState = {
     pipelineRunId: pipelineRunId || 'default',
     conversationId,
@@ -165,23 +158,14 @@ export async function rebuildAgentContinuityFromAuthoritative(params: {
     currentObjective: conversation?.originalPrompt || '',
     currentAssignment: assignment || prev?.currentAssignment || `${stageName || agentName} assignment`,
     establishedFacts,
-    acceptedDecisionIds: decisions.filter((d) => d.status === 'ACCEPTED').map((d) => d.id),
-    committedDecisionIds: decisions.filter((d) => d.status === 'COMMITTED').map((d) => d.id),
-    rejectedDecisionIds: decisions.filter((d) => d.status === 'REJECTED').map((d) => d.id),
-    unresolvedQuestionIds: issues.map((i) => i.issueCode),
     relevantArtifactIds: artifacts.map((a) => a.id),
-    recentMeetingMessageIds: recentMsgs.map((m) => m.id),
     sourceHashes,
     lastInteractionMode: mode,
     lastStage: stageName || conversation?.currentStage || prev?.lastStage,
     updatedAt: nowIso,
   };
 
-  getStore().set(makeKey(conversationId, pipelineRunId, agentName), nextState);
-  try {
-    saveContinuityToSsd({ conversationId, pipelineRunId, agentName, state: nextState });
-  } catch {}
-  return nextState;
+  return persistContinuityState(key, nextState);
 }
 
 /**
@@ -194,7 +178,6 @@ export async function getOrRebuildAgentContinuity(params: {
   mode?: InteractionMode;
   stageName?: string;
   assignment?: string;
-  threadId?: string;
 }): Promise<AgentContinuityState> {
   const key = makeKey(params.conversationId, params.pipelineRunId, params.agentName);
   const existing =
@@ -207,30 +190,23 @@ export async function getOrRebuildAgentContinuity(params: {
     undefined;
 
   if (existing) {
-    // Verify tracked file hashes against current VFS before reusing continuity
     const trackedPaths = existing.establishedFacts
       .map((f) => f.sourceFilePath)
       .filter((p): p is string => Boolean(p));
 
-    if (trackedPaths.length === 0) {
-      const updated: AgentContinuityState = {
+    const applyUpdate = () =>
+      persistContinuityState(key, {
         ...existing,
         lastInteractionMode: params.mode || existing.lastInteractionMode,
         lastStage: params.stageName || existing.lastStage,
         ...(params.assignment ? { currentAssignment: params.assignment } : {}),
-      };
-      getStore().set(key, updated);
-      try {
-        saveContinuityToSsd({
-          conversationId: params.conversationId,
-          pipelineRunId: params.pipelineRunId,
-          agentName: params.agentName,
-          state: updated,
-        });
-      } catch {}
-      return updated;
+      });
+
+    if (trackedPaths.length === 0) {
+      return applyUpdate();
     }
 
+    // Compare tracked sourceFilePath hashes against live VFS content before reusing cached continuity
     const liveFiles = await readVirtualFilesBatch(params.conversationId, trackedPaths).catch(
       () => new Map<string, string>()
     );
@@ -242,22 +218,7 @@ export async function getOrRebuildAgentContinuity(params: {
     });
 
     if (!stale) {
-      const updated: AgentContinuityState = {
-        ...existing,
-        lastInteractionMode: params.mode || existing.lastInteractionMode,
-        lastStage: params.stageName || existing.lastStage,
-        ...(params.assignment ? { currentAssignment: params.assignment } : {}),
-      };
-      getStore().set(key, updated);
-      try {
-        saveContinuityToSsd({
-          conversationId: params.conversationId,
-          pipelineRunId: params.pipelineRunId,
-          agentName: params.agentName,
-          state: updated,
-        });
-      } catch {}
-      return updated;
+      return applyUpdate();
     }
   }
 
@@ -265,12 +226,11 @@ export async function getOrRebuildAgentContinuity(params: {
 }
 
 /**
- * Invalidates derived continuity entries matching a changed source across Execution & Collaboration.
+ * Invalidates derived continuity entries matching a changed source artifact or file path.
  */
 export function invalidateContinuityBySource(params: {
   conversationId: string;
   sourceFilePath?: string;
-  decisionId?: string;
 }): number {
   const store = getStore();
   let invalidated = 0;
@@ -282,12 +242,8 @@ export function invalidateContinuityBySource(params: {
       Boolean(normSourcePath) &&
       (state.establishedFacts.some((f) => f.sourceFilePath?.toLowerCase() === normSourcePath) ||
         Object.keys(state.sourceHashes || {}).some((k) => k.toLowerCase() === normSourcePath));
-    const matchesDecision =
-      params.decisionId &&
-      (state.acceptedDecisionIds.includes(params.decisionId) ||
-        state.committedDecisionIds.includes(params.decisionId));
 
-    if (matchesFile || matchesDecision || (!params.sourceFilePath && !params.decisionId)) {
+    if (matchesFile || !params.sourceFilePath) {
       store.delete(key);
       deleteContinuityFromSsd({
         conversationId: params.conversationId,
@@ -301,70 +257,13 @@ export function invalidateContinuityBySource(params: {
 }
 
 /**
- * Section 6: Decision Authority Enforcement (PROPOSED -> ACCEPTED -> COMMITTED).
- * Only COMMITTED decisions reconciled with contracts/requirements may act as binding execution instructions.
+ * Clears the in-memory L1 continuity store (test helper).
  */
-export async function promoteDecisionAuthority(params: {
-  decisionId: string;
-  targetStatus: 'ACCEPTED' | 'COMMITTED';
-  actor: string;
-  reconciledWithContracts?: boolean;
-  supportingEvidence?: string;
-  referencedArtifactHashes?: Record<string, string>;
-}) {
-  const {
-    decisionId,
-    targetStatus,
-    actor,
-    reconciledWithContracts = false,
-    supportingEvidence,
-    referencedArtifactHashes,
-  } = params;
-
-  if (actor !== 'Queen' && actor !== 'Human') {
-    throw new Error(
-      `Decision Authority Error: Only Queen or Human can promote decision "${decisionId}" to ${targetStatus} (attempted by "${actor}").`
-    );
-  }
-
-  const existing = await prisma.meetingDecisionRecord.findUnique({
-    where: { id: decisionId },
-    include: { room: true },
-  });
-  if (!existing) throw new Error(`DecisionRecord "${decisionId}" not found.`);
-
-  if (targetStatus === 'COMMITTED') {
-    if (existing.status !== 'ACCEPTED' && existing.status !== 'COMMITTED') {
-      throw new Error(
-        `Decision Progression Error: Decision "${decisionId}" is "${existing.status}" and must reach ACCEPTED before being promoted to COMMITTED.`
-      );
-    }
-    if (!reconciledWithContracts) {
-      throw new Error(
-        `Contract Reconciliation Required: Decision "${decisionId}" cannot become COMMITTED execution authority without reconciledWithContracts: true.`
-      );
-    }
-  }
-
-  const updated = await updateDecisionStatus({
-    decisionId,
-    status: targetStatus,
-    actor,
-    supportingEvidence: supportingEvidence || existing.supportingEvidence,
-    ...(referencedArtifactHashes ? { referencedArtifactHashes } : {}),
-  });
-
-  if (existing.room?.conversationId) {
-    invalidateContinuityBySource({ conversationId: existing.room.conversationId, decisionId });
-  }
-
-  return updated;
-}
-
 export function clearContinuityStoreForTests(): void {
   getStore().clear();
 }
 
+// Purge derived continuity entries automatically when a project is cleaned up
 registerProjectPurgeListener('agent-continuity', (conversationId) =>
   invalidateContinuityBySource({ conversationId })
 );

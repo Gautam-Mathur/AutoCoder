@@ -1,3 +1,9 @@
+/**
+ * @fileoverview Integration and micro-benchmark suite for Section 16 low-latency runtime.
+ * Covers persistent worker isolation, 3-layer context compilation and selective cache
+ * invalidation, single-flight model prewarm, bounded concurrency queuing, DAG scheduling,
+ * batched VFS reads, config discovery caching, and Ollama telemetry extraction.
+ */
 import { after, describe, it } from 'node:test';
 import assert from 'node:assert';
 import { prisma } from '../../../db';
@@ -26,9 +32,13 @@ import {
   validatePerformanceConfig,
 } from '../runtime';
 
+// Suite covering worker isolation, context caching, model runtime scheduling, and benchmarks
 describe('AutoCoder Ultra-Low Latency Runtime, Context Engine & Benchmarks (Section 16)', () => {
   const createdConvIds: string[] = [];
 
+  /**
+   * Seeds a synthetic Kanban project with architecture, requirements, backend spec, and R-01 trace item.
+   */
   async function seedProject(suffix: string) {
     const id = `test-perf-${suffix}-${Date.now()}`;
     createdConvIds.push(id);
@@ -113,6 +123,7 @@ describe('AutoCoder Ultra-Low Latency Runtime, Context Engine & Benchmarks (Sect
     }
   });
 
+  // Verifies all 11 agents are registered and persistent workers keep isolated task histories
   it('1. Agent Execution & Workers: 11 agents preserve isolated contexts, no OS child spawn, safe model queue', async () => {
     assert.strictEqual(Object.keys(AGENT_DEFS).length, 11);
     resetModelRuntimeForTests();
@@ -146,6 +157,7 @@ describe('AutoCoder Ultra-Low Latency Runtime, Context Engine & Benchmarks (Sect
     assert.ok(getWorkerPoolStatus().executedTasks >= 2);
   });
 
+  // Verifies 3-layer compilation, EXPLICIT req preservation, dependency-scoped invalidation, and Layer 3 lookup
   it('2. Context Engine: compiles 3 layers, preserves EXPLICIT reqs, caches, invalidates precisely & retrieves on-demand', async () => {
     invalidateAllContextCache();
     resetTelemetry();
@@ -208,6 +220,7 @@ describe('AutoCoder Ultra-Low Latency Runtime, Context Engine & Benchmarks (Sect
     assert.ok(onDemand.content.includes('model Task'));
   });
 
+  // Verifies single-flight prewarm deduplication, concurrency=1 serialization, and idle-only eviction
   it('3. Shared Model Runtime & Configuration: single prewarm, bounded concurrency (1,2,3), queue & safe eviction', async () => {
     resetModelRuntimeForTests();
     resetPerformanceConfig();
@@ -255,6 +268,7 @@ describe('AutoCoder Ultra-Low Latency Runtime, Context Engine & Benchmarks (Sect
     assert.strictEqual(getModelRuntimeSnapshot().state, 'UNLOADED');
   });
 
+  // Verifies topological DAG execution ordering and deterministic precompiled system prompt caching
   it('4. Dependency-Aware Parallel Scheduler & Stable Prompt Prefix Caching', async () => {
     const executionOrder: string[] = [];
     const results = await scheduleDependencyAwareTasks([
@@ -295,6 +309,7 @@ describe('AutoCoder Ultra-Low Latency Runtime, Context Engine & Benchmarks (Sect
     assert.strictEqual(p1, p2);
   });
 
+  // Benchmarks batched VFS reads, cached config discovery, keep_alive payload, and Ollama eval telemetry
   it('5. Benchmark: Batched VFS vs Sequential, Discovery Cache, Context Cache & Simulated Streaming TTFT/Telemetry', async () => {
     const { id } = await seedProject('bench');
     invalidateLLMConfigCache();

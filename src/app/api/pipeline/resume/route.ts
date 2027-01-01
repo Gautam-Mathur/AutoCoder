@@ -1,10 +1,23 @@
+/**
+ * @file src/app/api/pipeline/resume/route.ts
+ * @description API route (`POST /api/pipeline/resume`) that resumes a paused or
+ * gated multi-agent pipeline execution, optionally recording a quality gate
+ * override decision or conflict resolution before restarting `runOrchestrator`.
+ */
+
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { runOrchestrator } from '@/lib/agents/ruflo/orchestrator';
 import { verifyConversationOwnership } from '@/lib/auth';
 
+/**
+ * Forces dynamic evaluation so resume actions always read current DB state.
+ */
 export const dynamic = 'force-dynamic';
 
+/**
+ * Ordered list of canonical pipeline stages used to resolve the next resume stage.
+ */
 const STAGES = [
   'Queen',
   'Planner',
@@ -19,6 +32,13 @@ const STAGES = [
   'Reviewer',
 ];
 
+/**
+ * Resumes pipeline execution for `conversationId` from an explicit `stage` or the
+ * next unaccepted stage, recording any quality gate override or conflict resolution.
+ *
+ * @param request - Incoming Next.js POST request with resume parameters.
+ * @returns JSON `{ success, nextStage, qualityGateOverride }` or error response.
+ */
 export async function POST(request: NextRequest) {
   try {
     const body = await request.json();
@@ -35,11 +55,13 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'conversationId is required' }, { status: 400 });
     }
 
+    // Verify caller owns the conversation being resumed.
     const auth = await verifyConversationOwnership(request, conversationId);
     if (!auth.authorized) {
       return NextResponse.json({ error: auth.error }, { status: auth.status });
     }
 
+    // Load conversation with execution history and active pipeline run metadata.
     const conversation = await prisma.conversation.findUnique({
       where: { id: conversationId },
       include: {
@@ -54,6 +76,7 @@ export async function POST(request: NextRequest) {
 
     const activeRunId = conversation.pipelineRun?.id;
 
+    // Validate and audit explicit quality gate override approvals.
     const isApproveQualityGate = action === 'approve_quality_gate';
     if (isApproveQualityGate) {
       if (
@@ -104,6 +127,7 @@ export async function POST(request: NextRequest) {
     let nextStage = stage;
     if (!nextStage) {
       if (activeRunId) {
+        // Prefer canonical StageExecution acceptance records when a PipelineRun exists.
         const acceptedStages = await prisma.stageExecution.findMany({
           where: {
             pipelineRunId: activeRunId,
@@ -123,6 +147,7 @@ export async function POST(request: NextRequest) {
           nextStage = firstUnaccepted || STAGES[STAGES.length - 1];
         }
       } else {
+        // Legacy fallback using ExecutionHistory when no PipelineRun row is linked.
         const currentIdx = STAGES.indexOf(conversation.currentStage);
         if (currentIdx >= 0 && currentIdx < STAGES.length - 1) {
           const isStageAccepted = conversation.history.some(
@@ -139,6 +164,7 @@ export async function POST(request: NextRequest) {
       }
     }
 
+    // Transition conversation back to Active and persist qualityGateOverride if approved.
     await prisma.conversation.update({
       where: { id: conversationId },
       data: {
@@ -148,6 +174,7 @@ export async function POST(request: NextRequest) {
       },
     });
 
+    // Clear stale worker lease and mark PipelineRun as RUNNING from nextStage.
     if (activeRunId) {
       await prisma.pipelineRun.update({
         where: { id: activeRunId },

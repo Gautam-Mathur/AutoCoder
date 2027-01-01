@@ -1,10 +1,20 @@
+/**
+ * @file src/app/api/settings/route.ts
+ * @description API route (`/api/settings`) for reading (`GET`) and persisting (`POST`)
+ * LLM provider configuration in `settings.json` while redacting raw API keys into
+ * boolean `*Configured` flags in responses.
+ */
+
 import { NextRequest, NextResponse } from 'next/server';
 import { getLLMConfig, invalidateLLMConfigCache } from '@/lib/agents/inference';
 import { getAuthenticatedSession } from '@/lib/auth';
-import { isMeetingRoomEnabled } from '@/lib/agents/ruflo/meeting-room/config';
 import fs from 'fs';
 import path from 'path';
 
+/**
+ * Redacted public view of LLM provider settings returned to the client UI,
+ * exposing boolean indicators instead of raw OpenAI/Anthropic API keys.
+ */
 export interface PublicLLMSettings {
   provider: string | null;
   ollamaHost: string | null;
@@ -17,9 +27,15 @@ export interface PublicLLMSettings {
   anthropicModel: string | null;
   openaiApiKeyConfigured: boolean;
   anthropicApiKeyConfigured: boolean;
-  meetingRoomEnabled: boolean;
 }
 
+/**
+ * Projects an internal LLM config object into a `PublicLLMSettings` payload,
+ * stripping secret API key values and converting them to configured flags.
+ *
+ * @param config - Raw LLM configuration object.
+ * @returns Sanitized `PublicLLMSettings` safe to serialize in API responses.
+ */
 export function toPublicLLMSettings(config: {
   provider?: string;
   ollamaHost?: string;
@@ -32,7 +48,6 @@ export function toPublicLLMSettings(config: {
   openaiModel?: string;
   anthropicApiKey?: string;
   anthropicModel?: string;
-  meetingRoomEnabled?: boolean;
 }): PublicLLMSettings {
   return {
     provider: config.provider ?? null,
@@ -46,12 +61,18 @@ export function toPublicLLMSettings(config: {
     anthropicModel: config.anthropicModel ?? null,
     openaiApiKeyConfigured: Boolean(config.openaiApiKey && config.openaiApiKey.trim().length > 0),
     anthropicApiKeyConfigured: Boolean(config.anthropicApiKey && config.anthropicApiKey.trim().length > 0),
-    meetingRoomEnabled: typeof config.meetingRoomEnabled === 'boolean' ? config.meetingRoomEnabled : isMeetingRoomEnabled(),
   };
 }
 
+/**
+ * Returns the active LLM provider settings with secret API keys redacted.
+ *
+ * @param request - Optional incoming Next.js GET request.
+ * @returns JSON `PublicLLMSettings` or 401/500 error.
+ */
 export async function GET(request?: NextRequest) {
   try {
+    // Require authenticated user session before returning configuration.
     const session = await getAuthenticatedSession(request);
     if (!session?.user?.id) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
@@ -64,6 +85,14 @@ export async function GET(request?: NextRequest) {
   }
 }
 
+/**
+ * Validates and persists allowlisted LLM configuration fields to `settings.json`
+ * with `0o600` file permissions, preserves existing API keys when blank, and
+ * invalidates the in-memory LLM config cache.
+ *
+ * @param request - Incoming Next.js POST request with updated LLM settings JSON.
+ * @returns JSON `{ success: true, settings }` with redacted public settings.
+ */
 export async function POST(request: NextRequest) {
   try {
     const session = await getAuthenticatedSession(request);
@@ -73,6 +102,7 @@ export async function POST(request: NextRequest) {
 
     const body = await request.json();
     const settingsPath = path.join(process.cwd(), 'settings.json');
+    // Load existing persisted settings so omitted or blank fields are preserved.
     let existing: Record<string, unknown> = {};
     if (fs.existsSync(settingsPath)) {
       try {
@@ -95,9 +125,9 @@ export async function POST(request: NextRequest) {
       openaiModel: typeof body.openaiModel === 'string' ? body.openaiModel : (existing.openaiModel as string | undefined),
       anthropicApiKey: typeof body.anthropicApiKey === 'string' && body.anthropicApiKey.trim() !== '' ? body.anthropicApiKey.trim() : (existing.anthropicApiKey as string | undefined),
       anthropicModel: typeof body.anthropicModel === 'string' ? body.anthropicModel : (existing.anthropicModel as string | undefined),
-      meetingRoomEnabled: typeof body.meetingRoomEnabled === 'boolean' ? body.meetingRoomEnabled : (existing.meetingRoomEnabled as boolean | undefined),
     };
 
+    // Write settings with owner-only permissions (0600) to protect stored API keys.
     fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2), { encoding: 'utf8', mode: 0o600 });
     invalidateLLMConfigCache();
     return NextResponse.json({ success: true, settings: toPublicLLMSettings(settings) });

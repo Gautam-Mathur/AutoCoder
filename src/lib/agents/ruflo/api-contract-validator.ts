@@ -1,5 +1,13 @@
+/**
+ * @file Validates implemented API route handlers in the VFS against declared API contracts.
+ * Supports both Express-style route registrations (including mounted router prefixes)
+ * and Next.js App Router / Pages Router filesystem routes with dynamic segments.
+ */
 import { ApiEndpointContract, ProjectContract } from './contracts';
 
+/**
+ * Diagnostic error or warning describing a missing or mismatched API route handler.
+ */
 export interface ApiContractError {
   endpoint: string;
   method: string;
@@ -7,6 +15,9 @@ export interface ApiContractError {
   file?: string;
 }
 
+/**
+ * Aggregate validation summary comparing declared API contracts to VFS route handlers.
+ */
 export interface ApiContractValidationResult {
   valid: boolean;
   declaredCount: number;
@@ -15,15 +26,31 @@ export interface ApiContractValidationResult {
   warnings: ApiContractError[];
 }
 
+/**
+ * Normalizes a route path for structural comparison by collapsing slashes,
+ * stripping trailing slashes, and replacing `:param` or `{param}` tokens with `:param`.
+ *
+ * @param p - Raw route path string.
+ * @returns Canonicalized route path.
+ */
 function normalizeRoutePath(p: string): string {
   return p
     .trim()
     .replace(/\/+/g, '/')
     .replace(/\/$/, '')
+    // Normalize Express `:id` and OpenAPI `{id}` path parameters to a common placeholder
     .replace(/:[a-zA-Z0-9_]+/g, ':param')
     .replace(/\{[a-zA-Z0-9_]+\}/g, ':param');
 }
 
+/**
+ * Searches JS/TS files in the VFS for an Express-style route registration matching `endpoint`,
+ * accounting for both direct `app.<method>(path)` calls and `app.use(prefix, router)` mounts.
+ *
+ * @param endpoint - Declared API endpoint contract.
+ * @param vfsFiles - Map of normalized VFS paths to file contents.
+ * @returns Matching file path if found, or `undefined`.
+ */
 function expressRouteExists(
   endpoint: ApiEndpointContract,
   vfsFiles: Record<string, string>
@@ -94,6 +121,13 @@ function expressRouteExists(
   return undefined;
 }
 
+/**
+ * Validates that a Next.js route path segment has well-formed dynamic syntax
+ * (`[param]`, `[...catchAll]`, or `[[...optionalCatchAll]]`).
+ *
+ * @param segment - Single path segment from a Next.js route directory.
+ * @returns `true` if static or valid dynamic/catch-all bracket syntax; `false` if malformed.
+ */
 export function isValidNextDynamicSegment(segment: string): boolean {
   if (!segment.startsWith('[') || !segment.endsWith(']')) return true;
   return (
@@ -103,6 +137,14 @@ export function isValidNextDynamicSegment(segment: string): boolean {
   );
 }
 
+/**
+ * Matches a declared endpoint path against Next.js App Router (`route.*`) or
+ * Pages Router file paths in the VFS, including dynamic and catch-all segments.
+ *
+ * @param declPath - Declared API endpoint path.
+ * @param vfsFilePaths - Normalized list of VFS file paths.
+ * @returns Matching Next.js route file path, or `undefined`.
+ */
 function matchNextAppRoute(declPath: string, vfsFilePaths: string[]): string | undefined {
   const cleanPath = declPath.replace(/^\/+/, '').replace(/\/+$/, '');
   const parts = cleanPath.split('/');
@@ -149,6 +191,7 @@ function matchNextAppRoute(declPath: string, vfsFilePaths: string[]): string | u
       const pPart = parts[pIdx];
       const dPart = dirParts[dIdx];
 
+    // Optional and required catch-all segments consume the remainder of the path
       if (dPart.startsWith('[[...') && dPart.endsWith(']]')) {
         pIdx = parts.length;
         dIdx = dirParts.length;
@@ -161,6 +204,7 @@ function matchNextAppRoute(declPath: string, vfsFilePaths: string[]): string | u
         break;
       }
 
+      // Single dynamic segment `[id]` matches any one path part
       if (dPart.startsWith('[') && dPart.endsWith(']')) {
         pIdx++;
         dIdx++;

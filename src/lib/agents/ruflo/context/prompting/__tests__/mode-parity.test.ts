@@ -1,48 +1,52 @@
+/**
+ * @file Registry parity tests for {@link AGENT_DEFS} and {@link composeRaidPrompt}.
+ * Validates that every registered agent exposes valid metadata and produces distinct,
+ * guardrail-compliant `systemPrompt` prefixes in `EXECUTION` mode.
+ */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { AGENT_DEFS } from '../../../agents';
-import { getRegisteredAgentDirectory } from '../../../meeting-room/directory';
 import { composeRaidPrompt } from '../composer';
 
-describe('RAID+ Mode Parity & Canonical Directory', () => {
-  it('derives Meeting Room directory directly from AGENT_DEFS with consistent role & specialization', () => {
-    const directory = getRegisteredAgentDirectory();
-    assert.strictEqual(directory.length, Object.keys(AGENT_DEFS).length);
-    for (const entry of directory) {
-      const def = AGENT_DEFS[entry.agentName];
-      assert.ok(def);
-      assert.strictEqual(entry.role, def.role);
-      assert.strictEqual(entry.specialization, def.specialization);
-      assert.deepStrictEqual(entry.tools, def.tools);
-      assert.strictEqual(entry.modelTier, def.modelTier ?? null);
+/** Test suite for canonical `AGENT_DEFS` completeness and cross-agent RAID+ composition. */
+describe('RAID+ Mode Parity & Canonical Registry', () => {
+  /** Verifies every agent entry in `AGENT_DEFS` has matching name, role, specialization, and tools array. */
+  it('defines consistent role, specialization, autonomyTier, and tools across AGENT_DEFS', () => {
+    for (const [agentName, def] of Object.entries(AGENT_DEFS)) {
+      assert.strictEqual(def.name, agentName);
+      assert.ok(def.role.length > 0);
+      assert.ok(def.specialization.length > 0);
+      assert.ok(Array.isArray(def.tools));
     }
   });
 
-  it('keeps Role & Shared Guardrails aligned between EXECUTION and COLLABORATION modes without cross-mode prefix collisions', () => {
-    const def = AGENT_DEFS.Architect;
-    const execPrompt = composeRaidPrompt({
+  /** Confirms distinct stages share immutable guardrails while producing unique `systemPrefixHash` values. */
+  it('composes canonical Role, Shared Guardrails, and Autonomy Tier across agents in EXECUTION mode with distinct prefixes', () => {
+    const archDef = AGENT_DEFS.Architect;
+    const coderDef = AGENT_DEFS.Coder;
+    const archPrompt = composeRaidPrompt({
       agentName: 'Architect',
       mode: 'EXECUTION',
-      role: def.role,
-      specialization: def.specialization,
-      roleBoundaries: def.roleBoundaries,
-      autonomyTier: def.autonomyTier,
+      role: archDef.role,
+      specialization: archDef.specialization,
+      roleBoundaries: archDef.roleBoundaries,
+      autonomyTier: archDef.autonomyTier,
       action: 'Generate architecture.md',
     });
-    const collabPrompt = composeRaidPrompt({
-      agentName: 'Architect',
-      mode: 'COLLABORATION',
-      role: def.role,
-      specialization: def.specialization,
-      roleBoundaries: def.roleBoundaries,
-      autonomyTier: def.autonomyTier,
-      action: 'Discuss module partition',
+    const coderPrompt = composeRaidPrompt({
+      agentName: 'Coder',
+      mode: 'EXECUTION',
+      role: coderDef.role,
+      specialization: coderDef.specialization,
+      roleBoundaries: coderDef.roleBoundaries,
+      autonomyTier: coderDef.autonomyTier,
+      action: 'Implement src/app.ts',
     });
 
-    assert.ok(execPrompt.systemPrompt.includes(def.role));
-    assert.ok(collabPrompt.systemPrompt.includes(def.role));
-    assert.ok(execPrompt.systemPrompt.includes('Evidence over assumption'));
-    assert.ok(collabPrompt.systemPrompt.includes('Evidence over assumption'));
-    assert.notStrictEqual(execPrompt.systemPrefixHash, collabPrompt.systemPrefixHash);
+    assert.ok(archPrompt.systemPrompt.includes(archDef.role));
+    assert.ok(coderPrompt.systemPrompt.includes(coderDef.role));
+    assert.ok(archPrompt.systemPrompt.includes('Evidence over assumption'));
+    assert.ok(coderPrompt.systemPrompt.includes('Evidence over assumption'));
+    assert.notStrictEqual(archPrompt.systemPrefixHash, coderPrompt.systemPrefixHash);
   });
 });

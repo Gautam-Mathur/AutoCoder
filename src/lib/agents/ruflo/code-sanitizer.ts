@@ -1,3 +1,8 @@
+/**
+ * @file Output sanitization utilities for Ruflo markdown specification stages and `Coder` source files.
+ * Strips raw tool-call XML/markup, unwraps or selects language-matched markdown code fences,
+ * and validates extracted JSON/JS/TS blocks with real parsers before accepting them.
+ */
 import path from 'path';
 import ts from 'typescript';
 import { stripRawToolCallMarkup } from './tool-loop';
@@ -93,6 +98,7 @@ export function sanitizeCoderOutputForFile(raw: string, filePath?: string): stri
       return false;
     };
 
+    // Prefer fences whose language tag matches the target file extension
     const candidateFences = matches.filter((m) => isMatchingTag(m[1]));
 
     if (candidateFences.length === 1) {
@@ -107,6 +113,7 @@ export function sanitizeCoderOutputForFile(raw: string, filePath?: string): stri
       if (validBlocks.length === 1) {
         return validBlocks[0];
       }
+      // Among multiple valid blocks, prefer the module-exporting block or the longest complete block
       const exportContaining = validBlocks.filter((b) => /\b(export\s+|module\.exports\b)/.test(b));
       if (exportContaining.length === 1) {
         return exportContaining[0];
@@ -127,7 +134,7 @@ export function sanitizeCoderOutputForFile(raw: string, filePath?: string): stri
   // 2. Strip single unclosed outer markdown fence if present
   text = text.replace(/^```[a-zA-Z0-9_+.-]*\r?\n/, '').replace(/\r?\n```\s*$/, '').trim();
 
-  // 3. JSON Parsing (.json)
+  // 3. JSON Parsing (.json): scan inward from outermost braces/brackets for first valid JSON payload
   if (ext === '.json') {
     const cleaned = stripRawToolCallMarkup(text);
     const firstBrace = cleaned.search(/[{\[]/);
@@ -146,7 +153,7 @@ export function sanitizeCoderOutputForFile(raw: string, filePath?: string): stri
     return '';
   }
 
-  // 4. JavaScript / TypeScript (.js, .jsx, .ts, .tsx)
+  // 4. JavaScript / TypeScript: locate first code statement/directive and verify AST parse
   if (['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs'].includes(ext)) {
     const cleaned = stripRawToolCallMarkup(text);
     const jsStart = cleaned.search(
@@ -164,7 +171,7 @@ export function sanitizeCoderOutputForFile(raw: string, filePath?: string): stri
     return '';
   }
 
-  // 5. CSS / SCSS (.css, .scss, .less)
+  // 5. CSS / SCSS: strip leading prose before first stylesheet rule, at-rule, or comment
   if (['.css', '.scss', '.less'].includes(ext)) {
     const cleaned = stripRawToolCallMarkup(text);
     const cssStart = cleaned.search(
@@ -179,7 +186,7 @@ export function sanitizeCoderOutputForFile(raw: string, filePath?: string): stri
     return cleaned.trim();
   }
 
-  // 6. HTML / SVG (.html, .svg)
+  // 6. HTML / SVG: strip leading prose before doctype, XML declaration, or root markup tag
   if (['.html', '.svg'].includes(ext)) {
     const cleaned = stripRawToolCallMarkup(text);
     const htmlStart = cleaned.search(
@@ -197,7 +204,7 @@ export function sanitizeCoderOutputForFile(raw: string, filePath?: string): stri
     return cleaned.trim();
   }
 
-  // 8. Prisma (.prisma)
+  // 8. Prisma (.prisma): strip prose before first datasource/generator/model/enum/type block
   if (ext === '.prisma') {
     const cleaned = stripRawToolCallMarkup(text);
     const prismaStart = cleaned.search(/^(?:\/\/\s*[\w\-\s]+|datasource\s+|generator\s+|model\s+|enum\s+|type\s+)/m);

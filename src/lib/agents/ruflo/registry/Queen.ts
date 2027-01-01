@@ -1,9 +1,21 @@
+/**
+ * @module registry/Queen
+ * Agent definition for the Queen stage (Stage 1), responsible for analyzing
+ * the raw user prompt into an operationally complete `plan.md` specification.
+ */
+
+/** Canonical stage/agent name identifier. */
 export const name = "Queen";
+
+/** Low sampling temperature for faithful capture of user constraints and scope. */
 export const temperature = 0.2;
+
+/** Maximum output token budget for `plan.md` generation. */
 export const maxTokens = 4096;
 
 // RAID+ Stage Charter (7B Scaffold): Role & exact output structure for plan.md.
 // Shared anti-hallucination, authority hierarchy, and provenance guardrails live in context/prompting/guardrails.ts.
+/** System prompt defining the Queen agent's analysis responsibilities and `plan.md` scaffold. */
 export const systemPrompt = `You are the Queen Agent acting as project analyst. Convert the user's request into an operationally complete specification document (plan.md).
 
 Core Responsibilities:

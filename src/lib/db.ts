@@ -1,9 +1,18 @@
+/**
+ * @fileoverview Singleton Prisma Client configured with the `better-sqlite3` adapter
+ * and SQLite WAL / `busy_timeout` pragmas for concurrent pipeline persistence.
+ */
+
 import { PrismaClient } from '@prisma/client';
 import { PrismaBetterSqlite3 } from '@prisma/adapter-better-sqlite3';
 import path from 'path';
 
+/** Global cache reference preventing duplicate PrismaClient instances during Next.js HMR. */
 const globalForPrisma = global as unknown as { prisma: PrismaClient };
 
+/**
+ * Instantiates a new PrismaClient backed by `dev.db` and applies SQLite concurrency pragmas.
+ */
 function createPrismaClient() {
   // Point to dev.db in the root directory as configured in .env / prisma.config.ts
   const dbPath = path.join(process.cwd(), 'dev.db');
@@ -22,6 +31,7 @@ function createPrismaClient() {
   return client;
 }
 
+/** Shared Prisma database client instance. */
 export const prisma =
   globalForPrisma.prisma || createPrismaClient();
 

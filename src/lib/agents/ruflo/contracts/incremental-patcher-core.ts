@@ -1,3 +1,15 @@
+/**
+ * @fileoverview Browser-safe core engine for incremental markdown document patching.
+ *
+ * Splits markdown documents into content-hashed section snapshots, parses structured patch
+ * responses (`SEARCH`/`REPLACE` hunks, `<<<OP>>>` blocks, JSON payloads, or heading fallbacks),
+ * applies edits transactionally with conflict and regression detection, and renders live
+ * streaming previews.
+ */
+
+/**
+ * Immutable snapshot of a single `#`–`###` markdown section with its content hash.
+ */
 export interface SnapshotSection {
   sectionId: string;
   headingLine: string;
@@ -8,6 +20,9 @@ export interface SnapshotSection {
   sectionHash: string;
 }
 
+/**
+ * Full section-indexed snapshot of a markdown artifact and its root document hash.
+ */
 export interface DocumentSnapshot {
   documentHash: string;
   preamble: string;
@@ -15,8 +30,14 @@ export interface DocumentSnapshot {
   rawContent: string;
 }
 
+/**
+ * Supported patch mutation primitives for incremental document revision.
+ */
 export type PatchOperationType = 'REPLACE_SECTION' | 'UPSERT_ITEM' | 'ADD_SECTION' | 'SEARCH_REPLACE';
 
+/**
+ * Single parsed patch operation targeting a section, item key, or search anchor.
+ */
 export interface DocumentPatchOperation {
   op: PatchOperationType;
   targetSection?: string;
@@ -27,12 +48,18 @@ export interface DocumentPatchOperation {
   expectedSectionHash?: string;
 }
 
+/**
+ * Parsed patch payload produced by `parsePatchResponseCore`.
+ */
 export interface IncrementalPatchRequest {
   expectedDocumentHash?: string;
   operations: DocumentPatchOperation[];
   sourceFormat: 'STRUCTURED_BLOCKS' | 'JSON' | 'HEADING_FALLBACK';
 }
 
+/**
+ * Machine-readable conflict codes emitted when a transactional patch is rejected.
+ */
 export type PatchConflictCode =
   | 'STALE_DOCUMENT_HASH'
   | 'STALE_SECTION_HASH'
@@ -43,12 +70,18 @@ export type PatchConflictCode =
   | 'EMPTY_PATCH'
   | 'UNEXPECTED_DELETION';
 
+/**
+ * Detailed conflict diagnostic describing why a patch operation failed to apply.
+ */
 export interface PatchConflict {
   code: PatchConflictCode;
   target: string;
   message: string;
 }
 
+/**
+ * Outcome of attempting to apply an `IncrementalPatchRequest` against a base document.
+ */
 export interface ApplyPatchResult {
   applied: boolean;
   rebased: boolean;
@@ -59,6 +92,9 @@ export interface ApplyPatchResult {
   conflicts: PatchConflict[];
 }
 
+/**
+ * Content hashing callback injected by browser (FNV-1a) or Node (SHA-256) callers.
+ */
 export type HashFn = (text: string) => string;
 
 /** Fast dependency-free hash used only for browser live preview snapshots. */
@@ -73,6 +109,9 @@ export function defaultPreviewHash(text: string): string {
   return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
 }
 
+/**
+ * Returns `true` if `raw` contains incremental patch wrapper markers (`<<<OP`, `SEARCH`, `REPLACE`).
+ */
 export function hasIncrementalPatchTags(raw: string): boolean {
   const txt = raw || '';
   return (
@@ -82,6 +121,10 @@ export function hasIncrementalPatchTags(raw: string): boolean {
   );
 }
 
+/**
+ * Normalizes a markdown heading string (stripping leading `#` hashes and collapsing whitespace)
+ * for case-insensitive section matching.
+ */
 function normalizeHeadingKey(raw: string): string {
   return raw
     .replace(/^#{1,6}\s+/, '')
@@ -90,6 +133,9 @@ function normalizeHeadingKey(raw: string): string {
     .replace(/\s+/g, ' ');
 }
 
+/**
+ * Finds the index of the snapshot section matching `target` by `sectionId` or normalized title.
+ */
 function findMatchingSectionIndex(sections: SnapshotSection[], target: string): number {
   const norm = normalizeHeadingKey(target);
   if (!norm) return -1;
@@ -100,10 +146,16 @@ function findMatchingSectionIndex(sections: SnapshotSection[], target: string): 
   return -1;
 }
 
+/**
+ * Escapes special regular expression characters in a literal key string.
+ */
 function escapeRegex(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+/**
+ * Parses `key="value"` attributes from a `<<<OP ...>>>` directive header.
+ */
 function parseTagAttributes(attrsRaw: string): Record<string, string> {
   const attrMap: Record<string, string> = {};
   const attrRegex = /(\w+)\s*=\s*"([^"]*)"/g;
@@ -187,6 +239,9 @@ export function createDocumentSnapshotCore(
   };
 }
 
+/**
+ * Resolves which snapshot section contains the given character `offset` in `snapshot.rawContent`.
+ */
 function findSectionForOffset(snapshot: DocumentSnapshot, offset: number): SnapshotSection | undefined {
   if (offset < 0 || snapshot.sections.length === 0) return undefined;
   let matched: SnapshotSection | undefined;
@@ -200,6 +255,10 @@ function findSectionForOffset(snapshot: DocumentSnapshot, offset: number): Snaps
   return matched;
 }
 
+/**
+ * Uniquely locates `searchText` inside `docText` (exact substring first, then trimmed
+ * line-sequence fallback) and splices in `replaceText` without altering surrounding bytes.
+ */
 function replaceSearchBlockInDoc(
   docText: string,
   searchText: string,
@@ -419,6 +478,10 @@ export function parsePatchResponseCore(params: {
   return { expectedDocumentHash, operations: [], sourceFormat: 'STRUCTURED_BLOCKS' };
 }
 
+/**
+ * Inserts or updates a keyed entry (table row, `###` sub-block, Prisma `model`, or bullet block)
+ * inside `section.fullText`, rejecting ambiguous duplicate key matches.
+ */
 function upsertItemIntoSectionText(params: {
   section: SnapshotSection;
   itemKey: string;
@@ -489,6 +552,10 @@ function upsertItemIntoSectionText(params: {
   return { updatedFullText: mergedLines.join('\n') };
 }
 
+/**
+ * Extracts high-value structural anchors (HTTP routes, Prisma models, FR-/REQ- IDs)
+ * used to detect accidental deletions when `allowStructuralDrops` is `false`.
+ */
 function extractStructuralSignatures(content: string): {
   routes: string[];
   models: string[];

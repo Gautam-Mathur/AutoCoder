@@ -1,9 +1,22 @@
+/**
+ * @fileoverview Cross-artifact specification contract validator.
+ * Checks `ProjectContract` for authentication contradictions, Express backend topology
+ * mismatches, missing database models, Next.js router conflicts, and "No Backend Required"
+ * inconsistencies.
+ */
+
 import type { ProjectContract, ContractValidation } from './contracts';
 
+/**
+ * Returns `true` if `file` matches conventional server entry-point or API route filenames.
+ */
 function looksLikeServerEntry(file: string): boolean {
   return /(^|\/)(server|api|app|index|main|route)\.(ts|tsx|js|jsx)$/i.test(file) || file.endsWith('/route.ts') || file.endsWith('/route.js');
 }
 
+/**
+ * Returns `true` if `file` matches conventional frontend HTTP client wrapper filenames.
+ */
 function looksLikeFrontendClient(file: string): boolean {
   return /(^|\/)(apiClient|client|httpClient)\.(ts|tsx|js|jsx)$/i.test(file);
 }

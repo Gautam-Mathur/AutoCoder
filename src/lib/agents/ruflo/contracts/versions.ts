@@ -1,3 +1,16 @@
+/**
+ * @fileoverview Authoritative contract version registry for all Ruflo pipeline stages.
+ *
+ * Defines version tuples, output artifact filenames, serialization formats, parser IDs,
+ * and required markdown section headings for every stage from Queen through Security.
+ * Schema/workflow versions are decoupled from prompt/policy versions so prompt wording
+ * refinements do not spuriously invalidate previously accepted downstream artifacts.
+ */
+
+/**
+ * Immutable mapping of stage names to their contract metadata, version numbers,
+ * expected output artifacts, and required/alternative markdown headings.
+ */
 export const CONTRACT_VERSIONS = {
   Queen: {
     name: "QueenOutput",
@@ -18,6 +31,7 @@ export const CONTRACT_VERSIONS = {
       "### Technical Constraints",
       "### Risks",
     ],
+    // Legacy alias accepted in place of "### Operational Scope" for backward compatibility.
     alternativeHeadings: [
       "### MVP Scope",
     ],
@@ -77,6 +91,7 @@ export const CONTRACT_VERSIONS = {
       "### Seed Data",
       "### API Endpoints",
     ],
+    // Frontend-only projects may emit "### No Backend Required" instead of DB/API sections.
     alternativeHeadings: [
       "### No Backend Required",
     ],
@@ -112,6 +127,7 @@ export const CONTRACT_VERSIONS = {
     outputArtifactName: "blueprint.md",
     format: "markdown",
     parserId: "validateBlueprinter",
+    // Blueprinter repeats "### File:" once per authorized project file rather than fixed sections.
     repeatedHeading: "### File:",
     requiredHeadings: [
       "### File:",
@@ -127,6 +143,7 @@ export const CONTRACT_VERSIONS = {
     policyVersion: "2.0.0",
     validatorVersion: "1.2.0",
     outputArtifactName: "workspace.manifest.json",
+    // Coder emits a structured JSON manifest rather than markdown headings.
     format: "json",
     parserId: "validateCoder",
     requiredHeadings: [],
@@ -213,4 +230,7 @@ export const CONTRACT_VERSIONS = {
   },
 } as const;
 
+/**
+ * Union of all valid pipeline stage names derived from `CONTRACT_VERSIONS`.
+ */
 export type StageName = keyof typeof CONTRACT_VERSIONS;

@@ -1,3 +1,10 @@
+/**
+ * @fileoverview Security boundary and execution contract tests for the Ruflo
+ * toolbox and VFS integration: diff parameter validation, workspace/symlink
+ * isolation, stage tool allowlists, path narrowing, path normalization,
+ * control-plane visibility filtering, and pre-execution VFS disk sync.
+ */
+
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
@@ -17,26 +24,39 @@ import {
 } from '../../vfs';
 import { createContentHash } from '../fingerprints';
 
+/** Verifies input validation, workspace isolation, stage authorization, and VFS/disk sync invariants. */
 describe('Toolbox Security Boundary & Execution Contract Suite', () => {
+  /** Unique timestamp prefix for test DB and disk fixtures. */
   const prefix = `toolbox-sec-${Date.now()}`;
+  /** Primary conversation ID for toolbox boundary tests. */
   const convId = `${prefix}-conv`;
+  /** Active pipeline run ID. */
   const runId = `${prefix}-run`;
+  /** Running Coder stage execution ID. */
   const coderStageId = `${prefix}-stage-coder`;
+  /** Running Debugger stage execution ID. */
   const debuggerStageId = `${prefix}-stage-debugger`;
+  /** Running Planner stage execution ID (unauthorized for code tools). */
   const plannerStageId = `${prefix}-stage-planner`;
 
+  /** Symlinked conversation ID used to test workspace root escape rejection. */
   const symlinkConvId = `${prefix}-symlink`;
+  /** Temporary external directory targeted by the symlink escape test. */
   let outsideDir = '';
+  /** Path to read-only file created during VFS flush-failure testing. */
   let readOnlyFile = '';
 
+  /** Initial TypeScript fixture content for `src/utils.ts`. */
   const initialUtilsContent = [
     'export function add(a: number, b: number): number {',
     '  return a + b;',
     '}',
   ].join('\n');
 
+  /** Initial JavaScript fixture content for `src/app.js`. */
   const initialAppJsContent = 'export const appName = "demo";\n';
 
+  /** Architecture specification fixture authorizing tsconfig, package.json, utils.ts, and app.js. */
   const archMd = `### Tech Stack
 - Frontend: Next.js
 - Frontend Entry Point: src/utils.ts
@@ -73,6 +93,7 @@ project-root/
 - File Naming: camelCase
 `;
 
+  /** Blueprint specification fixture matching `archMd`. */
   const blueprintMd = `### File: tsconfig.json
 - Owner Module: Core Module
 - Purpose: TypeScript config
@@ -102,6 +123,7 @@ project-root/
 - Exports: export const appName
 `;
 
+  /** Seeds database records, accepted control-plane specs, and initial approved VFS files. */
   before(async () => {
     await prisma.conversation.create({
       data: {
@@ -229,6 +251,7 @@ project-root/
     await writeVirtualFile(convId, 'src/app.js', initialAppJsContent, coderAuth);
   });
 
+  /** Restores file permissions, deletes temporary disk directories/symlinks, and purges Prisma rows. */
   after(async () => {
     if (readOnlyFile && fs.existsSync(readOnlyFile)) {
       try {
@@ -259,7 +282,9 @@ project-root/
     await prisma.conversation.deleteMany({ where: { id: convId } });
   });
 
+  /** Verifies strict parameter type/bounds validation and optimistic hash locking in apply_diff. */
   describe('1. Input and Diff Safety', () => {
+    /** Verifies non-positive, float, and non-numeric start_line values fail without mutating the file. */
     it('rejects 0, negative, non-integer float, and malformed string start_line values without altering file content', async () => {
       const readRes = await executeTool(
         'read_file',
@@ -288,6 +313,7 @@ project-root/
       assert.strictEqual(afterContent, initialUtilsContent);
     });
 
+    /** Verifies start_line > end_line is rejected and preserves file contents byte-for-byte. */
     it('rejects inverted range (start_line: 3, end_line: 1) and preserves file byte-for-byte', async () => {
       const readRes = await executeTool(
         'read_file',
@@ -313,6 +339,7 @@ project-root/
       assert.strictEqual(afterContent, initialUtilsContent);
     });
 
+    /** Verifies non-string objects/arrays and unexpected parameters are rejected by tool argument validation. */
     it('rejects objects/arrays supplied to string parameters and rejects unknown arguments', async () => {
       const readRes = await executeTool(
         'read_file',
@@ -362,6 +389,7 @@ project-root/
       assert.strictEqual(afterContent, initialUtilsContent);
     });
 
+    /** Verifies append is allowed strictly at lineCount + 1 and stale expected_content_hash is rejected. */
     it('permits append only at lineCount + 1 and rejects stale expected_content_hash', async () => {
       const firstRead = await executeTool(
         'read_file',
@@ -448,7 +476,9 @@ project-root/
     });
   });
 
+  /** Verifies conversationId sanitization and symlink containment before spawning subprocesses. */
   describe('2. Workspace Isolation', () => {
+    /** Verifies malformed or traversal conversationIds fail across VFS functions and binary tools. */
     it('rejects empty, dot, traversal, and separator conversation IDs across VFS and binary tools', async () => {
       const badIds = ['', '.', '..', '../..', 'foo/bar', 'foo\\bar', 'short'];
 
@@ -480,6 +510,7 @@ project-root/
       }
     });
 
+    /** Verifies symlinked project directories resolving outside projects/ abort before spawning npm/build. */
     it('rejects symlink project directory pointing outside projects/ and prevents child process spawn', async () => {
       outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'toolbox-outside-'));
       const markerFile = path.join(outsideDir, 'spawned.txt');
@@ -516,7 +547,9 @@ project-root/
     });
   });
 
+  /** Verifies per-stage tool allowlists and invocation-scoped allowedMutationPaths narrowing. */
   describe('3. Stage & Path Authorization', () => {
+    /** Verifies Planner cannot invoke workspace/binary tools and missing stageName fails closed. */
     it('denies Planner from calling read_file or typecheck and fails closed when stageName is missing', async () => {
       const plannerRead = await executeTool(
         'read_file',
@@ -539,6 +572,7 @@ project-root/
       assert.match(missingStageRead.message, /stageName is required/);
     });
 
+    /** Verifies every tool omitted from AGENT_DEFS[stage].tools fails closed for Coder and Debugger. */
     it('enforces exact AGENT_DEFS tool allowlists for Coder and Debugger', async () => {
       // Every tool NOT in AGENT_DEFS[stage].tools must fail closed
       for (const stage of ['Coder', 'Debugger'] as const) {
@@ -568,6 +602,7 @@ project-root/
       }
     });
 
+    /** Verifies allowedMutationPaths narrows writes without bypassing blueprint authorization. */
     it('enforces allowedMutationPaths narrowing in conjunction with blueprint authorization', async () => {
       // Scope allows src/utils.ts only -> mutating src/app.js must reject
       const wrongScopeRes = await executeTool(
@@ -603,7 +638,9 @@ project-root/
     });
   });
 
+  /** Verifies path normalization, control-plane hiding in list_files, and VFS-to-disk flush guarantees. */
   describe('4. Path Visibility & Synchronization', () => {
+    /** Verifies `./` prefixed paths resolve identically to canonical paths in read_file and check_syntax. */
     it('resolves leading ./ identically across read_file and check_syntax', async () => {
       const dottedRead = await executeTool(
         'read_file',
@@ -633,6 +670,7 @@ project-root/
       assert.strictEqual(cleanLint.success, true);
     });
 
+    /** Verifies list_files hides control-plane docs while internal listVirtualFiles retains them. */
     it('excludes control-plane artifacts from list_files while keeping them in listVirtualFiles()', async () => {
       const toolList = await executeTool(
         'list_files',
@@ -652,6 +690,7 @@ project-root/
       assert.strictEqual(internalList.includes('src/utils.ts'), true);
     });
 
+    /** Verifies binary commands flush VFS to disk before running and abort if the flush fails. */
     it('flushes VFS to disk before executing binary commands and aborts command on flush failure', async () => {
       const diskUtilsPath = path.join(process.cwd(), 'projects', convId, 'src', 'utils.ts');
       assert.strictEqual(fs.existsSync(diskUtilsPath), true);

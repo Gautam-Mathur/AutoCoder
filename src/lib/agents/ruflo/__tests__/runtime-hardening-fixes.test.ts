@@ -1,3 +1,8 @@
+/**
+ * @fileoverview Regression test suite for Ruflo runtime hardening fixes (#1-#7).
+ * Verifies stalled-stream idle timeout recovery, tier-model routing under config overrides,
+ * generated Prisma client dependency checks, preview process cleanup, and SQLite WAL mode.
+ */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'fs';
@@ -8,7 +13,9 @@ import { areDependenciesInstalled } from '../runtime-validator';
 import { previewProcesses, stopPreviewProcess } from '../pipeline-lifecycle';
 import { prisma } from '../../../db';
 
+// Suite covering targeted runtime stability and reliability regressions
 describe('Runtime Hardening Fixes (#1–#7)', () => {
+  // Verifies streamIdleTimeoutMs aborts hung streams promptly and triggers retry recovery
   it('#1: retries a stalled Ollama stream quickly via streamIdleTimeoutMs instead of hanging 10+ minutes', async () => {
     const oldMock = process.env.MOCK_INFERENCE;
     delete process.env.MOCK_INFERENCE;
@@ -64,6 +71,7 @@ describe('Runtime Hardening Fixes (#1–#7)', () => {
     }
   });
 
+  // Verifies tier-specific models remain active even when fallback ollamaModel is supplied
   it('#2: keeps tier routing active when configOverride supplies tier models alongside fallback ollamaModel', async () => {
     const oldMock = process.env.MOCK_INFERENCE;
     delete process.env.MOCK_INFERENCE;
@@ -113,6 +121,7 @@ describe('Runtime Hardening Fixes (#1–#7)', () => {
     }
   });
 
+  // Verifies Prisma projects are only considered installed once .prisma/client is generated
   it('#3: areDependenciesInstalled requires generated .prisma/client when Prisma is declared', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'autocoder-prisma-check-'));
     try {
@@ -131,6 +140,7 @@ describe('Runtime Hardening Fixes (#1–#7)', () => {
     }
   });
 
+  // Verifies stopPreviewProcess sends SIGTERM and removes the entry from previewProcesses
   it('#4: stopPreviewProcess terminates and untracks registered preview child handles', () => {
     let killSignal: string | null = null;
     const fakeProc: any = {
@@ -146,6 +156,7 @@ describe('Runtime Hardening Fixes (#1–#7)', () => {
     assert.strictEqual(previewProcesses.has('conv-preview-test'), false);
   });
 
+  // Verifies Prisma's SQLite connection operates in WAL journal mode cleanly
   it('#7: SQLite WAL mode pragma is enabled cleanly without multi-statement errors', async () => {
     const rows = await prisma.$queryRawUnsafe<Array<{ journal_mode: string }>>('PRAGMA journal_mode');
     assert.ok(Array.isArray(rows) && rows.length > 0);

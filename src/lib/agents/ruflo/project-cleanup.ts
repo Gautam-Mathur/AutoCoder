@@ -1,3 +1,10 @@
+/**
+ * @module project-cleanup
+ * Handles full-stack cleanup of conversation projects across RAM caches, SSD
+ * agent memory, SSD cache shards, on-disk `projects/<id>/` directories, and
+ * SQLite tables, plus filesystem watching for external folder deletions.
+ */
+
 import fs from 'fs';
 import path from 'path';
 import { prisma } from '../../db';
@@ -5,8 +12,14 @@ import { deleteConversationMemoryDir, resolveMemoryRootDir } from './memory-stor
 import { invalidateSsdCacheEntries } from './cache/ssd-cache-manager';
 import { emitProjectPurged } from './project-cleanup-hooks';
 
+/**
+ * Strict allowlist pattern for safe conversation/project directory identifiers.
+ */
 const VALID_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
 
+/**
+ * Mutable singleton state for the `projects/` filesystem deletion watcher.
+ */
 interface ProjectWatcherState {
   watcher?: fs.FSWatcher;
   knownDirs: Set<string>;
@@ -15,10 +28,20 @@ interface ProjectWatcherState {
   inFlightPurges: Set<string>;
 }
 
+/**
+ * Global singleton holder preserving watcher state across Next.js hot reloads.
+ */
 const globalCleanup = global as unknown as {
   __autocoderProjectWatcher?: ProjectWatcherState;
 };
 
+/**
+ * Lazily initializes or rebinds the `ProjectWatcherState` singleton for `projectsRoot`.
+ * Seeds `knownDirs` from existing valid subdirectories on disk.
+ *
+ * @param projectsRoot - Optional custom root path for generated projects.
+ * @returns Active watcher state object.
+ */
 function getWatcherState(projectsRoot?: string): ProjectWatcherState {
   const root = path.resolve(projectsRoot || path.join(process.cwd(), 'projects'));
   if (!globalCleanup.__autocoderProjectWatcher || globalCleanup.__autocoderProjectWatcher.projectsRoot !== root) {
@@ -47,10 +70,18 @@ function getWatcherState(projectsRoot?: string): ProjectWatcherState {
   return globalCleanup.__autocoderProjectWatcher;
 }
 
+/**
+ * Registers a conversation project directory as known so external deletion of that
+ * directory will be detected by the watcher and trigger artifact cleanup.
+ *
+ * @param conversationId - Target conversation/project directory name.
+ * @param projectsRoot - Optional custom `projects/` root path.
+ */
 export function registerKnownProjectDir(conversationId: string, projectsRoot?: string): void {
   if (!VALID_ID_RE.test(conversationId)) return;
   const state = getWatcherState(projectsRoot);
   state.knownDirs.add(conversationId);
+  // Cancel any pending deletion purge if the directory was recreated immediately
   const pending = state.debounceTimers.get(conversationId);
   if (pending) {
     clearTimeout(pending);
@@ -58,6 +89,9 @@ export function registerKnownProjectDir(conversationId: string, projectsRoot?: s
   }
 }
 
+/**
+ * Summary of resources removed by `purgeConversationArtifactsAndCaches`.
+ */
 export interface PurgeResult {
   conversationId: string;
   deletedDbRows: number;
@@ -70,6 +104,10 @@ export interface PurgeResult {
  * Completely purges all generated code, SSD memory, 5 GB SSD cache entries,
  * RAM context/continuity caches, and SQLite DB records (including non-FK tables)
  * for a given conversationId.
+ *
+ * @param conversationId - Target conversation identifier (validated against `VALID_ID_RE`).
+ * @param options - Controls which storage layers to purge and optional custom root paths.
+ * @returns Counts and flags describing the removed artifacts.
  */
 export async function purgeConversationArtifactsAndCaches(
   conversationId: string,
@@ -135,21 +173,12 @@ export async function purgeConversationArtifactsAndCaches(
   if (options?.deleteDbRecord !== false) {
     const nonFkModels = [
       () => prisma.virtualFile.deleteMany({ where: { conversationId } }),
-      () => prisma.workspaceFileLock.deleteMany({ where: { conversationId } }),
       () => prisma.workspaceFileActivity.deleteMany({ where: { conversationId } }),
-      () => prisma.deliberationState.deleteMany({ where: { conversationId } }),
-      () => prisma.incidentRecord.deleteMany({ where: { conversationId } }),
-      () => prisma.challengeResolution.deleteMany({ where: { conversationId } }),
       () => prisma.artifactRevision.deleteMany({ where: { conversationId } }),
       () => prisma.requirementTraceItem.deleteMany({ where: { conversationId } }),
-      () => prisma.requirementChangeRecord.deleteMany({ where: { conversationId } }),
       () => prisma.canonicalArtifactEntry.deleteMany({ where: { conversationId } }),
       () => prisma.validationFindingRecord.deleteMany({ where: { conversationId } }),
       () => prisma.repairPacketRecord.deleteMany({ where: { conversationId } }),
-      () => prisma.collaborationIssue.deleteMany({ where: { conversationId } }),
-      () => prisma.resolutionBrief.deleteMany({ where: { conversationId } }),
-      () => prisma.expertDeliverableOutflow.deleteMany({ where: { conversationId } }),
-      () => prisma.meetingRoom.deleteMany({ where: { conversationId } }),
       () => prisma.conversation.deleteMany({ where: { id: conversationId } }),
     ];
 
@@ -174,6 +203,9 @@ export async function purgeConversationArtifactsAndCaches(
  * Reconciles orphaned old-run artifacts across SQLite non-FK tables, agent-memory/,
  * _ssd_cache, and optionally orphaned projects/<id>/ folders whose Conversation row
  * no longer exists in SQLite.
+ *
+ * @param options - Optional directory overrides and flag to also delete orphaned project folders.
+ * @returns Counts of purged conversations, DB rows, memory dirs, and project dirs.
  */
 export async function reconcileOrphanedProjectsAndCaches(options?: {
   projectsRootDir?: string;
@@ -198,20 +230,12 @@ export async function reconcileOrphanedProjectsAndCaches(options?: {
 
   const orphanTables = [
     () => prisma.virtualFile.deleteMany({ where: whereNotIn }),
-    () => prisma.workspaceFileLock.deleteMany({ where: whereNotIn }),
     () => prisma.workspaceFileActivity.deleteMany({ where: whereNotIn }),
-    () => prisma.deliberationState.deleteMany({ where: whereNotIn }),
-    () => prisma.incidentRecord.deleteMany({ where: whereNotIn }),
-    () => prisma.challengeResolution.deleteMany({ where: whereNotIn }),
     () => prisma.artifactRevision.deleteMany({ where: whereNotIn }),
     () => prisma.requirementTraceItem.deleteMany({ where: whereNotIn }),
-    () => prisma.requirementChangeRecord.deleteMany({ where: whereNotIn }),
     () => prisma.canonicalArtifactEntry.deleteMany({ where: whereNotIn }),
     () => prisma.validationFindingRecord.deleteMany({ where: whereNotIn }),
     () => prisma.repairPacketRecord.deleteMany({ where: whereNotIn }),
-    () => prisma.collaborationIssue.deleteMany({ where: whereNotIn }),
-    () => prisma.resolutionBrief.deleteMany({ where: whereNotIn }),
-    () => prisma.expertDeliverableOutflow.deleteMany({ where: whereNotIn }),
   ];
 
   for (const del of orphanTables) {
@@ -278,6 +302,9 @@ export async function reconcileOrphanedProjectsAndCaches(options?: {
  * Watches projects/<conversationId>/ on disk so that the moment generated code is deleted
  * externally (e.g. rm -rf or file manager), its DB state, SSD memory, SSD cache, and RAM
  * context caches are purged immediately.
+ *
+ * @param options - Optional custom directories and `forceEnable` override for tests.
+ * @returns Active `fs.FSWatcher` instance, or `null` if disabled or unavailable.
  */
 export function ensureProjectsDeletionWatcher(options?: {
   projectsRootDir?: string;
@@ -320,6 +347,7 @@ export function ensureProjectsDeletionWatcher(options?: {
       const existingTimer = state.debounceTimers.get(entryName);
       if (existingTimer) clearTimeout(existingTimer);
 
+      // Debounce rapid filesystem events (100ms) before confirming deletion and purging
       const timer = setTimeout(() => {
         state.debounceTimers.delete(entryName);
         if (fs.existsSync(fullDir) || state.inFlightPurges.has(entryName)) return;
@@ -355,6 +383,9 @@ export function ensureProjectsDeletionWatcher(options?: {
   }
 }
 
+/**
+ * Stops the `projects/` deletion watcher and clears all pending debounce timers.
+ */
 export function stopProjectsDeletionWatcher(): void {
   const state = globalCleanup.__autocoderProjectWatcher;
   if (!state) return;

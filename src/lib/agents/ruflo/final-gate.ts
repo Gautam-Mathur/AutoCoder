@@ -1,3 +1,11 @@
+/**
+ * @fileoverview Authoritative release-readiness evaluator (`evaluateFinalPipelineGate`).
+ * Verifies lease ownership, mandatory stage artifact acceptance & VFS projection sync,
+ * fresh verification runs matching the current workspace fingerprint, Security/Reviewer
+ * reports, deterministic security gate checks with cryptographic exception verification,
+ * and quality gate override records before allowing pipeline completion.
+ */
+
 import { prisma } from '../../db';
 import { computeWorkspaceFingerprint } from './verification-loop';
 import { parseSecurityOutput } from './contracts/schemas/security';
@@ -18,11 +26,23 @@ import {
   type CheckStatus,
 } from './security-gate';
 
+/** Outcome of evaluating all final release gate invariants for a pipeline run. */
 export interface FinalGateResult {
+  /** True only when zero blocking errors remain across all gate checks. */
   valid: boolean;
+  /** Detailed blocking gate failure messages. */
   errors: string[];
 }
 
+/**
+ * Evaluates all release-blocking invariants for a completed pipeline run.
+ *
+ * @param conversationId - Target conversation identifier.
+ * @param pipelineRunId - Pipeline run identifier whose artifacts and gates are audited.
+ * @param leaseOwnerId - Optional worker lease owner expected to hold the active run lock.
+ * @param options - Optional cryptographic exceptions and custom authority verification service.
+ * @returns `FinalGateResult` indicating whether release is permitted.
+ */
 export async function evaluateFinalPipelineGate(
   conversationId: string,
   pipelineRunId: string,
@@ -158,6 +178,7 @@ export async function evaluateFinalPipelineGate(
     where: { conversationId, pipelineRunId, decision: 'APPROVED' },
   });
   const trustedExceptions: TrustedGateException[] = [...(options?.trustedExceptions || [])];
+  // Only JSON payloads carrying a signature + checkName qualify as trusted exception records
   for (const gd of dbGateDecisions) {
     if (gd.reason) {
       try {
@@ -190,6 +211,7 @@ export async function evaluateFinalPipelineGate(
       authorityService: options?.authorityService,
     });
 
+    // Re-evaluate each blocking finding individually to surface exact file/line and rejection reason
     if (releaseDecision.decision === 'block') {
       for (const block of deterministicSecurity.blocking) {
         const matchingException = trustedExceptions.find(

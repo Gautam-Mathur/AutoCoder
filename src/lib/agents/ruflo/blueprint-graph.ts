@@ -1,13 +1,27 @@
+/**
+ * @file Parser, dependency-graph validator, and execution-order planner for `blueprint.md`.
+ * Validates local module resolution, DAG acyclicity, client/server/database runtime boundaries,
+ * computes `Coder` topological synthesis order, and synchronizes HTML asset tags.
+ */
 import { ProjectContract } from './contracts';
 import { extractProjectContract } from './spec-contract';
 import { resolveModule, parseTsConfigOptions } from './module-resolver';
 import { parseSpecsRequired } from './markdown-utils';
 import { normalizeProjectPath, parseBlueprintContract } from './workspace-policy';
 
+/**
+ * Escapes regex metacharacters in a literal string for safe dynamic `RegExp` construction.
+ *
+ * @param val - Raw string to escape.
+ * @returns Escaped regex-safe string.
+ */
 function escapeRegex(val: string): string {
   return val.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+/**
+ * Parsed `### File:` block extracted from `blueprint.md`.
+ */
 export interface BlueprintFileSection {
   file: string;
   purpose: string;
@@ -18,6 +32,13 @@ export interface BlueprintFileSection {
   rawSection: string;
 }
 
+/**
+ * Parses `### File:` blocks from `blueprint.md`, deduplicates repeated file entries,
+ * and injects a synthetic `index.html` entry point for vanilla web projects that omit one.
+ *
+ * @param blueprintText - Raw markdown content of `blueprint.md`.
+ * @returns Ordered list of parsed file sections.
+ */
 export function parseBlueprintFiles(blueprintText: string): BlueprintFileSection[] {
   const sections: BlueprintFileSection[] = [];
   const fileBlocks = blueprintText.split(/###\s*File:\s*/i).slice(1);
@@ -64,6 +85,7 @@ export function parseBlueprintFiles(blueprintText: string): BlueprintFileSection
     const exportsList =
       exportsRaw.toLowerCase() === 'none' ? [] : exportsRaw.split(',').map((e) => e.trim()).filter(Boolean);
 
+  // Merge dependencies when duplicate `### File:` sections exist for the same normalized path
     if (seenFileMap.has(normKey)) {
       const existingIdx = seenFileMap.get(normKey)!;
       const existing = sections[existingIdx];
@@ -131,6 +153,9 @@ export function parseBlueprintFiles(blueprintText: string): BlueprintFileSection
   return sections;
 }
 
+/**
+ * Result of {@link validateBlueprintGraph} including topological generation order.
+ */
 export interface BlueprintGraphValidation {
   valid: boolean;
   errors: string[];
@@ -138,6 +163,13 @@ export interface BlueprintGraphValidation {
   order: string[];
 }
 
+/**
+ * Classifies a dependency string from a Blueprint `Dependencies` list as a local workspace
+ * file reference, an npm package identifier, or an external/unclassified token.
+ *
+ * @param dep - Raw dependency token.
+ * @returns Dependency category (`'LOCAL_FILE'`, `'PACKAGE'`, or `'EXTERNAL'`).
+ */
 export function classifyBlueprintDependency(dep: string): 'LOCAL_FILE' | 'PACKAGE' | 'EXTERNAL' {
   if (!dep || dep === 'None') return 'EXTERNAL';
   const clean = dep.trim();
@@ -162,6 +194,15 @@ export function classifyBlueprintDependency(dep: string): 'LOCAL_FILE' | 'PACKAG
   return 'EXTERNAL';
 }
 
+/**
+ * Validates the Blueprint file dependency graph using Kahn's topological sort,
+ * checks client/server/database runtime boundaries per framework, and verifies contract hash alignment.
+ *
+ * @param sections - Parsed Blueprint file sections.
+ * @param tsConfigContent - Optional `tsconfig.json` content for alias/baseUrl resolution.
+ * @param contract - Optional {@link ProjectContract} governing framework boundary rules.
+ * @returns Validation status, errors, warnings, and dependency-first topological order.
+ */
 export function validateBlueprintGraph(
   sections: BlueprintFileSection[],
   tsConfigContent?: string,
@@ -218,6 +259,7 @@ export function validateBlueprintGraph(
     }
   }
 
+  // Kahn's topological sort: emit leaves (0 unresolved local dependencies) first
   const queue: string[] = [];
   for (const [node, deg] of inDegree.entries()) {
     if (deg === 0) queue.push(node);
@@ -337,6 +379,14 @@ export function validateBlueprintGraph(
   };
 }
 
+/**
+ * Computes the authorized file synthesis order for the `Coder` stage by combining
+ * Blueprint topological order with remaining authorized files (prioritizing `.html`
+ * entry files first for static HTML projects).
+ *
+ * @param params - Authorized file paths, `blueprint.md` text, and optional `tsconfig.json` / `architecture.md`.
+ * @returns Ordered file list, graph validation diagnostics, and `isStaticHtml` flag.
+ */
 export function computeCoderExecutionOrder(params: {
   authorizedFiles: string[];
   blueprintContent: string;
@@ -411,6 +461,16 @@ export function computeCoderExecutionOrder(params: {
   };
 }
 
+/**
+ * Reconciles `<script>` and `<link rel="stylesheet">` tags in generated HTML files against
+ * actual workspace files and framework rules (removing illegal server/component script tags
+ * and injecting missing entry scripts/stylesheets).
+ *
+ * @param htmlContent - Raw HTML file content.
+ * @param allFiles - Complete list of workspace file paths.
+ * @param contract - Optional {@link ProjectContract} specifying framework and entry points.
+ * @returns Updated HTML string and human-readable log of applied link synchronizations.
+ */
 export function syncHtmlAssetLinks(
   htmlContent: string,
   allFiles: string[],

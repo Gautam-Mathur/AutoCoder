@@ -1,3 +1,9 @@
+/**
+ * @file Versioned artifact store and VFS projection reconciler for Ruflo pipeline stages.
+ * Persists accepted stage artifacts in PostgreSQL/Prisma, projects them to the VFS with
+ * hash verification, invalidates superseded descendants/memory/continuity, and resolves
+ * dependency-fingerprinted stage inputs and reusable cached artifacts.
+ */
 import { prisma } from '../../db';
 import {
   createContentHash,
@@ -21,6 +27,13 @@ import {
 } from './memory-storage';
 import { invalidateContinuityBySource } from './continuity/agent-continuity';
 
+/**
+ * Looks up the canonical contract name for a stage from `CONTRACT_VERSIONS`.
+ *
+ * @param stageName - Ruflo stage identifier.
+ * @returns Registered contract name.
+ * @throws Error if the stage is not registered in `CONTRACT_VERSIONS`.
+ */
 export function getExpectedContractName(stageName: string): string {
   const stage = stageName as StageName;
   const versionInfo = CONTRACT_VERSIONS[stage];
@@ -30,6 +43,13 @@ export function getExpectedContractName(stageName: string): string {
   return versionInfo.contractName;
 }
 
+/**
+ * Looks up the canonical contract version string for a stage from `CONTRACT_VERSIONS`.
+ *
+ * @param stageName - Ruflo stage identifier.
+ * @returns Semantic version string of the stage's output contract.
+ * @throws Error if the stage is not registered in `CONTRACT_VERSIONS`.
+ */
 export function getExpectedContractVersion(stageName: string): string {
   const stage = stageName as StageName;
   const versionInfo = CONTRACT_VERSIONS[stage];
@@ -39,6 +59,9 @@ export function getExpectedContractVersion(stageName: string): string {
   return versionInfo.version;
 }
 
+/**
+ * Input payload for committing a validated stage output via {@link commitAcceptedArtifact}.
+ */
 export interface CommitArtifactParams {
   conversationId: string;
   pipelineRunId: string;
@@ -55,8 +78,19 @@ export interface CommitArtifactParams {
   dependencyFingerprint?: string;
 }
 
+/**
+ * Atomically supersedes any prior `ACCEPTED` artifact for `filePath`, records a new
+ * versioned `ArtifactVersion` in `PENDING` projection state, materializes it to the VFS,
+ * verifies the projected content hash, marks it `SYNCED`, and triggers cascade invalidation
+ * and stage-finding extraction.
+ *
+ * @param params - Artifact metadata and content to commit.
+ * @returns Updated `ArtifactVersion` record with `projectionStatus: 'SYNCED'`.
+ * @throws Error on contract mismatch or VFS projection hash mismatch (marking status `'FAILED'`).
+ */
 export async function commitAcceptedArtifact(params: CommitArtifactParams) {
   const contentHash = createContentHash(params.content);
+  // Ignore caller-supplied contractHash if it accidentally equals contentHash; fall back to stage fingerprint
   const resolvedContractHash =
     params.contractHash && params.contractHash !== contentHash
       ? params.contractHash
@@ -141,6 +175,7 @@ export async function commitAcceptedArtifact(params: CommitArtifactParams) {
       data: { projectionStatus: 'SYNCED' },
     });
 
+    // Best-effort post-commit invalidation of descendant memory/continuity and finding extraction
     try {
       const descendantStages = getDescendantStages(params.stage as StageName);
       const descendantSourceIds = descendantStages
@@ -180,6 +215,14 @@ export async function commitAcceptedArtifact(params: CommitArtifactParams) {
   }
 }
 
+/**
+ * Re-projects all `ACCEPTED` artifacts for a conversation whose `projectionStatus` is
+ * `'PENDING'` or `'FAILED'` into the VFS and verifies their hashes.
+ *
+ * @param conversationId - Target conversation identifier.
+ * @returns Count of successfully reconciled artifacts.
+ * @throws Error if any VFS projection still fails hash verification.
+ */
 export async function reconcilePendingProjections(conversationId: string): Promise<number> {
   const unsynced = await prisma.artifactVersion.findMany({
     where: {
@@ -215,6 +258,9 @@ export async function reconcilePendingProjections(conversationId: string): Promi
   return reconciledCount;
 }
 
+/**
+ * Metadata and content for a resolved upstream input artifact.
+ */
 export interface InputDetail {
   contractName: string;
   contractVersion: string;
@@ -222,6 +268,9 @@ export interface InputDetail {
   status: string;
 }
 
+/**
+ * Aggregated upstream inputs and computed dependency fingerprint for a pipeline stage.
+ */
 export interface ResolvedStageInputs {
   inputs: Record<string, string>;
   inputDetails: Record<string, InputDetail>;
@@ -236,6 +285,15 @@ export interface ResolvedStageInputs {
   }>;
 }
 
+/**
+ * Loads all declared `inputArtifacts` for `stageName` in `ACCEPTED` state, reconciles
+ * any `PENDING` VFS projections, verifies stored content hashes, and computes the stage's
+ * combined `dependencyFingerprint`.
+ *
+ * @param params - Conversation, optional run scope, stage name, and cross-run reuse flag.
+ * @returns Resolved input contents, metadata, artifact IDs, dependency fingerprint, and optional warnings.
+ * @throws Error when a required (`BLOCK`) input is missing, unsynced, or fails hash verification.
+ */
 export async function resolveAcceptedStageInputs(params: {
   conversationId: string;
   pipelineRunId?: string;
@@ -330,6 +388,15 @@ export async function resolveAcceptedStageInputs(params: {
   };
 }
 
+/**
+ * Marks all `ACCEPTED` artifacts owned by stages downstream of `stageName` as `'INVALIDATED'`
+ * within the given pipeline run.
+ *
+ * @param conversationId - Target conversation identifier.
+ * @param stageName - Upstream stage whose descendants should be invalidated.
+ * @param pipelineRunId - Pipeline run scope.
+ * @returns Number of artifact version rows transitioned to `'INVALIDATED'`.
+ */
 export async function invalidateDescendants(
   conversationId: string,
   stageName: StageName,
@@ -361,6 +428,14 @@ export async function invalidateDescendants(
   return updated.count;
 }
 
+/**
+ * Searches for an existing `ACCEPTED` output artifact for `stageName` in the same run
+ * that matches exact dependency fingerprint, contract/prompt/validator versions, and
+ * (for verification/audit stages) the current workspace hash.
+ *
+ * @param params - Expected fingerprints, versions, and optional current workspace hash.
+ * @returns Reusable `ArtifactVersion` record if valid, or `null` if regeneration is needed.
+ */
 export async function findReusableAcceptedArtifact(params: {
   conversationId: string;
   stageName: StageName;
@@ -405,6 +480,15 @@ export async function findReusableAcceptedArtifact(params: {
   return artifact;
 }
 
+/**
+ * Recomputes `workspace.manifest.json` after a `Debugger` patch, commits it as the latest
+ * `ACCEPTED` `Coder` artifact, and invalidates downstream verification/audit stages.
+ *
+ * @param conversationId - Target conversation identifier.
+ * @param pipelineRunId - Active pipeline run identifier.
+ * @param debuggerStageExecutionId - StageExecution ID of the `Debugger` pass that mutated the workspace.
+ * @returns Newly committed `workspace.manifest.json` `ArtifactVersion`.
+ */
 export async function refreshCoderWorkspaceManifest(
   conversationId: string,
   pipelineRunId: string,
@@ -444,6 +528,13 @@ export async function refreshCoderWorkspaceManifest(
 }
 
 
+/**
+ * Retrieves the highest-version `ACCEPTED` artifact for a given file path in a conversation.
+ *
+ * @param conversationId - Target conversation identifier.
+ * @param filePath - Canonical artifact file path (e.g., `'architecture.md'`).
+ * @returns Latest accepted `ArtifactVersion` record, or `null`.
+ */
 export async function getLatestAcceptedArtifact(conversationId: string, filePath: string) {
   return prisma.artifactVersion.findFirst({
     where: {
@@ -457,6 +548,14 @@ export async function getLatestAcceptedArtifact(conversationId: string, filePath
   });
 }
 
+/**
+ * Loads all `ACCEPTED` artifacts for a conversation into a `filePath -> content` map
+ * ordered from oldest to newest version so newer versions overwrite older ones.
+ *
+ * @param conversationId - Target conversation identifier.
+ * @param currentStage - Invoking stage name (kept for call-site clarity).
+ * @returns Record mapping each artifact file path to its latest accepted content.
+ */
 export async function buildArtifactContext(conversationId: string, currentStage: string): Promise<Record<string, string>> {
   const accepted = await prisma.artifactVersion.findMany({
     where: {

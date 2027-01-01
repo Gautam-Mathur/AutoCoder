@@ -1,5 +1,11 @@
 'use client';
 
+/**
+ * @fileoverview Interactive Autocoder user manual and reference templates page.
+ * Renders a two-column documentation layout with section navigation and
+ * architecture/database attachment samples.
+ */
+
 import React, { useState } from 'react';
 import Link from 'next/link';
 import {
@@ -18,6 +24,10 @@ import {
   ArrowRight,
 } from 'lucide-react';
 
+/**
+ * Static guidebook sections displayed in the documentation sidebar and detail panel.
+ * Each entry contains metadata, an icon component, and pre-rendered JSX guide content.
+ */
 const DOC_SECTIONS = [
   {
     id: 'workspace-guide',
@@ -254,9 +264,14 @@ CREATE TABLE workouts (
   },
 ];
 
+/**
+ * Documentation page component providing an interactive guidebook for Autocoder workflows.
+ */
 export default function DocsPage() {
+  /** Currently selected documentation section ID. */
   const [activeTab, setActiveTab] = useState('workspace-guide');
 
+  // Resolve the active section object, falling back to the first section if unmatched
   const activeSection = DOC_SECTIONS.find((s) => s.id === activeTab) || DOC_SECTIONS[0];
   const ActiveIcon = activeSection.icon;
 

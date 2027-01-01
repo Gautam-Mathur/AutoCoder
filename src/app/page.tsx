@@ -1,5 +1,12 @@
 'use client';
 
+/**
+ * @fileoverview Autocoder landing dashboard page.
+ * Lets users compose a natural-language project prompt, attach architecture or SQL
+ * specification files, select an active LLM model, launch quick-start blueprints,
+ * and manage or resume historical compilation pipelines.
+ */
+
 import React, { useState, useEffect } from 'react';
 import { useApp } from '@/context/AppContext';
 import { useRouter } from 'next/navigation';
@@ -18,6 +25,9 @@ import {
   Trash2,
 } from 'lucide-react';
 
+/**
+ * Summary record of a compilation pipeline session returned by `/api/conversations`.
+ */
 interface Conversation {
   id: string;
   title: string;
@@ -26,20 +36,30 @@ interface Conversation {
   updatedAt: string;
 }
 
+/**
+ * Main landing dashboard component for creating and managing compilation pipelines.
+ */
 export default function LandingDashboard() {
   const router = useRouter();
   const { provider, providerConnected, providerHost, healthReason, availableModels, activeModel, setActiveModel, setActiveId, setActivePrompt } = useApp();
   const providerLabel = provider === 'openai' ? 'OpenAI' : provider === 'anthropic' ? 'Anthropic' : 'Ollama';
+  /** Natural-language application prompt entered by the user. */
   const [promptText, setPromptText] = useState('');
+  /** List of existing compilation sessions fetched from the backend. */
   const [pipelines, setPipelines] = useState<Conversation[]>([]);
+  /** Whether the initial pipeline history fetch is still in flight. */
   const [loading, setLoading] = useState(true);
 
+  /** Optional uploaded architecture specification text and filename. */
   const [architectureContent, setArchitectureContent] = useState<string | null>(null);
   const [architectureFileName, setArchitectureFileName] = useState<string | null>(null);
+  /** Optional uploaded SQL/JSON database schema text and filename. */
   const [dbSchemaContent, setDbSchemaContent] = useState<string | null>(null);
   const [dbSchemaFileName, setDbSchemaFileName] = useState<string | null>(null);
 
-  // Fetch recent pipelines
+  /**
+   * Fetches all saved compilation pipelines from `/api/conversations`.
+   */
   const fetchPipelines = async () => {
     try {
       const res = await fetch('/api/conversations');
@@ -54,16 +74,25 @@ export default function LandingDashboard() {
     }
   };
 
+  // Load pipeline history once on initial mount
   useEffect(() => {
     fetchPipelines();
   }, []);
 
+  /**
+   * Creates a new conversation/pipeline record with optional attached architecture/schema
+   * context, updates global AppContext, and navigates to `/workspace`.
+   *
+   * @param title - Unique project title (with timestamp suffix).
+   * @param customPromptText - Optional blueprint prompt overriding the textarea value.
+   */
   const handleInitialize = async (title: string, customPromptText?: string) => {
     if (!providerConnected) {
       alert(healthReason || `Please configure or start your active LLM provider (${providerLabel}) before starting the pipeline.`);
       return;
     }
 
+    // Append any attached specification files to the prompt payload
     let finalPrompt = customPromptText || promptText;
     if (architectureContent) {
       finalPrompt += `\n\n[Attached Architecture Specification]:\n${architectureContent}`;
@@ -92,6 +121,7 @@ export default function LandingDashboard() {
     }
   };
 
+  /** Pre-configured quick-start template prompts shown below the main input card. */
   const blueprints = [
     {
       title: 'E-Commerce Core',

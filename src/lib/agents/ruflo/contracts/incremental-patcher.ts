@@ -1,3 +1,10 @@
+/**
+ * @fileoverview Node-side incremental document patching facade using SHA-256 hashes.
+ *
+ * Wraps `incremental-patcher-core` with cryptographic SHA-256 snapshots and adds
+ * section-locking revision packet formatting, multi-finding batch planning, and
+ * post-patch missed-directive verification.
+ */
 import crypto from 'crypto';
 import {
   applyIncrementalDocumentPatchCore,
@@ -28,10 +35,16 @@ export {
   type SnapshotSection,
 };
 
+/**
+ * Computes a SHA-256 hex digest for snapshot section and document hashing.
+ */
 function sha256(text: string): string {
   return crypto.createHash('sha256').update(text).digest('hex');
 }
 
+/**
+ * Normalizes a markdown heading string for case-insensitive section matching.
+ */
 function normalizeHeadingKey(raw: string): string {
   return raw
     .replace(/^#{1,6}\s+/, '')
@@ -120,6 +133,9 @@ export function formatIncrementalRevisionPacket(params: {
   };
 }
 
+/**
+ * Group of revision directives scoped to one or more related markdown sections.
+ */
 export interface SectionScopedDirectiveBatch {
   sectionTitles: string[];
   directivesText: string;

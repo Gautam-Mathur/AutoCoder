@@ -1,14 +1,33 @@
+/**
+ * @fileoverview Semi-structured markdown normalization and semantic acceptance evaluation.
+ *
+ * Maps benign heading aliases to canonical stage headings, extracts embedded JSON
+ * blocks, typed `[AGENT_ASSUMPTION]` markers, and unresolved questions, and computes
+ * a granular `SemanticAcceptanceResult` (`ACCEPTED`, `ACCEPTED_WITH_WARNINGS`,
+ * `NEEDS_REVISION`, or `BLOCKED`).
+ */
+
+/**
+ * Semantic acceptance verdict classifying a stage candidate beyond binary pass/fail.
+ */
 export type SemanticAcceptanceStatus =
   | 'ACCEPTED'
   | 'ACCEPTED_WITH_WARNINGS'
   | 'NEEDS_REVISION'
   | 'BLOCKED';
 
+/**
+ * Explicit assumption extracted from stage output and tagged with `AGENT_ASSUMPTION` provenance.
+ */
 export interface TypedAssumption {
   text: string;
   provenance: 'AGENT_ASSUMPTION';
 }
 
+/**
+ * Detailed semantic evaluation output capturing warnings, assumptions, contradictions,
+ * evidence references, and hard failures.
+ */
 export interface SemanticAcceptanceResult {
   status: SemanticAcceptanceStatus;
   satisfiedCriteria: string[];
@@ -20,6 +39,9 @@ export interface SemanticAcceptanceResult {
   hardFailures: string[];
 }
 
+/**
+ * Per-stage map of benign heading variants to canonical `###` headings expected by validators.
+ */
 const HEADING_ALIASES: Record<string, Array<{ pattern: RegExp; canonical: string }>> = {
   Queen: [
     { pattern: /^#{1,4}\s*(?:Project\s+Title|Application\s+Name)\s*$/i, canonical: '### Project Name' },
@@ -61,6 +83,7 @@ export function normalizeMarkdownSectionAliases(stageName: string, content: stri
   let inFence = false;
   const normalized = lines.map((line) => {
     const trimmed = line.trim();
+    // Never rewrite lines inside fenced code blocks (e.g. illustrative snippets or folder trees).
     if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
       inFence = !inFence;
       return line;
@@ -77,6 +100,10 @@ export function normalizeMarkdownSectionAliases(stageName: string, content: stri
   return normalized.join('\n');
 }
 
+/**
+ * Parses and returns all valid JSON object code blocks (` ```json ... ``` `) embedded in markdown.
+ * Malformed or non-object JSON snippets are silently skipped.
+ */
 export function extractMachineJsonBlocks(content: string): Array<Record<string, unknown>> {
   const blocks: Array<Record<string, unknown>> = [];
   if (!content) return blocks;
@@ -94,6 +121,10 @@ export function extractMachineJsonBlocks(content: string): Array<Record<string, 
   return blocks;
 }
 
+/**
+ * Extracts explicit `[AGENT_ASSUMPTION]` / `Assumption:` lines and `[UNRESOLVED]` / `Question:`
+ * lines from markdown content for provenance tracking.
+ */
 export function extractTypedAssumptionsAndQuestions(content: string): {
   assumptions: TypedAssumption[];
   unresolvedQuestions: string[];
@@ -123,6 +154,10 @@ export function extractTypedAssumptionsAndQuestions(content: string): {
   return { assumptions, unresolvedQuestions };
 }
 
+/**
+ * Evaluates semantic acceptance status from deterministic validation outputs (`accepted`,
+ * `errors`, `warnings`) plus extracted assumptions, questions, and evidence references.
+ */
 export function evaluateSemanticAcceptance(params: {
   stageName: string;
   content: string;
@@ -148,6 +183,7 @@ export function evaluateSemanticAcceptance(params: {
     ...extractMachineJsonBlocks(content).map((_, idx) => `json-block-${idx + 1}`),
   ];
 
+  // Classify rejected outputs with authorization/control-plane/security breaches as BLOCKED.
   let status: SemanticAcceptanceStatus;
   if (!accepted) {
     status = hardFailures.some((h) => /Authorization|Control Plane|Security/i.test(h))

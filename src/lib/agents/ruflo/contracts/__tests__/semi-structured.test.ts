@@ -1,3 +1,9 @@
+/**
+ * @fileoverview Unit tests for Stage E decoupled contract fingerprints and
+ * semi-structured Markdown acceptance utilities (heading alias normalization,
+ * JSON block extraction, and semantic acceptance status classification).
+ */
+
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
 import { AGENT_DEFS } from '../../agents';
@@ -9,7 +15,9 @@ import {
   normalizeMarkdownSectionAliases,
 } from '../semi-structured';
 
+/** Verifies fingerprint stability under prompt edits and semi-structured acceptance parsing. */
 describe('Stage E: Decoupled Fingerprints & Semi-Structured Acceptance', () => {
+  /** Verifies prompt/policy edits leave stage contract fingerprint unchanged while validator bumps change it. */
   it('keeps computeStageContractFingerprint invariant when prompt/policy versions or systemPrompt text change', () => {
     const baseline = computeStageContractFingerprint('Architect');
 
@@ -48,6 +56,7 @@ describe('Stage E: Decoupled Fingerprints & Semi-Structured Acceptance', () => {
     }
   });
 
+  /** Verifies Markdown heading aliases are normalized only outside fenced code blocks. */
   it('normalizes heading aliases outside code fences without altering headings inside fenced blocks', () => {
     const raw = [
       '### Technology Stack',
@@ -72,6 +81,7 @@ describe('Stage E: Decoupled Fingerprints & Semi-Structured Acceptance', () => {
     assert.ok(normalized.includes('## Architecture Modules'));
   });
 
+  /** Verifies valid fenced JSON blocks are extracted while malformed JSON snippets are ignored. */
   it('extracts compact machine JSON blocks while ignoring malformed snippets', () => {
     const md = [
       '```json',
@@ -86,6 +96,7 @@ describe('Stage E: Decoupled Fingerprints & Semi-Structured Acceptance', () => {
     assert.deepStrictEqual(blocks[0].modules, ['auth', 'billing']);
   });
 
+  /** Verifies ACCEPTED, ACCEPTED_WITH_WARNINGS, NEEDS_REVISION, and BLOCKED status evaluations. */
   it('evaluates SemanticAcceptanceResult statuses and typed assumptions/unresolvedQuestions cleanly', () => {
     const clean = evaluateSemanticAcceptance({
       stageName: 'Planner',

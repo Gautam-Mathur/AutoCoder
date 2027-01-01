@@ -1,9 +1,16 @@
+/**
+ * @file Unit tests verifying RAID+ prompt section placement between `systemPrompt` and `userPrompt`.
+ * Confirms Role/Guardrails/Core Guidelines stay in the static system prefix while Action,
+ * Task Guidelines, and provenance-tagged data sections reside in the dynamic user prompt.
+ */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { composeRaidPrompt } from '../composer';
 import { selectTaskGuidelines } from '../guidelines';
 
+/** Test suite for {@link composeRaidPrompt} structural separation and provenance formatting. */
 describe('RAID+ Composer Architecture', () => {
+  /** Verifies static system vs dynamic user placement and JS syntax rule injection. */
   it('separates Role + Guardrails + Core Guidelines into systemPrompt and Action + Task Guidelines + Provenance Data into userPrompt', () => {
     const result = composeRaidPrompt({
       agentName: 'Coder',

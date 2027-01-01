@@ -1,5 +1,15 @@
+/**
+ * @fileoverview Contract schema and deterministic markdown parser for the Reviewer stage
+ * (`review_report.md`).
+ *
+ * Enforces structured scoring (0–100), explicit `PASS`/`FAIL` verdicts for architectural
+ * conformance and requirement coverage, grounded findings, and SHA-256 workspace hash binding.
+ */
 import { countHeading, extractRequiredSection } from '../markdown-sections';
 
+/**
+ * Parsed structured representation of a validated `review_report.md` artifact.
+ */
 export interface ReviewerOutput {
   summary: string;
   qualityScore: number;
@@ -9,6 +19,9 @@ export interface ReviewerOutput {
   findings: string[];
 }
 
+/**
+ * Schema metadata and invariants governing `ReviewerOutput` (`review_report.md`).
+ */
 export const REVIEWER_SCHEMA = {
   contractName: 'ReviewerOutput',
   version: '1.2.0',
@@ -29,6 +42,9 @@ export const REVIEWER_SCHEMA = {
   ],
 } as const;
 
+/**
+ * Parses and validates a candidate `review_report.md` document against `REVIEWER_SCHEMA`.
+ */
 export function parseReviewerOutput(content: string): { output: ReviewerOutput | null; errors: string[] } {
   const errors: string[] = [];
 
@@ -45,6 +61,7 @@ export function parseReviewerOutput(content: string): { output: ReviewerOutput |
     'Workspace Hash',
   ];
 
+  // Check section presence and uniqueness first so downstream extraction is unambiguous.
   for (const s of requiredSections) {
     const count = countHeading(content, `### ${s}`);
     if (count === 0) {
@@ -64,7 +81,7 @@ export function parseReviewerOutput(content: string): { output: ReviewerOutput |
     errors.push('Reviewer Contract Error: Section "### Overall Assessment" cannot be empty.');
   }
 
-  // 2. Quality Score
+  // 2. Quality Score (extract first integer and enforce inclusive [0, 100] bounds)
   const scoreText = extractRequiredSection(content, 'Quality Score')?.trim() || '';
   let qualityScore = -1;
   const scoreMatch = scoreText.match(/(-?\d+)/);
@@ -77,7 +94,7 @@ export function parseReviewerOutput(content: string): { output: ReviewerOutput |
     }
   }
 
-  // 3. Architectural Conformance
+  // 3. Architectural Conformance (strip leading markdown punctuation before checking PASS/FAIL)
   const archText = extractRequiredSection(content, 'Architectural Conformance')?.trim() || '';
   const cleanedArch = archText.replace(/^[\s\-*:—`]+/, '').trim();
   const archFirstWord = (cleanedArch.split(/\s+/)[0] || '').replace(/[*:—-]+$/g, '').toUpperCase();
@@ -86,7 +103,7 @@ export function parseReviewerOutput(content: string): { output: ReviewerOutput |
   }
   const architecturalConformance = archFirstWord === 'PASS';
 
-  // 4. Requirement Coverage
+  // 4. Requirement Coverage (strip leading markdown punctuation before checking PASS/FAIL)
   const reqText = extractRequiredSection(content, 'Requirement Coverage')?.trim() || '';
   const cleanedReq = reqText.replace(/^[\s\-*:—`]+/, '').trim();
   const reqFirstWord = (cleanedReq.split(/\s+/)[0] || '').replace(/[*:—-]+$/g, '').toUpperCase();
@@ -101,7 +118,7 @@ export function parseReviewerOutput(content: string): { output: ReviewerOutput |
     errors.push('Reviewer Contract Error: Section "### Findings" cannot be empty.');
   }
 
-  // 6. Workspace Hash
+  // 6. Workspace Hash (64-hex SHA-256 fingerprint tying review to exact VFS state)
   const hashText = extractRequiredSection(content, 'Workspace Hash')?.trim() || '';
   const hashMatch = hashText.match(/([a-f0-9]{64})/i);
   if (!hashMatch) {

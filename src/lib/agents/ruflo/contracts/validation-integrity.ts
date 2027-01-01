@@ -1,10 +1,21 @@
+/**
+ * @fileoverview Validation failure classification, dependency DAG evaluation, anti-cosmetic-fix
+ * enforcement, and auditable artifact revision tracking.
+ *
+ * Prevents blind retries on parser/contract defects or upstream requirement ambiguities,
+ * isolates cascading validation failures across DAG tiers, blocks cosmetic placeholder edits,
+ * and persists `ArtifactRevision` records with section-level diffs.
+ */
 import crypto from 'crypto';
 import { prisma } from '../../../db';
 import { parseArchitecture } from '../architecture-parser';
 import { classifyAuthenticationScope } from '../auth-scoping';
-import { ARCHITECT_SCHEMA, AUTHORITATIVE_REQUIREMENT_SOURCES } from '../contracts/schemas/architect';
-import { STAGE_CONTRACTS } from '../contracts/registry';
+import { ARCHITECT_SCHEMA, AUTHORITATIVE_REQUIREMENT_SOURCES } from './schemas/architect';
+import { STAGE_CONTRACTS } from './registry';
 
+/**
+ * Root-cause category assigned to a stage validation failure.
+ */
 export type ValidationFailureCategory =
   | 'REQUIREMENT_VIOLATION'
   | 'ARTIFACT_STRUCTURE_VIOLATION'
@@ -13,6 +24,9 @@ export type ValidationFailureCategory =
   | 'REQUIREMENT_AMBIGUITY'
   | 'REGRESSION';
 
+/**
+ * Target subsystem or stakeholder that should receive the corrective action.
+ */
 export type CorrectionTarget =
   | 'ARTIFACT'
   | 'AGENT_INSTRUCTIONS'
@@ -22,6 +36,9 @@ export type CorrectionTarget =
   | 'UPSTREAM_REQUIREMENTS'
   | 'HUMAN_CLARIFICATION';
 
+/**
+ * Evidence-backed root-cause classification for a single validation error message.
+ */
 export interface FailureClassification {
   error: string;
   category: ValidationFailureCategory;
@@ -32,6 +49,9 @@ export interface FailureClassification {
   blocksBlindRetry: boolean;
 }
 
+/**
+ * Diagnostic report explaining why a declared Architect module failed `Owned Files` validation.
+ */
 export interface OwnedFilesInvestigationReport {
   moduleName: string;
   definedIn: string;
@@ -46,6 +66,9 @@ export interface OwnedFilesInvestigationReport {
   explanation: string;
 }
 
+/**
+ * Identifiers for nodes in the validation dependency DAG.
+ */
 export type DependencyCheckId =
   | 'requirements_alignment'
   | 'document_schema'
@@ -53,12 +76,18 @@ export type DependencyCheckId =
   | 'module_ownership'
   | 'downstream_compatibility';
 
+/**
+ * Execution outcome of an individual validation dependency node.
+ */
 export type DependencyCheckStatus =
   | 'PASSED'
   | 'FAILED'
   | 'BLOCKED_BY_DEPENDENCY'
   | 'PRESERVED';
 
+/**
+ * Evaluated state of a single node in the validation dependency DAG.
+ */
 export interface ValidationDependencyNodeState {
   id: DependencyCheckId;
   dependsOn: DependencyCheckId[];
@@ -68,6 +97,9 @@ export interface ValidationDependencyNodeState {
   reason?: string;
 }
 
+/**
+ * Aggregated result of evaluating all validation dependency nodes across a revision.
+ */
 export interface ValidationDependencyEvaluation {
   nodes: Record<DependencyCheckId, ValidationDependencyNodeState>;
   blockedChecks: DependencyCheckId[];
@@ -75,12 +107,18 @@ export interface ValidationDependencyEvaluation {
   rerunChecks: DependencyCheckId[];
 }
 
+/**
+ * Result of checking a proposed artifact revision against anti-cosmetic-fix invariants.
+ */
 export interface CosmeticFixCheckResult {
   allowed: boolean;
   violations: string[];
   blockedReason?: string;
 }
 
+/**
+ * Topological validation DAG specifying upstream dependencies and triggering sections per check.
+ */
 const VALIDATION_DEPENDENCY_ORDER: Array<{
   id: DependencyCheckId;
   dependsOn: DependencyCheckId[];
@@ -109,6 +147,9 @@ const VALIDATION_DEPENDENCY_ORDER: Array<{
   },
 ];
 
+/**
+ * Extracts the raw markdown slice belonging to `moduleName` for parser-defect inspection.
+ */
 function extractModuleRawBlock(content: string, moduleName: string): string {
   const escaped = moduleName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const modHeaderRe = new RegExp(`(?:^|\\n)(?:#{2,4}\\s+|[-*]\\s+|\\d+\\.\\s+)?(?:\\*\\*)?${escaped}(?:\\*\\*)?\\s*:?\\s*\\n([\\s\\S]*?)(?=\\n(?:#{2,4}\\s+|[-*]\\s*\\*\\*|\\d+\\.\\s*\\*\\*|\\*\\*[^*\\n]+\\*\\*|###)|$)`, 'i');
@@ -116,6 +157,9 @@ function extractModuleRawBlock(content: string, moduleName: string): string {
   return match ? match[0] : '';
 }
 
+/**
+ * Maps a raw validation error message onto its owning node in `VALIDATION_DEPENDENCY_ORDER`.
+ */
 function mapErrorToDependencyNode(error: string): DependencyCheckId {
   const lower = error.toLowerCase();
   if (/unknown module field|unexpected content in "### modules"|missing "-\s*(?:responsibility|owned files)"/i.test(lower)) {
@@ -453,6 +497,7 @@ export function evaluateValidationDependencies(params: {
       (depId) => nodes[depId].status === 'FAILED' || nodes[depId].status === 'BLOCKED_BY_DEPENDENCY'
     );
 
+    // Block downstream checks that have no direct errors when an upstream dependency already failed.
     if (failedDeps.length > 0 && nodeErrors.length === 0) {
       nodes[def.id] = {
         id: def.id,
@@ -484,6 +529,7 @@ export function evaluateValidationDependencies(params: {
       };
       rerunChecks.push(def.id);
     } else if (previousStatus[def.id] === 'PASSED' && !touchedByDiff) {
+      // Preserve prior PASSED status for checks whose relevant sections and upstream nodes were untouched.
       nodes[def.id] = {
         id: def.id,
         dependsOn: def.dependsOn,
@@ -586,8 +632,6 @@ export async function recordArtifactRevision(params: {
   errorsAfter?: string[];
   classifications?: FailureClassification[];
   dependencyStatus?: ValidationDependencyEvaluation;
-  decisionId?: string;
-  resolutionId?: string;
   responsibleAgent: string;
   verificationEvidence?: string;
   noOpChange?: boolean;
@@ -604,8 +648,6 @@ export async function recordArtifactRevision(params: {
     errorsAfter = [],
     classifications = [],
     dependencyStatus,
-    decisionId,
-    resolutionId,
     responsibleAgent,
     verificationEvidence,
     noOpChange = false,
@@ -652,8 +694,6 @@ export async function recordArtifactRevision(params: {
       errorsAfterJson: JSON.stringify(errorsAfter),
       classificationsJson: JSON.stringify(classifications),
       dependencyStatusJson: JSON.stringify(dependencyStatus || {}),
-      decisionId: decisionId || null,
-      resolutionId: resolutionId || null,
       responsibleAgent,
       verificationEvidence: verificationEvidence || null,
       noOpChange: Boolean(noOpChange || (latest && latest.contentHash === contentHash)),
@@ -662,6 +702,9 @@ export async function recordArtifactRevision(params: {
   });
 }
 
+/**
+ * Retrieves chronological `ArtifactRevision` history for a conversation (optionally filtered by `artifactName`).
+ */
 export async function getArtifactRevisions(conversationId: string, artifactName?: string) {
   return prisma.artifactRevision.findMany({
     where: {
@@ -670,85 +713,4 @@ export async function getArtifactRevisions(conversationId: string, artifactName?
     },
     orderBy: { version: 'asc' },
   });
-}
-
-export interface CriticalIssueOwnershipRecord {
-  incidentId: string;
-  rootCause: string;
-  participatingAgents: string[];
-  resolutionOwner: string;
-  decision: string;
-  correctiveAction: string;
-  verificationEvidence: string;
-}
-
-export interface UnsupportedClaimResult {
-  valid: boolean;
-  ungroundedClaims: string[];
-  annotatedContent: string;
-}
-
-/**
- * Priority 5: Prevents agents from claiming proposed code is implemented, works, or passed tests
- * when files do not exist in VFS or no test runner has executed.
- */
-export function checkUnsupportedClaims(params: {
-  text: string;
-  existingVfsFiles: string[];
-  testsExecuted?: boolean;
-  phase?: string;
-}): UnsupportedClaimResult {
-  const { text, existingVfsFiles, testsExecuted = false } = params;
-  const vfsLower = new Set(
-    existingVfsFiles.map((f) => f.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase())
-  );
-  const ungroundedClaims: string[] = [];
-
-  // 1. Claims asserting code in a specific file path is implemented / works / verified
-  const claimedCodeFileMatches = text.matchAll(
-    /(?:(?:implemented|confirmed|verified|working|works|correctly\s+loads?|built|written)\s+(?:in|inside|within|by|that)?\s*[^.\n]*?`?((?:src|app|pages|server|lib)\/[A-Za-z0-9_.\-\/[\]]+\.(?:ts|tsx|js|jsx))`?|`?((?:src|app|pages|server|lib)\/[A-Za-z0-9_.\-\/[\]]+\.(?:ts|tsx|js|jsx))`?\s+(?:is\s+implemented|correctly\s+loads?|works|passed))/gi
-  );
-
-  for (const m of claimedCodeFileMatches) {
-    const filePath = (m[1] || m[2] || '').replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
-    if (filePath && !vfsLower.has(filePath)) {
-      ungroundedClaims.push(
-        `Ungrounded implementation claim referencing non-existent file "${filePath}" (present only as planned/proposed specification, not in VFS).`
-      );
-    }
-  }
-
-  // 2. Claims asserting runtime JWT / auth implementation works when zero source files exist
-  const hasAnyCodeInVfs = existingVfsFiles.some((f) => /\.(?:ts|tsx|js|jsx)$/i.test(f));
-  if (
-    !hasAnyCodeInVfs &&
-    /\b(?:confirmed\s+that|is\s+implemented|verified\s+that)\b[^.\n]*(?:jwt|auth|endpoint|route|handler|secret\s+loading|code\s+works)/i.test(
-      text
-    )
-  ) {
-    ungroundedClaims.push(
-      'Ungrounded implementation claim: asserted runtime code is implemented/working while zero code files exist in workspace VFS.'
-    );
-  }
-
-  // 3. Claims asserting tests executed/passed when testsExecuted === false
-  if (
-    !testsExecuted &&
-    /\b(?:all\s+tests\s+passed|tests?\s+(?:executed|passed)\s+successfully|runtime\s+verified\s+working)\b/i.test(text)
-  ) {
-    ungroundedClaims.push(
-      'Ungrounded test claim: asserted executed test pass when no test runner has executed.'
-    );
-  }
-
-  const annotatedContent =
-    ungroundedClaims.length > 0
-      ? `[UNVERIFIED / PROPOSED-ONLY SPEC NOTE — ${ungroundedClaims[0]}]\n${text}`
-      : text;
-
-  return {
-    valid: ungroundedClaims.length === 0,
-    ungroundedClaims,
-    annotatedContent,
-  };
 }

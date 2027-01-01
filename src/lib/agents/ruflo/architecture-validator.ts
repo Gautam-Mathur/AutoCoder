@@ -1,3 +1,8 @@
+/**
+ * @file Structural and contract validator for `architecture.md` artifacts.
+ * Verifies module ownership uniqueness, orphan/unclaimed files, dependency graph
+ * validity and acyclicity, Next.js route/public-asset rules, and upstream spec alignment.
+ */
 import type { ProjectContract } from './contracts';
 import { parseArchitecture, parseArchitectureModulesSection } from './architecture-parser';
 import { requiresModuleOwnership } from './architecture-file-policy';
@@ -6,6 +11,9 @@ import { extractProjectContract } from './spec-contract-extract';
 import { validateProjectContract } from './spec-contract-validator';
 import { readVirtualFile } from './vfs';
 
+/**
+ * Legacy-compatible shape for a parsed module block from `architecture.md`.
+ */
 export interface ParsedArchitectureModule {
   name: string;
   responsibility: string;
@@ -16,12 +24,21 @@ export interface ParsedArchitectureModule {
   endLine: number;
 }
 
+/**
+ * Minimal parsed `architecture.md` projection for external callers.
+ */
 export interface ParsedArchitectureArtifact {
   treeFiles: string[];
   modules: ParsedArchitectureModule[];
   parserErrors: string[];
 }
 
+/**
+ * Delegates module-section parsing to {@link parseArchitectureModulesSection}.
+ *
+ * @param architectureContent - Raw markdown text of `architecture.md`.
+ * @returns Extracted module list and any parser errors.
+ */
 export function parseArchitectureModules(
   architectureContent: string
 ): {
@@ -31,6 +48,13 @@ export function parseArchitectureModules(
   return parseArchitectureModulesSection(architectureContent);
 }
 
+/**
+ * Checks whether a `Depends On` token looks like a logical module identifier
+ * rather than a file path, scoped package, or URL.
+ *
+ * @param value - Dependency token from a module's `Depends On` field.
+ * @returns `true` if valid as an architecture module name.
+ */
 export function looksLikeArchitectureModuleName(value: string): boolean {
   const clean = value.trim();
 
@@ -49,11 +73,18 @@ export function looksLikeArchitectureModuleName(value: string): boolean {
   return true;
 }
 
+/**
+ * Runs a DFS over the module dependency graph to detect and report circular dependencies.
+ *
+ * @param modules - Map of lowercased module keys to module names and dependency names.
+ * @returns Array of human-readable cycle error messages (empty when acyclic).
+ */
 export function detectModuleDependencyCycles(
   modules: Map<string, { name: string; deps: string[] }>
 ): string[] {
   const errors: string[] = [];
 
+  // Track active recursion path (`visiting` + `stack`) separately from completed nodes (`visited`)
   const visiting = new Set<string>();
   const visited = new Set<string>();
   const stack: string[] = [];
@@ -102,6 +133,13 @@ export function detectModuleDependencyCycles(
   return errors;
 }
 
+/**
+ * Ensures Next.js projects place static assets under root `public/` rather than `src/public/`.
+ *
+ * @param treeFiles - File paths extracted from `Project Folder Structure`.
+ * @param framework - Target project framework identifier.
+ * @returns Array of path violation errors (empty for non-Next.js projects or valid paths).
+ */
 export function validateNextPublicAssetPath(
   treeFiles: string[],
   framework: ProjectContract['framework']
@@ -128,6 +166,9 @@ export function validateNextPublicAssetPath(
   return errors;
 }
 
+/**
+ * Validation outcome returned by {@link validateArchitectureArtifact}.
+ */
 export interface ArchitectureValidationResult {
   valid: boolean;
   errors: string[];
@@ -144,6 +185,7 @@ export function validateArchitectureArtifact(
   const errors: string[] = [];
   const warnings: string[] = [];
 
+  // Backfill a synthetic ### Project Files section for legacy architecture drafts that only supply the folder tree
   let contentToParse = architectureContent;
   if (contentToParse && !/###\s*Project Files/i.test(contentToParse)) {
     const modulesIdx = contentToParse.search(/###\s*Modules/i);

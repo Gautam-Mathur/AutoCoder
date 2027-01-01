@@ -1,6 +1,15 @@
+/**
+ * @fileoverview Dynamic token budget and stage timeout calculator for Ruflo pipeline agents.
+ * Scales output token budgets and execution timeouts based on upstream ledger complexity
+ * (feature counts, planned file counts, or generated codebase size).
+ */
 import { StageLedger } from './memory';
 import { AGENT_DEFS } from './agents';
 
+/**
+ * Result returned by {@link calculateTokenBudget}, including the capped token limit,
+ * corresponding stage timeout in milliseconds, and diagnostic formula metadata.
+ */
 export interface TokenBudgetResult {
   budget: number;
   timeoutMs: number;
@@ -12,6 +21,10 @@ export interface TokenBudgetResult {
   };
 }
 
+/**
+ * Default per-stage execution timeout baselines (in milliseconds), tuned to accommodate
+ * local CPU inference prefill and generation latency on large models.
+ */
 export const DEFAULT_STAGE_TIMEOUT_MS: Record<string, number> = {
   Queen: 3600_000,       // 60 minutes (CPU local inference prefill + generation on 30B models)
   Planner: 3600_000,     // 60 minutes
@@ -26,8 +39,13 @@ export const DEFAULT_STAGE_TIMEOUT_MS: Record<string, number> = {
   Reviewer: 3600_000,    // 60 minutes
 };
 
+/**
+ * Counts bulleted or numbered list items under a specific markdown heading (h1-h4).
+ * Used to estimate specification complexity from `Features` or `Project Folder Structure` sections.
+ */
 export function countSectionItems(markdown: string, sectionName: string): number {
   if (!markdown) return 0;
+  // Escape regex metacharacters in the target section heading before building the pattern
   const escaped = sectionName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const match = markdown.match(
     new RegExp(`^#{1,4}\\s*${escaped}\\s*$([\\s\\S]*?)(?=^#{1,4}\\s+|$)`, 'im')
@@ -36,6 +54,10 @@ export function countSectionItems(markdown: string, sectionName: string): number
   return match[1].split('\n').filter((line) => /^\s*(?:[-*]|\d+\.)\s+/.test(line)).length;
 }
 
+/**
+ * Computes the adaptive output token budget and timeout for a given pipeline agent
+ * using artifacts recorded in the shared {@link StageLedger}.
+ */
 export function calculateTokenBudget(
   agentName: string,
   ledger: StageLedger
@@ -84,6 +106,7 @@ export function calculateTokenBudget(
       const codeStr = typeof code === 'string' ? code : code?.content ?? '';
       totalChars += codeStr.length;
     });
+    // Approximate 4 characters per token and size budget to half of total codebase tokens
     const totalTokens = Math.round(totalChars / 4);
     budget = Math.max(16384, Math.round(totalTokens * 0.5));
     breakdown.totalCodeChars = totalChars;
@@ -99,10 +122,12 @@ export function calculateTokenBudget(
     breakdown.formulaApplied = 'agent_def_max_tokens_fallback';
   }
 
+  // Enforce hard upper caps (64k for heavy generation/repair stages, 32k otherwise)
   const MAX_BUDGET = agentName === 'Coder' || agentName === 'Debugger' ? 65536 : 32768;
   budget = Math.min(budget, MAX_BUDGET);
 
   const baseTimeout = DEFAULT_STAGE_TIMEOUT_MS[agentName] || 600_000;
+  // Ensure timeout scales at least 50ms per budgeted token when budget exceeds baseline
   const timeoutMs = Math.max(baseTimeout, Math.round(budget * 50));
 
   return {

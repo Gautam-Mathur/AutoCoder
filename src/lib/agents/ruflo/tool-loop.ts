@@ -1,3 +1,9 @@
+/**
+ * @fileoverview Iterative LLM tool-calling execution loop for Ruflo pipeline agents.
+ * Manages structured and fallback XML/fenced tool-call extraction, identical-call loop guards
+ * keyed by mutation epoch, stale tool-output compaction, context-cache invalidation on VFS
+ * mutations, and final budget-exhaustion wrap-up turns.
+ */
 import {
   InferenceOptions,
   InferenceTurnResult,
@@ -14,6 +20,9 @@ import {
 import { normalizeProjectPath } from './workspace-policy';
 import { invalidateContextLayers } from './context/context-cache';
 
+/**
+ * Audit entry recording a single tool invocation within {@link executeToolLoop}.
+ */
 export interface ToolCallLogEntry {
   iteration: number;
   toolName: string;
@@ -25,6 +34,9 @@ export interface ToolCallLogEntry {
   error?: string;
 }
 
+/**
+ * Input configuration for {@link executeToolLoop}.
+ */
 export interface RunToolLoopParams {
   messages: Message[];
   tools: ToolDefinition[];
@@ -39,6 +51,10 @@ export interface RunToolLoopParams {
   ) => Promise<InferenceTurnResult>;
 }
 
+/**
+ * Final outcome returned by {@link executeToolLoop}, including cleaned assistant prose,
+ * iteration count, tool execution log, mutated file paths, and budget-exhaustion flag.
+ */
 export interface RunToolLoopResult {
   content: string;
   iterations: number;
@@ -47,8 +63,12 @@ export interface RunToolLoopResult {
   exhaustedBudget: boolean;
 }
 
+/** Tool names that mutate VFS state and therefore advance `mutationEpoch` on success. */
 const MUTATING_TOOLS = new Set(['write_file', 'apply_diff', 'delete_file']);
 
+/**
+ * Represents a tool call parsed out of raw assistant text along with the matched substring to strip.
+ */
 export interface ExtractedTextToolCall {
   toolCall: ToolCall;
   rawMatchedText: string;
@@ -192,6 +212,9 @@ export function extractTextToolCalls(
   return results;
 }
 
+/**
+ * Produces a deterministic JSON serialization with sorted object keys for loop-guard deduplication.
+ */
 function stableStringify(value: unknown): string {
   if (value === null || typeof value !== 'object') {
     return JSON.stringify(value);
@@ -204,6 +227,9 @@ function stableStringify(value: unknown): string {
   return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`).join(',')}}`;
 }
 
+/**
+ * Redacts bulky file-content payloads in tool arguments before emitting UI log events.
+ */
 function redactArgsPreview(args: Record<string, any>): Record<string, any> {
   const preview: Record<string, any> = {};
   for (const [key, val] of Object.entries(args || {})) {
@@ -219,6 +245,10 @@ function redactArgsPreview(args: Record<string, any>): Record<string, any> {
   return preview;
 }
 
+/**
+ * Serializes a tool execution result into a bounded string within `maxChars` for model context,
+ * preferentially truncating large string fields (`content`, `stdout`, `stderr`, `message`) first.
+ */
 export function serializeToolResultForModel(result: any, maxChars: number = 12000): string {
   if (typeof result === 'string') {
     if (result.length <= maxChars) return result;
@@ -264,6 +294,9 @@ export function serializeToolResultForModel(result: any, maxChars: number = 1200
   });
 }
 
+/**
+ * Formats a concise human-readable summary string for a completed tool execution.
+ */
 function buildToolResultSummary(toolName: string, result: any): string {
   if (result?.error) {
     return String(result.message || 'Tool execution error').slice(0, 240);
@@ -291,6 +324,10 @@ function buildToolResultSummary(toolName: string, result: any): string {
   return JSON.stringify(result).slice(0, 200);
 }
 
+/**
+ * Compacts older successful tool messages beyond the `recentPreserveCount` window while
+ * preserving the initial prompt messages (`< immutableBoundary`) and any failed/error outputs.
+ */
 function compactStaleToolHistory(
   workingMessages: Message[],
   immutableBoundary: number,
@@ -316,6 +353,12 @@ function compactStaleToolHistory(
   });
 }
 
+/**
+ * Executes a multi-turn inference-and-tool loop up to `maxIterations`.
+ * Supports native tool calls and text-fallback extraction, blocks repeated identical calls
+ * within the same mutation epoch, invalidates context cache on VFS writes, and forces a
+ * tool-free final wrap-up turn if the iteration budget or consecutive guard limit is reached.
+ */
 export async function executeToolLoop(params: RunToolLoopParams): Promise<RunToolLoopResult> {
   const {
     messages,
@@ -415,6 +458,7 @@ export async function executeToolLoop(params: RunToolLoopParams): Promise<RunToo
       }
 
       const argsPreview = redactArgsPreview(tc.arguments);
+      // Key loop-guard counters by mutationEpoch so valid re-reads after a file edit are allowed
       const argsSig = `${mutationEpoch}::${tc.name}::${stableStringify(tc.arguments)}`;
       const seenCount = (callCountsByMutationEpoch.get(argsSig) || 0) + 1;
       callCountsByMutationEpoch.set(argsSig, seenCount);
@@ -423,12 +467,14 @@ export async function executeToolLoop(params: RunToolLoopParams): Promise<RunToo
       let result: any;
 
       if (tc.parseError) {
+        // Parse errors still feed back to the model so it can self-correct JSON formatting
         allBlockedInIteration = false;
         result = {
           error: true,
           message: `Malformed JSON arguments for tool "${tc.name}": ${tc.parseError}`,
         };
       } else if (seenCount >= 3) {
+        // Block the 3rd+ identical call in the same mutation epoch to break infinite tool loops
         result = {
           error: true,
           message: `Loop Guard: Tool "${tc.name}" was called ${seenCount} times with identical arguments and no intervening workspace mutation. Stop repeating this call and either change strategy or produce your final output.`,
@@ -533,6 +579,7 @@ export async function executeToolLoop(params: RunToolLoopParams): Promise<RunToo
       });
     }
 
+    // Break out early if every call across two consecutive iterations was loop-guard blocked
     if (allBlockedInIteration) {
       consecutiveGuardBlocks++;
       if (consecutiveGuardBlocks >= 2) {

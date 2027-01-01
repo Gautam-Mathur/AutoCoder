@@ -1,6 +1,15 @@
+/**
+ * @fileoverview In-memory execution latency telemetry, cache hit/miss accounting,
+ * and percentile aggregation for Ruflo agent tasks and model invocations.
+ * Maintains a bounded ring buffer of traces across hot module reloads.
+ */
+
 import crypto from 'crypto';
 import { sampleHostResources, type HostResourceSnapshot } from './perf-config';
 
+/**
+ * High-resolution `performance.now()` timestamps marking lifecycle milestones of an agent execution.
+ */
 export interface ExecutionTraceTimestamps {
   taskReceivedAt?: number;
   agentSelectedAt?: number;
@@ -22,12 +31,14 @@ export interface ExecutionTraceTimestamps {
   completedAt?: number;
 }
 
+/**
+ * Full latency, token throughput, and cache-hit record for a single correlated execution trace.
+ */
 export interface ExecutionLatencyMetrics {
   correlationId: string;
   conversationId?: string;
   pipelineRunId?: string;
-  threadId?: string;
-  mode: 'EXECUTION' | 'COLLABORATION';
+  mode: 'EXECUTION';
   agentName: string;
   stageName?: string;
   targetFile?: string;
@@ -65,6 +76,9 @@ export interface ExecutionLatencyMetrics {
   };
 }
 
+/**
+ * Summary distribution statistics (p50, p90, p95, max) for a numeric telemetry metric.
+ */
 export interface TelemetryPercentileStats {
   count: number;
   p50: number | null;
@@ -73,6 +87,10 @@ export interface TelemetryPercentileStats {
   max: number | null;
 }
 
+/**
+ * Aggregated runtime telemetry report combining cache counters, queue depth,
+ * host resource telemetry, latency percentiles, and recent execution traces.
+ */
 export interface TelemetrySummary {
   totalTraces: number;
   completedTraces: number;
@@ -97,8 +115,10 @@ export interface TelemetrySummary {
   recentTraces: ExecutionLatencyMetrics[];
 }
 
+/** Maximum number of completed/active execution traces retained in memory. */
 const MAX_STORED_TRACES = 250;
 
+/** Process-wide telemetry singleton stored on `global` across module reloads. */
 const globalTelemetry = global as unknown as {
   __autocoderTelemetryState?: {
     traces: Map<string, ExecutionLatencyMetrics>;
@@ -111,6 +131,9 @@ const globalTelemetry = global as unknown as {
   };
 };
 
+/**
+ * Lazily initializes and returns the global telemetry state store.
+ */
 function getTelemetryState() {
   if (!globalTelemetry.__autocoderTelemetryState) {
     globalTelemetry.__autocoderTelemetryState = {
@@ -126,11 +149,17 @@ function getTelemetryState() {
   return globalTelemetry.__autocoderTelemetryState;
 }
 
+/**
+ * Computes a non-negative rounded millisecond delta between two timestamps, or `null` if incomplete.
+ */
 function diffMs(start?: number, end?: number): number | null {
   if (typeof start !== 'number' || typeof end !== 'number') return null;
   return Math.max(0, Math.round(end - start));
 }
 
+/**
+ * Re-evaluates derived stage durations from the currently recorded timestamps on `trace`.
+ */
 function recomputeDurations(trace: ExecutionLatencyMetrics) {
   const t = trace.timestamps;
   trace.durations.agentActivationMs = diffMs(t.taskReceivedAt, t.agentActivatedAt);
@@ -165,12 +194,15 @@ function recomputeDurations(trace: ExecutionLatencyMetrics) {
   );
 }
 
+/**
+ * Creates and registers a new `ExecutionLatencyMetrics` trace, evicting the oldest trace
+ * once `MAX_STORED_TRACES` is exceeded.
+ */
 export function startExecutionTrace(params: {
   agentName: string;
   conversationId?: string;
   pipelineRunId?: string;
-  threadId?: string;
-  mode?: 'EXECUTION' | 'COLLABORATION';
+  mode?: 'EXECUTION';
   stageName?: string;
   targetFile?: string;
   correlationId?: string;
@@ -185,7 +217,6 @@ export function startExecutionTrace(params: {
     correlationId,
     conversationId: params.conversationId,
     pipelineRunId: params.pipelineRunId,
-    threadId: params.threadId,
     mode: params.mode || 'EXECUTION',
     agentName: params.agentName,
     stageName: params.stageName || params.agentName,
@@ -226,6 +257,7 @@ export function startExecutionTrace(params: {
 
   state.traces.set(correlationId, trace);
   state.traceOrder.push(correlationId);
+  // Bounded FIFO eviction to cap memory overhead
   while (state.traceOrder.length > MAX_STORED_TRACES) {
     const oldest = state.traceOrder.shift();
     if (oldest) state.traces.delete(oldest);
@@ -234,6 +266,9 @@ export function startExecutionTrace(params: {
   return trace;
 }
 
+/**
+ * Records a timestamp milestone (write-once per field) and updates derived durations.
+ */
 export function markTraceTimestamp(
   correlationId: string | undefined,
   field: keyof ExecutionTraceTimestamps,
@@ -248,12 +283,16 @@ export function markTraceTimestamp(
   recomputeDurations(trace);
 }
 
+/**
+ * Merges model metadata, token counts, cumulative tool/validation timings, and status
+ * onto an existing trace, recalculating tokens/sec and stage durations.
+ */
 export function recordTraceMetrics(
   correlationId: string | undefined,
   patch: {
     model?: string;
     modelTier?: string | null;
-    mode?: 'EXECUTION' | 'COLLABORATION';
+    mode?: 'EXECUTION';
     contextHash?: string;
     modelWasResident?: boolean;
     failureReason?: string;
@@ -323,6 +362,9 @@ export function recordTraceMetrics(
   recomputeDurations(trace);
 }
 
+/**
+ * Increments global cache hit, miss, or invalidation counters.
+ */
 export function recordCacheEvent(type: 'HIT' | 'MISS' | 'INVALIDATION'): void {
   const state = getTelemetryState();
   if (type === 'HIT') state.cacheHits++;
@@ -330,18 +372,30 @@ export function recordCacheEvent(type: 'HIT' | 'MISS' | 'INVALIDATION'): void {
   else state.cacheInvalidations++;
 }
 
+/**
+ * Increments the counter tracking local model eviction/reload events.
+ */
 export function recordModelReload(): void {
   getTelemetryState().modelReloadCount++;
 }
 
+/**
+ * Updates the gauge of currently queued model/worker tasks.
+ */
 export function setActiveQueueDepth(depth: number): void {
   getTelemetryState().activeQueueDepth = Math.max(0, depth);
 }
 
+/**
+ * Looks up a single execution trace by its correlation ID.
+ */
 export function getExecutionTrace(correlationId: string): ExecutionLatencyMetrics | null {
   return getTelemetryState().traces.get(correlationId) || null;
 }
 
+/**
+ * Computes p50, p90, p95, and max statistics over finite numeric samples.
+ */
 export function computePercentiles(values: number[]): TelemetryPercentileStats {
   const valid = values.filter((v) => typeof v === 'number' && Number.isFinite(v)).sort((a, b) => a - b);
   if (valid.length === 0) {
@@ -360,6 +414,10 @@ export function computePercentiles(values: number[]): TelemetryPercentileStats {
   };
 }
 
+/**
+ * Builds an aggregated telemetry snapshot including cache hit rate, host hardware metrics,
+ * latency percentiles, and the most recent `recentLimit` execution traces.
+ */
 export function getTelemetrySummary(recentLimit = 30): TelemetrySummary {
   const state = getTelemetryState();
   const all = state.traceOrder
@@ -410,6 +468,9 @@ export function getTelemetrySummary(recentLimit = 30): TelemetrySummary {
   };
 }
 
+/**
+ * Clears all stored telemetry traces and resets counters to zero.
+ */
 export function resetTelemetry(): void {
   globalTelemetry.__autocoderTelemetryState = {
     traces: new Map(),

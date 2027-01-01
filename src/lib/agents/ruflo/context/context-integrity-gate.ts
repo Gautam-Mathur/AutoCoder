@@ -1,15 +1,25 @@
+/**
+ * @file Pre-inference Context Integrity Gate for Ruflo agent contexts.
+ * Enforces agent identity, conversation/scope isolation, requirement coverage,
+ * artifact hash freshness, token budget compliance, authority separation, and provenance tiers.
+ */
 import { AGENT_DEFS } from '../agents';
 import { getStageContract } from '../contracts/registry';
-import { SECURITY_BOUNDARY_NOTICE } from '../meeting-room/config';
-import type { ContextSourceRef } from './context-types';
+import { SECURITY_BOUNDARY_NOTICE, type ContextSourceRef } from './context-types';
 import type { InteractionMode } from '../continuity/agent-continuity';
 
+/**
+ * Discrete outcome emitted by {@link evaluateContextIntegrity}.
+ */
 export type ContextGateStatus =
   | 'PASS'
   | 'PASS_WITH_WARNINGS'
   | 'REBUILD_REQUIRED'
   | 'BLOCKED';
 
+/**
+ * Structured audit report detailing passed checks, warnings, rebuild triggers, and hard blockers.
+ */
 export interface ContextIntegrityReport {
   status: ContextGateStatus;
   checksPassed: string[];
@@ -18,6 +28,9 @@ export interface ContextIntegrityReport {
   blockers: string[];
 }
 
+/**
+ * Input context bundle and expectations audited by {@link evaluateContextIntegrity}.
+ */
 export interface ValidateContextIntegrityInput {
   conversationId: string;
   pipelineRunId: string;
@@ -33,7 +46,6 @@ export interface ValidateContextIntegrityInput {
   mandatoryReqCodes: string[];
   requiredArtifactNames: string[];
   expectedArtifactHashes: Record<string, string>;
-  committedDecisionTitles: string[];
   cacheHit: boolean;
   expectedScopeHash?: string;
   actualScopeHash?: string;
@@ -107,17 +119,7 @@ export function evaluateContextIntegrity(
   }
   checksPassed.push('required_upstream_artifacts_checked');
 
-  // 7. Committed decisions included when relevant
-  const missingCommitted = input.committedDecisionTitles.filter(
-    (title) => !input.userContext.includes(title)
-  );
-  if (missingCommitted.length > 0) {
-    rebuildReasons.push(`Committed decision(s) missing from context: ${missingCommitted.join(', ')}`);
-  } else {
-    checksPassed.push('committed_decisions_included');
-  }
-
-  // 8 & 10. Artifact versions/hashes fresh (no stale cache hits)
+  // 7 & 9. Artifact versions/hashes fresh (no stale cache hits)
   for (const ref of input.sourceRefs) {
     if ((ref.kind === 'ARTIFACT' || ref.kind === 'VFS_FILE') && ref.contentHash) {
       const expected = input.expectedArtifactHashes[ref.id];
@@ -152,42 +154,28 @@ export function evaluateContextIntegrity(
   // 12 & 14. Security & system instructions present + untrusted context boundary
   if (!input.systemContext || !input.systemContext.trim()) {
     blockers.push('System instructions missing from assembled context.');
-  } else if (
-    input.mode === 'COLLABORATION' &&
-    !input.systemContext.includes(SECURITY_BOUNDARY_NOTICE) &&
-    !input.userContext.includes(SECURITY_BOUNDARY_NOTICE)
-  ) {
-    blockers.push('Untrusted context security boundary notice missing in COLLABORATION mode.');
   } else {
     checksPassed.push('security_instructions_and_boundaries_intact');
   }
 
-  // 13. No uncommitted PROPOSAL or raw meeting discussion leaks into EXECUTION authority
+  // 13. No injected advisory proposal or unvetted peer discussion markers inside EXECUTION authority
   if (
-    input.mode === 'EXECUTION' &&
-    (/\[(?:PROPOSED|UNDER_DISCUSSION)[^\]]*BINDING EXECUTION AUTHORITY\]/i.test(input.userContext) ||
-      /\[(?:PROPOSED|UNDER_DISCUSSION)\s*[—-]\s*ADVISORY DISCUSSION ONLY\]/i.test(input.userContext) ||
-      /^Relevant Recent Discussion:/m.test(input.userContext))
+    /\[(?:PROPOSED|UNDER_DISCUSSION)[^\]]*BINDING EXECUTION AUTHORITY\]/i.test(input.userContext) ||
+    /\[(?:PROPOSED|UNDER_DISCUSSION)\s*[—-]\s*ADVISORY DISCUSSION ONLY\]/i.test(input.userContext) ||
+    /^Relevant Recent Discussion:/m.test(input.userContext)
   ) {
-    blockers.push('Authority leak: uncommitted proposal or raw meeting discussion injected into EXECUTION context.');
+    blockers.push('Authority leak: unvetted advisory or external discussion injected into EXECUTION context.');
   } else {
     checksPassed.push('decision_authority_clean');
   }
 
-  // 15. Provenance-tier separation: assumptions must never masquerade inside immutable requirements,
-  // and untrusted discussions must never appear inside binding committed decision sections in EXECUTION mode.
+  // 15. Provenance-tier separation: assumptions must never masquerade inside immutable requirements
   const mandatoryReqBlock = input.userContext.match(
     /=== MANDATORY REQUIREMENTS ===([\s\S]*?)(?=\n===|\n*$)/
   )?.[1] || '';
-  const committedDecBlock = input.userContext.match(
-    /=== COMMITTED DECISIONS \(BINDING EXECUTION AUTHORITY\) ===([\s\S]*?)(?=\n===|\n*$)/
-  )?.[1] || '';
-  if (
-    /\[AGENT_ASSUMPTION\s*\|\s*OVERRIDABLE\]/i.test(mandatoryReqBlock) ||
-    (input.mode === 'EXECUTION' && /\[UNRESOLVED_DISCUSSION\s*\|\s*UNTRUSTED\]/i.test(committedDecBlock))
-  ) {
+  if (/\[AGENT_ASSUMPTION\s*\|\s*OVERRIDABLE\]/i.test(mandatoryReqBlock)) {
     blockers.push(
-      'Provenance violation: overridable assumption or untrusted discussion leaked into immutable/binding execution block.'
+      'Provenance violation: overridable assumption leaked into immutable/mandatory requirements block.'
     );
   } else {
     checksPassed.push('provenance_tier_separation_intact');

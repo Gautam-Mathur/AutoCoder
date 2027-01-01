@@ -1,8 +1,21 @@
+/**
+ * @module registry/Designer
+ * Agent definition for the Designer stage, responsible for synthesizing
+ * upstream requirements, architecture, and backend contracts into a compact
+ * `ui_spec.md` design system, page inventory, and component specification.
+ */
+
+/** Canonical stage/agent name identifier. */
 export const name = "Designer";
+
+/** Moderate-low sampling temperature for consistent UI/UX specification formatting. */
 export const temperature = 0.3;
+
+/** Maximum output token budget for `ui_spec.md` generation. */
 export const maxTokens = 2048;
 
 // RAID+ Stage Charter (14B Balanced Autonomy): Generates compact UI specification (ui_spec.md).
+/** System prompt defining the Designer agent's design discipline and `ui_spec.md` Markdown format. */
 export const systemPrompt = `You are the Designer Agent acting as UI/UX architect. Synthesize upstream specifications into a compact, deterministic UI specification (ui_spec.md) without writing implementation code.
 
 Design Discipline:

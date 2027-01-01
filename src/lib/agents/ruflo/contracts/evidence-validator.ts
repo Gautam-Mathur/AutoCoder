@@ -1,8 +1,19 @@
+/**
+ * @fileoverview Evidence-grounded stage deliverable validation and pre-flight audit helpers.
+ *
+ * Implements V2 deliverable contracts (`STAGE_DELIVERABLE_CONTRACTS`), requirement-backed
+ * finding grounding (`evaluateFindingGrounding`), deliverable self-checks, 4-layer cached
+ * pre-flight validation, validator false-positive waivers, and Reviewer integrity checks.
+ */
 import { prisma } from '../../../db';
-import { StageName, STAGE_CONTRACTS } from '../contracts/registry';
+import { StageName, STAGE_CONTRACTS } from './registry';
 import { validateStageCandidate } from '../stage-acceptance';
 import { parseArchitecture } from '../architecture-parser';
 
+/**
+ * V2 classification taxonomy separating blocking contract/requirement violations
+ * from non-blocking recommendations.
+ */
 type V2FindingClassification =
   | 'EXPLICIT_REQUIREMENT_VIOLATION'
   | 'STAGE_CONTRACT_VIOLATION'
@@ -13,12 +24,18 @@ type V2FindingClassification =
   | 'RECOMMENDATION'
   | 'UNSUPPORTED_ASSUMPTION';
 
+/**
+ * Expected deliverable entry distinguishing markdown specifications from materialized files.
+ */
 interface StageArtifactExpectation {
   name: string;
   kind: 'SPECIFICATION' | 'ACTUAL_FILE';
   required: boolean;
 }
 
+/**
+ * Authoritative boundary and completion contract for a single Ruflo pipeline stage.
+ */
 interface StageDeliverableContract {
   stageName: StageName;
   mustProduce: string[];
@@ -150,6 +167,10 @@ export const STAGE_DELIVERABLE_CONTRACTS: Record<StageName, StageDeliverableCont
   },
 };
 
+/**
+ * Structured finding record produced after grounding a candidate issue against
+ * the Requirement Traceability Matrix and Stage Deliverable Contracts.
+ */
 interface GroundedValidationFinding {
   findingCode: string;
   classification: V2FindingClassification;
@@ -166,6 +187,10 @@ interface GroundedValidationFinding {
   downgradedFromViolation: boolean;
 }
 
+/**
+ * Heuristic patterns identifying common "conventional nice-to-have" features that must not
+ * be enforced as mandatory violations unless explicitly requested in the user/requirement registry.
+ */
 const CONVENTIONAL_NON_REQUIREMENT_PATTERNS = [
   /\bmissing\s+(?:a\s+)?`?name`?\s+field\b|\buser\s+model\s+does\s+not\s+have\s+(?:a\s+)?`?name`?/i,
   /\bshipping\s+address(?:es)?\b/i,
@@ -244,6 +269,7 @@ export async function evaluateFindingGrounding(params: {
     );
   });
 
+  // Downgrade ungrounded or conventional-bloat findings to non-blocking RECOMMENDATION.
   const isSupportedMandatory =
     (Boolean(matchedReq) || hasContractRule || proposedClassification === 'SECURITY_RISK' || proposedClassification === 'TECHNICAL_INFEASIBILITY') &&
     (!looksConventionalBloat || explicitKeywordMentionedInReqs);
@@ -310,6 +336,9 @@ export function runStageSelfCheck(params: {
   return { complete: missingItems.length === 0, missingItems };
 }
 
+/**
+ * Aggregated pass/fail and per-layer diagnostic breakdown from 4-layer pre-flight validation.
+ */
 interface FourLayerPreFlightResult {
   passed: boolean;
   layerResults: {
@@ -396,6 +425,7 @@ export async function runFourLayerPreFlightValidation(params: {
   const layer3Errors: string[] = [];
   const layer4Errors: string[] = [];
 
+  // Bucket flat validator errors into Layer 1 (structural), Layer 2 (requirement), or Layer 3 (technical).
   for (const err of stageCheck.errors) {
     if (/contradiction|requirement|auth/i.test(err)) {
       layer2Errors.push(err);

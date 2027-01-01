@@ -1,3 +1,9 @@
+/**
+ * @fileoverview Multi-phase test suite (Phases 1-13) for explicit 7B/14B/30B model routing,
+ * memory-aware eviction, transactional incremental document patching (`<<<UPSERT_ITEM>>>`,
+ * `SEARCH/REPLACE`), live streaming patch preview rendering, dead-process pipeline lease
+ * reclamation, and section-scoped finding batching.
+ */
 import { after, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert';
 import { prisma } from '../../../db';
@@ -13,24 +19,11 @@ import {
   type ModelResidencyLifecycleEvent,
 } from '../runtime';
 import { extractLiveStreamingCode, sanitizeStageOutput } from '../code-sanitizer';
-import {
-  runInflowAuditAndDiscussion,
-  reviewDraftArtifactBeforeFinalization,
-} from '../meeting-room';
-import {
-  detectDeterministicFindingViolation,
-  verifyFindingAgainstDraft,
-} from '../meeting-room/draft-review-grounding';
 import { attemptDeterministicDocumentRepair } from '../contract-self-healer';
 import {
   isValidBaselineDraft,
   shouldAttemptIncrementalBaselinePatch,
 } from '../contract-executor';
-import {
-  abortedBeforeRegistration,
-  abortPipelineExecution,
-  pipelineAbortControllers,
-} from '../pipeline-lifecycle';
 import {
   acquirePipelineLease,
   isDeadProcessLeaseOwner,
@@ -46,9 +39,13 @@ import {
   renderLiveIncrementalPreview,
 } from '../contracts/incremental-patcher';
 
+// Suite validating routing tiers, incremental patcher safety, streaming previews, and lease reclamation
 describe('Phases 1-3: Explicit 7B Routing, Grounded Multi-Finding Review & Incremental Patching', () => {
   const createdConvIds: string[] = [];
 
+  /**
+   * Seeds an active Conversation and RUNNING PipelineRun in Prisma for lease tests.
+   */
   async function seedConv(suffix: string) {
     const cid = `grp-${suffix}-${Date.now()}`;
     createdConvIds.push(cid);
@@ -79,42 +76,46 @@ describe('Phases 1-3: Explicit 7B Routing, Grounded Multi-Finding Review & Incre
 
   after(async () => {
     for (const cid of createdConvIds) {
-      await prisma.deliberationState.deleteMany({ where: { conversationId: cid } }).catch(() => {});
-      await prisma.meetingRoom.deleteMany({ where: { conversationId: cid } }).catch(() => {});
       await prisma.pipelineRun.deleteMany({ where: { conversationId: cid } }).catch(() => {});
       await prisma.conversation.deleteMany({ where: { id: cid } }).catch(() => {});
     }
     createdConvIds.length = 0;
   });
 
-  it('Phase 1A: Enforces 7B collaboration floor unless OLLAMA_COLLAB_MODEL is explicitly set', () => {
-    const installed = ['qwen2.5:3b', 'qwen2.5:7b', 'qwen2.5-coder:14b', 'qwen3-coder:30b'];
+  // Verifies canonical 7B/14B/30B tier routing, opt-out when disabled, and error on missing tier model
+  it('Phase 1A: Enforces canonical execution model tiers without silent fallback when missing', () => {
+    const installed = ['qwen2.5:7b', 'qwen2.5-coder:14b', 'qwen3-coder:30b'];
     const tierModels = { '7B': 'qwen2.5:7b', '14B': 'qwen2.5-coder:14b', '30B': 'qwen3-coder:30b' };
 
-    const collabDefault = resolveAgentModelRoute({
-      agentName: 'Architect',
+    const queenRoute = resolveAgentModelRoute({
+      agentName: 'Queen',
       provider: 'ollama',
       configuredModel: 'gemma3:12b',
       installedModels: installed,
       tierModels,
       enableTierRouting: true,
-      mode: 'COLLABORATION',
     });
-    assert.strictEqual(collabDefault.modelTag, 'qwen2.5:7b', 'Must NOT silently drop below 7B');
-    assert.ok(collabDefault.reason?.includes('7B'));
+    assert.strictEqual(queenRoute.modelTag, 'qwen2.5:7b', 'Queen must route to 7B tier');
 
-    const explicitOverride = resolveAgentModelRoute({
+    const archRoute = resolveAgentModelRoute({
       agentName: 'Architect',
       provider: 'ollama',
       configuredModel: 'gemma3:12b',
       installedModels: installed,
       tierModels,
       enableTierRouting: true,
-      mode: 'COLLABORATION',
-      explicitCollabModel: 'qwen2.5:3b',
     });
-    assert.strictEqual(explicitOverride.modelTag, 'qwen2.5:3b');
-    assert.ok(explicitOverride.reason?.includes('OLLAMA_COLLAB_MODEL'));
+    assert.strictEqual(archRoute.modelTag, 'qwen2.5-coder:14b', 'Architect must route to 14B tier');
+
+    const coderRoute = resolveAgentModelRoute({
+      agentName: 'Coder',
+      provider: 'ollama',
+      configuredModel: 'gemma3:12b',
+      installedModels: installed,
+      tierModels,
+      enableTierRouting: true,
+    });
+    assert.strictEqual(coderRoute.modelTag, 'qwen3-coder:30b', 'Coder must route to 30B tier');
 
     const disabledTier = resolveAgentModelRoute({
       agentName: 'Architect',
@@ -123,7 +124,6 @@ describe('Phases 1-3: Explicit 7B Routing, Grounded Multi-Finding Review & Incre
       installedModels: ['gemma3:12b'],
       tierModels,
       enableTierRouting: false,
-      mode: 'COLLABORATION',
     });
     assert.strictEqual(disabledTier.modelTag, 'gemma3:12b');
     assert.strictEqual(disabledTier.reason, 'tier routing disabled');
@@ -136,11 +136,11 @@ describe('Phases 1-3: Explicit 7B Routing, Grounded Multi-Finding Review & Incre
         installedModels: ['gemma3:12b'],
         tierModels: { '7B': 'missing-7b:latest' },
         enableTierRouting: true,
-        mode: 'COLLABORATION',
       })
     );
   });
 
+  // Verifies failed evictions populate failedEvictions and set coResidentSafe=false under memory pressure
   it('Phase 1B: Reports failed evictions and unsafe co-residency accurately under low memory', async () => {
     type EvictFetch = NonNullable<Parameters<typeof evictOtherModelsIfLowRam>[0]['fetchImpl']>;
     const mockFetch: EvictFetch = async (input) => {
@@ -173,212 +173,7 @@ describe('Phases 1-3: Explicit 7B Routing, Grounded Multi-Finding Review & Incre
     assert.strictEqual(res.coResidentSafe, false);
   });
 
-  it('Phase 2A: Covers bottom sections, retains multiple findings from one reviewer, and rejects invalid requirementRefs', async () => {
-    const { cid, run } = await seedConv('multi-batch');
-    const longFiller = 'Line item specification detail.\n'.repeat(450); // > 13 KB pushes bottom section into batch >= 2
-    const longDraft = [
-      '## Database Design\nmodel User { id String @id }\nmodel Product { id String @id }',
-      `## Seed Data\n${longFiller}`,
-      '## API Endpoints\n- GET /api/products (Public)\n- POST /api/orders\n  Auth: None\n  Missing registration endpoint POST /api/auth/register',
-    ].join('\n\n');
-
-    let securityBatchCount = 0;
-    let revisedOnce = false;
-
-    const result = await reviewDraftArtifactBeforeFinalization({
-      conversationId: cid,
-      pipelineRunId: run.id,
-      stageName: 'System',
-      artifactName: 'backend_spec.md',
-      draftContent: longDraft,
-      upstreamArtifacts: {
-        'requirements.md': '### Functional Requirements\n- FR-001: User registration and login endpoints\n- FR-002: Authenticated order placement via JWT',
-        'architecture.md': '### Tech Stack\n- Authentication: JWT\n### Modules\n- Auth Module: src/lib/auth.ts',
-      },
-      importanceLevel: 'LEVEL_3_COLLECTIVE',
-      recommendedAgents: ['Security'],
-      originalObjective: 'Build authenticated e-commerce backend with orders',
-      maxRevisionCycles: 2,
-      reviseDraftFn: async (_directives, current) => {
-        revisedOnce = true;
-        return current
-          .replace('Auth: None', 'Auth: Required (JWT)')
-          .replace('Missing registration endpoint POST /api/auth/register', 'POST /api/auth/register (Public)');
-      },
-      inferenceTurnFn: async (messages) => {
-        const sys = messages[0].content;
-        const usr = messages[1].content;
-        if (sys.includes('You are Security (')) {
-          securityBatchCount++;
-          // Only report once we see the bottom section (API Endpoints) in batch 2+
-          if (usr.includes('API Endpoints') && !revisedOnce) {
-            return {
-              content: JSON.stringify({
-                hasContribution: true,
-                findings: [
-                  {
-                    severity: 'CRITICAL',
-                    targetSection: 'API Endpoints',
-                    requirementRef: 'FR-001',
-                    issue: 'Missing POST /api/auth/register registration endpoint in API Endpoints.',
-                    proposedFix: 'Add POST /api/auth/register endpoint.',
-                    evidence: 'Only GET /api/products and POST /api/orders are listed.',
-                  },
-                  {
-                    severity: 'CRITICAL',
-                    targetSection: 'API Endpoints',
-                    requirementRef: 'SEC-INV-01',
-                    issue: 'POST /api/orders sets Auth: None despite JWT requirement.',
-                    proposedFix: 'Set Auth: Required (JWT) on POST /api/orders.',
-                    evidence: 'Auth: None line on POST /api/orders.',
-                  },
-                  {
-                    severity: 'CRITICAL',
-                    targetSection: 'API Endpoints',
-                    requirementRef: 'INVENTED-SPEC-999',
-                    issue: 'Missing product deletion rollback webhook.',
-                    proposedFix: 'Add rollback webhook endpoint.',
-                    evidence: 'Not present.',
-                  },
-                ],
-              }),
-              toolCalls: [],
-              provider: 'ollama',
-              model: 'qwen2.5:7b',
-              durationMs: 1,
-            };
-          }
-          return {
-            content: JSON.stringify({
-              hasContribution: false,
-              findings: [],
-              resolvedFindingIds: ['FND-1-1', 'FND-1-2'],
-              verificationEvidence: 'Both registration endpoint and JWT auth verified in revised API Endpoints section.',
-            }),
-            toolCalls: [],
-            provider: 'ollama',
-            model: 'qwen2.5:7b',
-            durationMs: 1,
-          };
-        }
-
-        return {
-          content: JSON.stringify({
-            approveFinalization: revisedOnce,
-            rationale: revisedOnce ? 'All grounded findings verified fixed.' : 'Needs fixes.',
-          }),
-          toolCalls: [],
-          provider: 'ollama',
-          model: 'qwen2.5:7b',
-          durationMs: 1,
-        };
-      },
-    });
-
-    assert.strictEqual(result.finalized, true);
-    assert.strictEqual(revisedOnce, true);
-    assert.ok(securityBatchCount >= 2, 'Bottom section must trigger multiple batches rather than truncation');
-    assert.ok((result.reviewedBatchCount || 0) >= 2);
-    assert.ok(result.coveredSectionIds?.includes('SEC-03'), 'Bottom SEC-03 API Endpoints must be covered');
-    assert.strictEqual(result.structuredFindings?.length, 2, 'Two grounded findings must be retained individually');
-    assert.strictEqual(result.rejectedFindings?.length, 1, 'Ungrounded INVENTED-SPEC-999 finding must be rejected');
-    assert.ok(result.rejectedFindings?.[0].issue.includes('rollback webhook'));
-  });
-
-  it('Phase 2B: Blocks finalization when a resolved critical finding is reintroduced in revision', async () => {
-    const { cid, run } = await seedConv('reintroduced');
-    let cycleCalls = 0;
-
-    const result = await reviewDraftArtifactBeforeFinalization({
-      conversationId: cid,
-      pipelineRunId: run.id,
-      stageName: 'System',
-      artifactName: 'backend_spec.md',
-      draftContent: '## API Endpoints\n- POST /api/orders\n  Auth: None',
-      upstreamArtifacts: {
-        'architecture.md': '### Tech Stack\n- Authentication: JWT',
-      },
-      importanceLevel: 'LEVEL_3_COLLECTIVE',
-      recommendedAgents: ['Security'],
-      originalObjective: 'Build authenticated orders API',
-      maxRevisionCycles: 3,
-      reviseDraftFn: async (_directives, current) => {
-        cycleCalls++;
-        if (cycleCalls === 1) {
-          return current.replace('Auth: None', 'Auth: Required (JWT)');
-        }
-        // Revision 2 accidentally regresses back to Auth: None!
-        return '## API Endpoints\n- POST /api/orders\n  Auth: None';
-      },
-      inferenceTurnFn: async (messages) => {
-        const sys = messages[0].content;
-        if (sys.includes('You are Security (')) {
-          if (cycleCalls === 0) {
-            return {
-              content: JSON.stringify({
-                hasContribution: true,
-                findings: [
-                  {
-                    severity: 'CRITICAL',
-                    targetSection: 'API Endpoints',
-                    requirementRef: 'SEC-INV-01',
-                    issue: 'POST /api/orders has Auth: None despite JWT requirement.',
-                    proposedFix: 'Require JWT auth on POST /api/orders.',
-                  },
-                ],
-              }),
-              toolCalls: [],
-              provider: 'ollama',
-              model: 'qwen2.5:7b',
-              durationMs: 1,
-            };
-          }
-          if (cycleCalls === 1) {
-            // Cycle 2 triggers another revision on a second advisory/fix to reach cycle 3 where regression happens
-            return {
-              content: JSON.stringify({
-                hasContribution: true,
-                resolvedFindingIds: ['FND-1-1'],
-                verificationEvidence: 'Auth updated to Required (JWT).',
-                findings: [
-                  {
-                    severity: 'CRITICAL',
-                    targetSection: 'API Endpoints',
-                    requirementRef: 'SEC-INV-01',
-                    issue: 'Missing POST /api/auth/login endpoint.',
-                    proposedFix: 'Add POST /api/auth/login.',
-                  },
-                ],
-              }),
-              toolCalls: [],
-              provider: 'ollama',
-              model: 'qwen2.5:7b',
-              durationMs: 1,
-            };
-          }
-          return {
-            content: JSON.stringify({ hasContribution: false, findings: [] }),
-            toolCalls: [],
-            provider: 'ollama',
-            model: 'qwen2.5:7b',
-            durationMs: 1,
-          };
-        }
-        return {
-          content: JSON.stringify({ approveFinalization: true, rationale: 'Queen attempted approval' }),
-          toolCalls: [],
-          provider: 'ollama',
-          model: 'qwen2.5:7b',
-          durationMs: 1,
-        };
-      },
-    });
-
-    assert.strictEqual(result.finalized, false, 'Reintroduced critical defect must block finalization');
-    assert.ok(result.blockingReason?.includes('REINTRODUCED'), `Expected REINTRODUCED in ${result.blockingReason}`);
-    assert.ok(result.structuredFindings?.some((f) => f.id === 'FND-1-1' && f.status === 'REINTRODUCED'));
-  });
-
+  // Verifies UPSERT_ITEM preservation, stale hash rejection, safe rebase, and overlap/missing/deletion guards
   it('Phase 3: Transactional incremental patching preserves untouched sections and enforces stale hash, overlap, duplicate, and deletion guards', () => {
     const base = [
       '## Database Design',
@@ -504,6 +299,7 @@ describe('Phases 1-3: Explicit 7B Routing, Grounded Multi-Finding Review & Incre
     assert.strictEqual(destructive.mergedContent, snap.rawContent, 'Failed patch must retain exact base content');
   });
 
+  // Verifies 14B num_ctx capping, patch tag preservation during sanitization, and swap-pressure eviction
   it('Phase 4: Caps compact patch num_ctx <= 8192 for 14B, preserves patch tags without header truncation, and evicts idle models under high swap', async () => {
     // 1. Compact incremental revision budget keeps 14B at <= 8192 context (preventing 12GB -c 16384 bloat)
     const compactEnv = computeHardwareInferenceEnvelope({
@@ -553,7 +349,8 @@ describe('Phases 1-3: Explicit 7B Routing, Grounded Multi-Finding Review & Incre
     assert.deepStrictEqual(swapEvict.evictedModels, ['qwen2.5:3b']);
   });
 
-  it('Phase 5: Rejects false-positive defects, skips duplicate inflow Q&A, strips contradictory middleware line, and renders live merged markdown preview', async () => {
+  // Verifies contradictory middleware repair and live inline preview rendering for partial/malformed patch streams
+  it('Phase 5: Strips contradictory middleware line deterministically and renders live merged markdown preview', () => {
     const sampleBackendSpec = [
       '# Backend Specification',
       '### Database Design',
@@ -573,59 +370,7 @@ describe('Phases 1-3: Explicit 7B Routing, Grounded Multi-Finding Review & Incre
       '- Admin user: `{ username: "admin", email: "admin@example.com", password: "hashed_admin_password" }`',
     ].join('\n');
 
-    // 1. False-positive verifier rejects bogus password/seed/nested-route complaints
-    const fakeUnhashedUser = verifyFindingAgainstDraft({
-      issue: 'Password field in the User model is not hashed properly.',
-      proposedFix: 'Hash the password with bcrypt before storing.',
-      targetSection: 'Database Design',
-      requirementRef: 'SEC-INV-01',
-      draftContent: sampleBackendSpec,
-    });
-    assert.strictEqual(fakeUnhashedUser.verified, false);
-
-    const fakeSeedPlaintext = verifyFindingAgainstDraft({
-      issue: 'The password for the admin user in seed data is stored in plain text.',
-      proposedFix: 'Use a hashed password placeholder in seed data.',
-      targetSection: 'Seed Data',
-      requirementRef: 'SEC-INV-02',
-      draftContent: sampleBackendSpec,
-    });
-    assert.strictEqual(fakeSeedPlaintext.verified, false);
-
-    const fakeRedundantPut = verifyFindingAgainstDraft({
-      issue: 'Missing endpoint for moving a card between columns.',
-      proposedFix: 'Add a PUT /api/cards/:id/column/:columnId endpoint to move a card.',
-      targetSection: 'API Endpoints',
-      requirementRef: 'FR-003',
-      draftContent: sampleBackendSpec,
-      upstreamArtifacts: {
-        'requirements.md': 'FR-003: Users can move cards between columns and persist positions.',
-      },
-    });
-    assert.strictEqual(fakeRedundantPut.verified, false);
-
-    const fakeRedundantPost = verifyFindingAgainstDraft({
-      issue: 'Missing endpoint for adding a card to a specific column.',
-      proposedFix: 'Add a POST /api/cards/:id/column/:columnId endpoint.',
-      targetSection: 'API Endpoints',
-      requirementRef: 'FR-002',
-      draftContent: sampleBackendSpec,
-      upstreamArtifacts: {
-        'requirements.md': 'FR-002: Users can create a card inside any column.',
-      },
-    });
-    assert.strictEqual(fakeRedundantPost.verified, false);
-
-    const genuineMissingEndpoint = verifyFindingAgainstDraft({
-      issue: 'Missing endpoint for invalidating active user sessions.',
-      proposedFix: 'Add a POST /api/auth/logout endpoint.',
-      targetSection: 'API Endpoints',
-      requirementRef: 'FR-004',
-      draftContent: sampleBackendSpec,
-    });
-    assert.strictEqual(genuineMissingEndpoint.verified, true);
-
-    // 2. Deterministic System repair removes contradictory "No middleware required..." line
+    // 1. Deterministic System repair removes contradictory "No middleware required..." line
     const repaired = attemptDeterministicDocumentRepair({
       stageName: 'System',
       candidateContent: sampleBackendSpec,
@@ -635,59 +380,7 @@ describe('Phases 1-3: Explicit 7B Routing, Grounded Multi-Finding Review & Incre
     assert.ok(!repaired.content.includes('No middleware required for this project.'));
     assert.ok(repaired.content.includes('**AuthMiddleware**'));
 
-    // 3. Inflow hash deduplicates repeated Q&A on resume, but runs if inflow changes
-    const { cid, run } = await seedConv('inflow-dedup');
-    let llmTurns = 0;
-    const stubInference: NonNullable<Parameters<typeof runInflowAuditAndDiscussion>[0]['inferenceTurnFn']> = async () => {
-      llmTurns += 1;
-      return {
-        content: 'JWT and PostgreSQL schema verified across User/Card entities; no blockers found.',
-        toolCalls: [],
-        provider: 'mock',
-        model: 'qwen2.5:7b',
-        durationMs: 1,
-      };
-    };
-    const baseInflow = {
-      'requirements.md': 'FR-001 JWT authentication, PostgreSQL persistence, RBAC permissions, and security audit requirements. '.repeat(6),
-      'architecture.md': 'Next.js API routes with Prisma ORM, PostgreSQL database, JWT auth middleware, and Kanban state persistence. '.repeat(6),
-    };
-    const firstInflow = await runInflowAuditAndDiscussion({
-      conversationId: cid,
-      pipelineRunId: run.id,
-      stageName: 'System',
-      inflowArtifacts: baseInflow,
-      inferenceTurnFn: stubInference,
-    });
-    assert.ok(firstInflow && !('skipped' in firstInflow && firstInflow.skipped));
-    const turnsAfterFirst = llmTurns;
-    assert.ok(turnsAfterFirst > 0);
-
-    const secondInflow = await runInflowAuditAndDiscussion({
-      conversationId: cid,
-      pipelineRunId: run.id,
-      stageName: 'System',
-      inflowArtifacts: baseInflow,
-      inferenceTurnFn: stubInference,
-    });
-    assert.ok(secondInflow && 'skipped' in secondInflow && secondInflow.skipped);
-    assert.strictEqual('reason' in secondInflow ? secondInflow.reason : undefined, 'INFLOW_ALREADY_AUDITED');
-    assert.strictEqual(llmTurns, turnsAfterFirst, 'Duplicate inflow Q&A must not re-run LLM turns');
-
-    const updatedInflowRes = await runInflowAuditAndDiscussion({
-      conversationId: cid,
-      pipelineRunId: run.id,
-      stageName: 'System',
-      inflowArtifacts: {
-        ...baseInflow,
-        'architecture.md': `${baseInflow['architecture.md']}\nAdded WebSocket sync requirement.`,
-      },
-      inferenceTurnFn: stubInference,
-    });
-    assert.ok(updatedInflowRes && !('skipped' in updatedInflowRes && updatedInflowRes.skipped));
-    assert.ok(llmTurns > turnsAfterFirst, 'Changed inflow must trigger a fresh Q&A discussion');
-
-    // 4. Live streaming preview renders merged edits inside main markdown without raw <<< tags
+    // 2. Live streaming preview renders merged edits inside main markdown without raw <<< tags
     const partialStream = [
       '<<<UPSERT_ITEM section="API Endpoints" key="POST /api/auth/logout">>>',
       '- `POST /api/auth/logout` — Revoke refresh token',
@@ -737,6 +430,7 @@ describe('Phases 1-3: Explicit 7B Routing, Grounded Multi-Finding Review & Incre
     assert.strictEqual(parsedSingleGt.operations.length, 2, 'parsePatchResponse must parse both single-> and >>> patch blocks');
   });
 
+  // Verifies SEARCH/REPLACE matching, whitespace normalization, drop rejection, and live inline streaming
   it('Phase 6: Applies direct in-place SEARCH/REPLACE edits leaving untouched blocks intact, enforces guards, and streams live inline', () => {
     const baseMain = [
       '### Section One',
@@ -858,6 +552,7 @@ describe('Phases 1-3: Explicit 7B Routing, Grounded Multi-Finding Review & Incre
     assert.ok(livePreview.includes('zzz'), 'Untouched bottom lines must stay visible');
   });
 
+  // Verifies residency lifecycle events (unloading/unloaded/loading/loaded) and incremental baseline patch gating
   it('Phase 7: Emits live model unloading, unloaded, loading, and loaded residency lifecycle events', async () => {
     const events: ModelResidencyLifecycleEvent[] = [];
     const unsubscribe = subscribeModelResidencyEvents((evt) => {
@@ -935,50 +630,7 @@ describe('Phases 1-3: Explicit 7B Routing, Grounded Multi-Finding Review & Incre
     assert.strictEqual(isValidBaselineDraft('### Database Design\n\n**User**'), true);
   });
 
-  it('Phase 8: Aborting/deleting a project immediately cancels active reviewDraftArtifactBeforeFinalization and signals Ollama', async () => {
-    const { cid, run } = await seedConv('abort-delete');
-    const controller = new AbortController();
-    pipelineAbortControllers.set(cid, controller);
-    let sawAbortedSignal = false;
-
-    const reviewPromise = reviewDraftArtifactBeforeFinalization({
-      conversationId: cid,
-      pipelineRunId: run.id,
-      stageName: 'System',
-      artifactName: 'backend_spec.md',
-      draftContent: '### Database Design\n\n**User**\n- id: UUID',
-      upstreamArtifacts: {
-        'requirements.md': 'FR-001: Users authenticate securely.',
-      },
-      importanceLevel: 'LEVEL_3_COLLECTIVE',
-      recommendedAgents: ['Security'],
-      originalObjective: 'Build backend',
-      signal: controller.signal,
-      inferenceTurnFn: async (_msgs, opts) => {
-        // Trigger abort during the active specialist turn (simulating project DELETE)
-        setTimeout(() => {
-          void abortPipelineExecution(cid);
-        }, 15);
-        await new Promise((resolve) => setTimeout(resolve, 40));
-        if (opts?.signal?.aborted) {
-          sawAbortedSignal = true;
-          throw new Error('aborted by signal');
-        }
-        return {
-          content: JSON.stringify({ hasContribution: false, findings: [] }),
-          toolCalls: [],
-          provider: 'mock',
-          model: 'qwen2.5:7b',
-          durationMs: 1,
-        };
-      },
-    });
-
-    await assert.rejects(reviewPromise, /abort/i);
-    assert.strictEqual(sawAbortedSignal, true, 'reviewDraftArtifactBeforeFinalization must forward AbortSignal to inference calls');
-    abortedBeforeRegistration.delete(cid);
-  });
-
+  // Verifies leases owned by dead process boot IDs are reclaimed immediately while active leases stay locked
   it('Phase 9: Reclaims dead-process leases immediately so restarts never stall active pipelines', async () => {
     const { cid } = await seedConv('dead-lease-reclaim');
     const futureExpiry = new Date(Date.now() + 600_000);
@@ -1007,6 +659,7 @@ describe('Phases 1-3: Explicit 7B Routing, Grounded Multi-Finding Review & Incre
     assert.strictEqual(forceReclaimed.acquired, true);
   });
 
+  // Verifies markdown streaming preserves headings around internal fenced trees while code files extract clean fences
   it('Phase 10: Streams full markdown files including sections before and after internal fenced trees while unwrapping code fences', () => {
     const archStream = [
       '### Tech Stack',
@@ -1059,7 +712,8 @@ describe('Phases 1-3: Explicit 7B Routing, Grounded Multi-Finding Review & Incre
     );
   });
 
-  it('Phase 11: Rejects no-op SEARCH/REPLACE patches, batches multi-section directives, verifies delta coverage, and fixes grounding without muting real alarms', () => {
+  // Verifies EMPTY_PATCH rejection, coupled section batching, and missed directive detection
+  it('Phase 11: Rejects no-op SEARCH/REPLACE patches, batches multi-section directives, and verifies delta coverage', () => {
     const specDraft = [
       '### Database Design',
       '**User**',
@@ -1152,108 +806,10 @@ describe('Phases 1-3: Explicit 7B Routing, Grounded Multi-Finding Review & Incre
     });
     assert.ok(missed.some((m) => m.includes('/api/search')), 'Must flag missing /api/search');
     assert.ok(missed.some((m) => m.includes('password')), 'Must flag untouched User.password');
-
-    // 4. Pattern 2 must NOT auto-resolve validation/authz findings just because /api/cart exists
-    const cartValidationDet = detectDeterministicFindingViolation({
-      finding: {
-        id: 'FND-1-6',
-        severity: 'CRITICAL',
-        targetSection: 'API Endpoints',
-        requirementRef: 'FR-002',
-        validatedSource: 'requirements.md',
-        issue: 'Cart endpoint does not validate product existence.',
-        proposedFix: 'Add validation for product existence in POST /api/cart.',
-        evidence: '',
-        reportedBy: ['Reviewer'],
-        status: 'OPEN',
-        firstCycle: 1,
-      },
-      draftContent: specDraft,
-    });
-    assert.strictEqual(
-      cartValidationDet.deterministicChecked && !cartValidationDet.stillViolated,
-      false,
-      'Must never silently resolve validation defects just because POST /api/cart is present'
-    );
-
-    // Pure missing endpoint DOES auto-resolve once added
-    const searchDetMissing = detectDeterministicFindingViolation({
-      finding: {
-        id: 'FND-1-12',
-        severity: 'CRITICAL',
-        targetSection: 'API Endpoints',
-        requirementRef: 'FR-005',
-        validatedSource: 'requirements.md',
-        issue: 'Missing search endpoint in API.',
-        proposedFix: 'Add GET /api/search endpoint.',
-        evidence: '',
-        reportedBy: ['Coder'],
-        status: 'OPEN',
-        firstCycle: 1,
-      },
-      draftContent: specDraft,
-    });
-    assert.strictEqual(searchDetMissing.stillViolated, true);
-
-    const searchDetPresent = detectDeterministicFindingViolation({
-      finding: {
-        id: 'FND-1-12',
-        severity: 'CRITICAL',
-        targetSection: 'API Endpoints',
-        requirementRef: 'FR-005',
-        validatedSource: 'requirements.md',
-        issue: 'Missing search endpoint in API.',
-        proposedFix: 'Add GET /api/search endpoint.',
-        evidence: '',
-        reportedBy: ['Coder'],
-        status: 'OPEN',
-        firstCycle: 1,
-      },
-      draftContent: `${specDraft}\n\n**GET /api/search**\n- Query Params: { q: String }`,
-    });
-    assert.strictEqual(searchDetPresent.deterministicChecked, true);
-    assert.strictEqual(searchDetPresent.stillViolated, false);
-
-    // 5. verifyFindingAgainstDraft rejects seed/public-login noise while preserving real defects
-    const seedNoise = verifyFindingAgainstDraft({
-      issue: 'Sensitive data exposed in seed data.',
-      proposedFix: 'Hash passwords and remove sensitive data from seed data.',
-      targetSection: 'API Endpoints',
-      requirementRef: 'SEC-INV-02',
-      draftContent: specDraft,
-    });
-    assert.strictEqual(seedNoise.verified, false, 'Already-hashed seed password noise must be rejected');
-
-    const invertedAuthNoise = verifyFindingAgainstDraft({
-      issue: 'User authentication endpoints are not secured.',
-      proposedFix: 'Ensure auth endpoints require authentication.',
-      targetSection: 'API Endpoints',
-      requirementRef: 'FR-001',
-      draftContent: specDraft,
-    });
-    assert.strictEqual(invertedAuthNoise.verified, false, 'Public login/register requiring prior auth must be rejected');
-
-    const realUnhashedPw = verifyFindingAgainstDraft({
-      issue: 'Password field in User table is not hashed.',
-      proposedFix: 'Hash password using bcrypt before storage.',
-      targetSection: 'Database Design',
-      requirementRef: 'SEC-INV-01',
-      draftContent: specDraft,
-    });
-    assert.strictEqual(realUnhashedPw.verified, true, 'Real unhashed User.password defect must NEVER be silenced');
-
-    const realAdminRole = verifyFindingAgainstDraft({
-      issue: 'Admin endpoints lack role validation.',
-      proposedFix: 'Require admin role on /api/admin/products.',
-      targetSection: 'API Endpoints',
-      requirementRef: 'FR-004',
-      draftContent: specDraft,
-    });
-    assert.strictEqual(realAdminRole.verified, true, 'Real missing admin role defect must NEVER be silenced');
   });
 
-  it('Phase 12: Deduplicates identical repeated SEARCH/REPLACE hunks, rejects conflicting edits, blocks requirement-contradicting findings, and routes spec-defined implementation claims downstream', async () => {
-    const { cid, run } = await seedConv('phase12-dup-and-scope');
+  // Verifies identical hunk deduplication, conflicting hunk rejection, and validation gap flagging
+  it('Phase 12: Deduplicates identical repeated SEARCH/REPLACE hunks, rejects conflicting edits, and catches missed directives', () => {
     const baseSpec = [
       '### Database Design',
       '**User**',
@@ -1330,98 +886,16 @@ describe('Phases 1-3: Explicit 7B Routing, Grounded Multi-Finding Review & Incre
     assert.strictEqual(conflictingRes.applied, false);
     assert.strictEqual(conflictingRes.conflicts[0].code, 'OVERLAPPING_TARGET');
 
-    // 3. Requirement-contradicting findings rejected against requirements.md
-    const reqMd = [
-      '### Functional Requirements',
-      '1. **FR-001 | User Browses Products**',
-      '   - User can browse products anonymously.',
-      '2. **FR-002 | User Adds Item to Cart**',
-      '   - Authenticated users can add items to the cart.',
-    ].join('\n');
-
-    const blanketAuthErr = verifyFindingAgainstDraft({
-      issue: 'API endpoints should not be publicly accessible.',
-      proposedFix: 'Ensure all API endpoints require authentication.',
-      targetSection: 'API Endpoints',
-      requirementRef: 'SEC-INV-02',
-      draftContent: baseSpec,
-      upstreamArtifacts: { 'requirements.md': reqMd },
-    });
-    assert.strictEqual(blanketAuthErr.verified, false, 'Must reject blanket auth demand contradicting anonymous browsing');
-
-    const unauthCartErr = verifyFindingAgainstDraft({
-      issue: 'Missing endpoint to add items to cart without authentication.',
-      proposedFix: 'Add POST /api/cart endpoint without auth.',
-      targetSection: 'API Endpoints',
-      requirementRef: 'FR-002',
-      draftContent: baseSpec,
-      upstreamArtifacts: { 'requirements.md': reqMd },
-    });
-    assert.strictEqual(unauthCartErr.verified, false, 'Must reject unauthenticated POST /api/cart contradicting FR-002');
-
-    // 4. findMissedDirectiveTargets catches Stripe validation gap ("No validation for Stripe API calls")
+    // 3. findMissedDirectiveTargets catches Stripe validation gap ("No validation for Stripe API calls")
     const stripeMissed = findMissedDirectiveTargets({
       baseContent: baseSpec,
       mergedContent: dupApplied.mergedContent,
       directives: '- [FND-1-10] [API Endpoints] (ref: FR-006): No validation for Stripe API calls. -> Fix: Add validation and error handling for Stripe API responses.',
     });
     assert.ok(stripeMissed.some((m) => /validation/i.test(m)), 'Must flag missed Stripe validation directive');
-
-    // 5. Already-defined AuthMiddleware "is not implemented" on System routes to DOWNSTREAM_HANDOFF -> Coder
-    const systemReview = await reviewDraftArtifactBeforeFinalization({
-      conversationId: cid,
-      pipelineRunId: run.id,
-      stageName: 'System',
-      artifactName: 'backend_spec.md',
-      draftContent: baseSpec,
-      upstreamArtifacts: { 'requirements.md': reqMd },
-      importanceLevel: 'LEVEL_3_COLLECTIVE',
-      recommendedAgents: ['Security'],
-      originalObjective: 'E-commerce storefront',
-      maxRevisionCycles: 1,
-      inferenceTurnFn: async (_msgs, ctx) => {
-        if (ctx?.agentName === 'Security') {
-          return {
-            content: JSON.stringify({
-              hasContribution: true,
-              findings: [
-                {
-                  severity: 'CRITICAL',
-                  targetSection: 'Middleware',
-                  requirementRef: 'SEC-INV-04',
-                  issue: 'AuthMiddleware is not implemented.',
-                  proposedFix: 'Implement AuthMiddleware to validate JWT tokens.',
-                  evidence: 'Middleware section defines AuthMiddleware.',
-                },
-              ],
-            }),
-            toolCalls: [],
-            provider: 'ollama',
-            model: 'qwen2.5:7b',
-            durationMs: 10,
-          };
-        }
-        return {
-          content: JSON.stringify({
-            approveFinalization: true,
-            rationale: 'Middleware already specified in backend_spec.md; implementation handed off to Coder.',
-            revisionDirectives: '',
-            unresolvedConcerns: [],
-          }),
-          toolCalls: [],
-          provider: 'ollama',
-          model: 'qwen2.5:7b',
-          durationMs: 10,
-        };
-      },
-    });
-    assert.strictEqual(
-      systemReview.finalized,
-      true,
-      'Spec-defined AuthMiddleware implementation request must hand off downstream without blocking backend_spec.md'
-    );
   });
 
+  // Verifies unattributed tier-routed turns use the 7B tier floor and residency events retain conversationId
   it('Phase 13: Never falls back to 12B for unattributed calls when tier routing is enabled and scopes residency events by conversationId', async () => {
     const requestedModels: string[] = [];
     const seenEvents: ModelResidencyLifecycleEvent[] = [];
@@ -1491,157 +965,5 @@ describe('Phases 1-3: Explicit 7B Routing, Grounded Multi-Finding Review & Incre
       unsub();
       resetModelRuntimeForTests();
     }
-  });
-
-  it('Phase 14: Queen enforces strict role and stage-scope boundaries and caps final-cycle soft parse noise across stages', async () => {
-    const convId = `phase14-scope-${Date.now()}`;
-    createdConvIds.push(convId);
-
-    await prisma.conversation.create({
-      data: {
-        id: convId,
-        title: 'Phase 14 Queen Scope Cap Test',
-        status: 'Active',
-        currentStage: 'Architect',
-        originalPrompt: 'Build a reseller module with auth.',
-      },
-    });
-    const run = await prisma.pipelineRun.create({
-      data: {
-        conversationId: convId,
-        state: 'RUNNING',
-        currentStage: 'Architect',
-      },
-    });
-
-    const archDraft = [
-      '### Tech Stack',
-      '- **Frontend**: React',
-      '- **Frontend Entry Point**: index.html',
-      '- **Backend**: Express',
-      '- **Backend Entry Point**: server.js',
-      '- **Database**: PostgreSQL',
-      '- **ORM**: Prisma',
-      '- **Authentication**: JWT',
-      '- **Build Tool**: Webpack',
-      '- **Additional**: None',
-      '### Project Folder Structure',
-      'project-root/',
-      '├── index.html',
-      '└── server.js',
-      '### Project Files',
-      '- index.html',
-      '- server.js',
-      '### Modules',
-      '**Frontend Application**',
-      '- Responsibility: Renders UI',
-      '- Owned Files: index.html',
-      '- Depends On: None',
-      '- Supports Features: FR-001',
-      '**Backend Application**',
-      '- Responsibility: Serves API',
-      '- Owned Files: server.js',
-      '- Depends On: None',
-      '- Supports Features: FR-001',
-      '### Conventions',
-      '- **File Naming**: camelCase',
-      '- **Import Style**: ES6',
-    ].join('\n');
-
-    let queenCalls = 0;
-    const reviewRes = await reviewDraftArtifactBeforeFinalization({
-      conversationId: convId,
-      pipelineRunId: run.id,
-      stageName: 'Architect',
-      artifactName: 'architecture.md',
-      draftContent: archDraft,
-      upstreamArtifacts: {
-        'requirements.md': '### Functional Requirements\n- FR-001: User registration and roles',
-      },
-      importanceLevel: 'LEVEL_3_COLLECTIVE',
-      recommendedAgents: ['Designer', 'System', 'Reviewer'],
-      originalObjective: 'Build a reseller module with auth.',
-      maxRevisionCycles: 1,
-      inferenceTurnFn: async (_msgs, opts) => {
-        if (opts?.agentName === 'Designer') {
-          // Out-of-role objection (Designer complaining about Prisma SQL & backend routes)
-          return {
-            content: JSON.stringify({
-              hasContribution: true,
-              findings: [
-                {
-                  severity: 'CRITICAL',
-                  targetSection: 'Modules',
-                  requirementRef: 'FR-001',
-                  issue: 'Missing prisma database schema columns and /api/roles route contract in backend endpoint',
-                  proposedFix: 'Add prisma table columns and Additional Routes',
-                  evidence: 'Backend Application',
-                },
-              ],
-            }),
-            model: 'test-7b',
-            provider: 'ollama',
-            toolCalls: [],
-            durationMs: 5,
-          };
-        }
-        if (opts?.agentName === 'System') {
-          // Out-of-stage objection targeting Architect even with [Modules] tag
-          return {
-            content: JSON.stringify({
-              hasContribution: true,
-              findings: [
-                {
-                  severity: 'CRITICAL',
-                  targetSection: 'Modules',
-                  requirementRef: 'FR-001',
-                  issue: 'Missing API endpoint /api/roles CRUD operations in Backend Application',
-                  proposedFix: 'Add Additional Routes',
-                  evidence: 'Backend Application',
-                },
-              ],
-            }),
-            model: 'test-7b',
-            provider: 'ollama',
-            toolCalls: [],
-            durationMs: 5,
-          };
-        }
-        if (opts?.agentName === 'Reviewer') {
-          // Simulate Reviewer malformed JSON on final cycle when zero valid criticals exist
-          return {
-            content: 'NOT_VALID_JSON{{{',
-            model: 'test-7b',
-            provider: 'ollama',
-            toolCalls: [],
-            durationMs: 5,
-          };
-        }
-        queenCalls++;
-        return {
-          content: JSON.stringify({
-            approveFinalization: false,
-            rationale: 'Checking cycle cap',
-            revisionDirectives: '',
-            unresolvedConcerns: [],
-          }),
-          model: 'test-7b',
-          provider: 'ollama',
-          toolCalls: [],
-          durationMs: 5,
-        };
-      },
-    });
-
-    assert.strictEqual(queenCalls, 1);
-    assert.strictEqual(
-      reviewRes.finalized,
-      true,
-      'Out-of-role / downstream findings + non-blocking final-cycle parse warning should be capped and approved by Queen'
-    );
-    assert.ok(
-      reviewRes.rejectedFindings?.some((r) => r.reason.includes('QUEEN_ROLE_BOUNDARY')),
-      'Out-of-role Designer finding must be blocked under QUEEN_ROLE_BOUNDARY'
-    );
   });
 });

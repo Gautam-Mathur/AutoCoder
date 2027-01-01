@@ -1,3 +1,11 @@
+/**
+ * @fileoverview Shared types, stage artifact mappings, JSON/markdown parsers, and
+ * file-path helpers used across the Workspace UI components.
+ */
+
+/**
+ * Tree node representation used by `CodeExplorerTab` to render nested directories and files.
+ */
 export interface FileNode {
   name: string;
   path: string;
@@ -5,6 +13,9 @@ export interface FileNode {
   children?: FileNode[];
 }
 
+/**
+ * Tracks multi-file implementation progress during the Coder stage.
+ */
 export interface CoderFileProgress {
   currentFile?: string;
   fileIndex?: number;
@@ -13,6 +24,9 @@ export interface CoderFileProgress {
   completedFiles?: string[];
 }
 
+/**
+ * Represents an individual tool invocation surfaced in the Workspace inflow banner and file tree.
+ */
 export interface InflowToolActivity {
   toolName: string;
   targetPath?: string;
@@ -21,6 +35,9 @@ export interface InflowToolActivity {
   durationMs?: number;
 }
 
+/**
+ * Tracks Ollama model RAM residency transitions emitted over SSE (`MODEL_RESIDENCY_EVENT`).
+ */
 export interface ModelResidencyStatus {
   phase: 'unloading' | 'unloaded' | 'evict_failed' | 'loading' | 'loaded';
   model: string;
@@ -33,6 +50,10 @@ export interface ModelResidencyStatus {
 
 export { extractLiveStreamingCode } from '@/lib/agents/ruflo/contracts/incremental-patcher-core';
 
+/**
+ * Converts a flat list of POSIX relative file paths into a sorted hierarchical `FileNode` tree
+ * (directories sorted before files, alphabetically within each group).
+ */
 export const buildFileTree = (fileList: string[]): FileNode => {
   const root: FileNode = { name: 'Root', path: '', isDirectory: true, children: [] };
 
@@ -73,6 +94,10 @@ export const buildFileTree = (fileList: string[]): FileNode => {
   return root;
 };
 
+/**
+ * Extracts Architect module definitions from a markdown `### Modules` section when
+ * structured JSON is unavailable.
+ */
 export function parseModulesFromMarkdown(markdown: string): any[] {
   if (!markdown) return [];
   const modules: any[] = [];
@@ -114,6 +139,7 @@ export function parseModulesFromMarkdown(markdown: string): any[] {
   return modules;
 }
 
+/** Primary VFS artifact filename produced by each of the 11 pipeline stages. */
 export const STAGE_OUTPUT_FILES: Record<string, string> = {
   Queen: 'plan.md',
   Planner: 'requirements.md',
@@ -128,10 +154,12 @@ export const STAGE_OUTPUT_FILES: Record<string, string> = {
   Reviewer: 'review_report.md',
 };
 
+/** Reverse lookup mapping a stage artifact filename back to its authoring agent name. */
 export const STAGE_FILE_TO_AGENT: Record<string, string> = Object.fromEntries(
   Object.entries(STAGE_OUTPUT_FILES).map(([agent, file]) => [file, agent])
 );
 
+/** Default upstream artifact filenames highlighted as INFLOW while each stage runs. */
 export const STAGE_INFLOW_FILES: Record<string, string[]> = {
   Queen: [],
   Planner: ['plan.md'],
@@ -146,6 +174,9 @@ export const STAGE_INFLOW_FILES: Record<string, string[]> = {
   Reviewer: ['blueprint.md', 'architecture.md'],
 };
 
+/**
+ * Safely parses a JSON string (or passes through an existing object), returning `null` on failure.
+ */
 export function safeParseJson(val: any) {
   if (!val) return null;
   if (typeof val === 'object') return val;
@@ -156,6 +187,10 @@ export function safeParseJson(val: any) {
   }
 }
 
+/**
+ * Unwraps nested `outflow`, `validatedJson`, or embedded fenced JSON blocks from a
+ * raw stage output payload into a unified object for metrics extraction.
+ */
 export function unwrapStageData(raw: any): any {
   if (!raw) return null;
   let data = raw;
@@ -188,6 +223,10 @@ export function unwrapStageData(raw: any): any {
   return data;
 }
 
+/**
+ * Computes concise human-readable `inflow` and `outflow` metric summaries for a pipeline
+ * stage card in the 11-Agent Inflow/Outflow view.
+ */
 export function extractStageMetrics(stage: string, rawData: any, promptText: string, allFiles: string[] = []) {
   if (!rawData) return null;
   const data = unwrapStageData(rawData);
@@ -322,6 +361,9 @@ export function extractStageMetrics(stage: string, rawData: any, promptText: str
   }
 }
 
+/**
+ * Extracts the terminal filename from a string path or `{ path | file }` descriptor object.
+ */
 export function getFileBasename(f: any): string {
   if (!f) return '';
   if (typeof f === 'string') return f.split('/').pop() || '';
@@ -332,6 +374,9 @@ export function getFileBasename(f: any): string {
   return String(f);
 }
 
+/**
+ * Normalizes a string or `{ path | file }` object into a string file path.
+ */
 export function normalizeFilePath(f: any): string {
   if (!f) return '';
   if (typeof f === 'string') return f;
@@ -342,6 +387,9 @@ export function normalizeFilePath(f: any): string {
   return String(f);
 }
 
+/**
+ * Maps a file path extension to the corresponding Monaco Editor language identifier.
+ */
 export function getEditorLanguage(filepath: any): string {
   const pathStr = typeof filepath === 'string' ? filepath : normalizeFilePath(filepath);
   if (!pathStr) return 'plaintext';

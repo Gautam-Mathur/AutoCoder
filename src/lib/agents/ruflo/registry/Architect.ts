@@ -1,8 +1,21 @@
+/**
+ * @module registry/Architect
+ * Agent definition for the Architect stage (Stage 3), responsible for
+ * translating `plan.md` and `requirements.md` into `architecture.md` with
+ * explicit tech stack, file inventory, module ownership, and conventions.
+ */
+
+/** Canonical stage/agent name identifier. */
 export const name = "Architect";
+
+/** Low sampling temperature for deterministic architectural layout decisions. */
 export const temperature = 0.2;
+
+/** Maximum output token budget for `architecture.md` generation. */
 export const maxTokens = 2048;
 
 // RAID+ Stage Charter (14B Balanced Autonomy): Produces architecture.md with exact structural machine blocks.
+/** System prompt defining the Architect agent's role and machine-validated `architecture.md` schema. */
 export const systemPrompt = `You are the Architect Agent acting as systems architect. Translate accepted plan.md and requirements.md into a cohesive, minimum-necessary system architecture (architecture.md).
 
 Core Responsibilities:

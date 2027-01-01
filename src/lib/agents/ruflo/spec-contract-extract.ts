@@ -1,3 +1,9 @@
+/**
+ * @fileoverview Deterministic contract extractor that parses Markdown specification
+ * documents (`plan.md`, `requirements.md`, `architecture.md`, `backend_spec.md`,
+ * `ui_spec.md`, `schema.prisma`) into a canonical, SHA-256-hashed `ProjectContract`.
+ */
+
 import crypto from 'crypto';
 import type {
   ProjectContract,
@@ -8,6 +14,10 @@ import type {
 } from './contracts';
 import { classifyAuthenticationScope } from './auth-scoping';
 
+/**
+ * Extracts the root npm package name (preserving `@scope/pkg` for scoped packages)
+ * from an import specifier string.
+ */
 export function getPackageRoot(specifier: string): string {
   const clean = specifier.trim().replace(/[*`'"]/g, '');
   if (!clean) return '';
@@ -18,6 +28,9 @@ export function getPackageRoot(specifier: string): string {
   return clean.split('/')[0];
 }
 
+/**
+ * Checks whether a specification text explicitly declares that no authentication is used.
+ */
 export function detectExplicitNoAuth(text: string): boolean {
   return [
     /(?:\*\*)?authentication(?:\*\*)?\s*:\s*(?:\*\*)?none\b/i,
@@ -31,6 +44,10 @@ export function detectExplicitNoAuth(text: string): boolean {
   ].some((pattern) => pattern.test(text));
 }
 
+/**
+ * Detects positive authentication requirements after stripping negated auth clauses
+ * (e.g., "does not require login").
+ */
 export function detectExplicitAuthRequired(text: string): boolean {
   // Strip negated auth clauses before scanning for positive auth keywords
   const stripped = text.replace(
@@ -61,6 +78,10 @@ export function detectExplicitAuthRequired(text: string): boolean {
   return patterns.some((pattern) => pattern.test(stripped));
 }
 
+/**
+ * Adds implicit runtime/framework packages (`react`, `vite`, `prisma`, `express`)
+ * required by the detected framework, ORM, and backend boundaries.
+ */
 export function inferFrameworkDependencies(
   contract: Partial<ProjectContract> & {
     framework?: string;

@@ -1,3 +1,9 @@
+/**
+ * @fileoverview Integration tests for Workstream 2 persistent SSD-backed agent memory storage.
+ * Verifies versioned SSD persistence and restart recovery, the 5 canonical `memory_*` tools,
+ * authority-level write permissions and VFS-mutation staleness, selective context injection,
+ * and inverted `token-index.json` search with automatic Security/Reviewer finding extraction.
+ */
 import { after, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
@@ -28,9 +34,13 @@ import {
   writeMemoryRecord,
 } from '../memory-storage';
 
+// Suite validating SSD memory persistence, toolbox access, permissions, and context integration
 describe('Workstream 2: Persistent SSD-Backed Agent Memory Storage & Access Tools', () => {
   const createdConvIds: string[] = [];
 
+  /**
+   * Creates a Prisma Conversation, PipelineRun, and Architect/Coder StageExecution rows.
+   */
   async function seedProject(suffix: string) {
     const convId = `test-mem-${suffix}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     createdConvIds.push(convId);
@@ -81,6 +91,9 @@ describe('Workstream 2: Persistent SSD-Backed Agent Memory Storage & Access Tool
     };
   }
 
+  /**
+   * Seeds accepted `architecture.md`/`blueprint.md` contracts, `src/webhook.ts`, and an `R-01` requirement.
+   */
   async function seedAuthorizedWorkspace(convId: string, runId: string, archExecId: string, coderExecId: string) {
     const archContent =
       '### Tech Stack\n- Language: TypeScript\n- Backend: Next.js Route Handlers\n- Database: SQLite\n\n' +
@@ -170,6 +183,7 @@ describe('Workstream 2: Persistent SSD-Backed Agent Memory Storage & Access Tool
   // =========================================================================
   // A. SSD MEMORY ARCHITECTURE, VERSIONING & SURVIVAL ACROSS RESTARTS
   // =========================================================================
+  // Verifies deduplicated SSD writes, version history, traversal blocking, and cold restart continuity rehydration
   it('A1-A4: persists versioned SSD storage, deduplicates identical writes, blocks path traversal, and restores across restarts', async () => {
     const { convId, runId, archStageExecId, coderStageExecId } = await seedProject('ssd-arch');
     await seedAuthorizedWorkspace(convId, runId, archStageExecId, coderStageExecId);
@@ -273,6 +287,7 @@ describe('Workstream 2: Persistent SSD-Backed Agent Memory Storage & Access Tool
   // =========================================================================
   // B. 5 CANONICAL MEMORY ACCESS TOOLS VIA executeTool
   // =========================================================================
+  // Verifies all five memory_* toolbox commands and direct memory-storage module APIs
   it('B1-B5: supports memory_list, memory_read, memory_search, memory_grep, and memory_query via runtime toolbox', async () => {
     const { convId, runId, archStageExecId, coderStageExecId } = await seedProject('tools');
     await seedAuthorizedWorkspace(convId, runId, archStageExecId, coderStageExecId);
@@ -331,6 +346,7 @@ describe('Workstream 2: Persistent SSD-Backed Agent Memory Storage & Access Tool
   // =========================================================================
   // C. CONTROLLED WRITING, PERMISSIONS & VFS STALENESS INVALIDATION
   // =========================================================================
+  // Verifies authority-level write guards, Tester/missing-stage ACLs, and VFS mutation staleness tracking
   it('C1-C4: enforces authority permissions, Tester/missing-stage denial, and VFS-mutation stale marking', async () => {
     const { convId, runId, archStageExecId, coderStageExecId } = await seedProject('perms');
     await seedAuthorizedWorkspace(convId, runId, archStageExecId, coderStageExecId);
@@ -413,6 +429,7 @@ describe('Workstream 2: Persistent SSD-Backed Agent Memory Storage & Access Tool
   // =========================================================================
   // D. SELECTIVE CONTEXT INTEGRATION & INVALIDATION
   // =========================================================================
+  // Verifies buildAgentContext injects relevant SSD findings and invalidates cached packs on finding updates
   it('D1-D2: buildAgentContext selectively injects matching fresh SSD findings/knowledge and invalidates cleanly on update', async () => {
     const { convId, runId, archStageExecId, coderStageExecId } = await seedProject('ctx-int');
     await seedAuthorizedWorkspace(convId, runId, archStageExecId, coderStageExecId);
@@ -478,6 +495,7 @@ describe('Workstream 2: Persistent SSD-Backed Agent Memory Storage & Access Tool
     assert.ok(ctx2.userContext.includes('dead-letter table persistence'));
   });
 
+  // Verifies token-index.json persistence across cache clears and Security-only finding extraction
   it('E1: persists inverted token-index.json, recovers across cache clears, and auto-extracts Security/Reviewer findings', async () => {
     const { convId, runId } = await seedProject('e1');
 

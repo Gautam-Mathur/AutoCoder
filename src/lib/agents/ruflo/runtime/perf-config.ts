@@ -1,13 +1,20 @@
+/**
+ * @fileoverview Hardware-aware performance configuration, validation, and host
+ * memory/VRAM envelope calculation for local Ollama inference and worker pooling.
+ * Samples `/proc/meminfo` and Node `os` metrics to prevent swap thrashing.
+ */
+
 import fs from 'fs';
 import os from 'os';
 
+/**
+ * Runtime performance, memory, cache, and concurrency settings for Ruflo execution.
+ */
 export interface PerformanceConfig {
   /** Maximum number of concurrently loaded local model instances (default: 1 for strict baseline; co-residency controlled via maxCoResidentModels). */
   maxLoadedModels: number;
   /** Maximum models permitted co-resident in RAM when combined weights + headroom fit within maxRamBudgetMb (default: 2 so 3B/7B + 14B coexist without swap). */
   maxCoResidentModels: number;
-  /** Route live Meeting Room collaboration/deliberation turns to a single fast lightweight model to eliminate mid-thread swaps (default: true). */
-  fastCollabRoutingEnabled: boolean;
   /** Hard RAM ceiling allocated to AutoCoder + local LLM execution in MB (default: 20480 = 20 GB). */
   maxRamBudgetMb: number;
   /** Integrated GPU VRAM budget in MB (default: 1024 = 1 GB iGPU). */
@@ -56,18 +63,23 @@ export interface PerformanceConfig {
   memoryPressureThreshold: number;
 }
 
+/**
+ * Heuristic physical-core count clamped to [4, 12] to avoid hyperthreading contention in Ollama.
+ */
 const physicalCoresEstimate = Math.max(
   4,
   Math.min(12, Math.floor(os.cpus().length / 2) || os.cpus().length || 8)
 );
 
+/**
+ * Default hardware-aware configuration initialized from environment overrides and host CPU topology.
+ */
 export const DEFAULT_HARDWARE_AWARE_CONFIG: PerformanceConfig = {
   maxLoadedModels: 1,
   maxCoResidentModels: Math.max(
     1,
     Math.min(4, parseInt(process.env.AUTOCODER_MAX_CORESIDENT_MODELS || '2', 10) || 2)
   ),
-  fastCollabRoutingEnabled: process.env.AUTOCODER_FAST_COLLAB !== 'false',
   maxRamBudgetMb: Math.max(
     4096,
     parseInt(process.env.AUTOCODER_MAX_RAM_MB || '20480', 10) || 20480
@@ -150,10 +162,17 @@ export const DEFAULT_HARDWARE_AWARE_CONFIG: PerformanceConfig = {
   ),
 };
 
+/**
+ * Process-wide singleton holder ensuring config survives Next.js hot module reloads.
+ */
 const globalPerf = global as unknown as {
   __autocoderPerfConfig?: PerformanceConfig;
 };
 
+/**
+ * Merges a partial performance configuration onto `base` and validates all numeric bounds,
+ * throwing on out-of-range values.
+ */
 export function validatePerformanceConfig(
   partial: Partial<PerformanceConfig>,
   base: PerformanceConfig = DEFAULT_HARDWARE_AWARE_CONFIG
@@ -198,6 +217,10 @@ export function validatePerformanceConfig(
   return merged;
 }
 
+/**
+ * Returns the active process-wide `PerformanceConfig`, initializing or backfilling missing
+ * fields from `DEFAULT_HARDWARE_AWARE_CONFIG` when needed.
+ */
 export function getPerformanceConfig(): PerformanceConfig {
   const existing = globalPerf.__autocoderPerfConfig;
   if (!existing) {
@@ -208,8 +231,7 @@ export function getPerformanceConfig(): PerformanceConfig {
     existing.ssdCacheMaxMb === undefined ||
     existing.ssdCacheEnabled === undefined ||
     existing.ssdInferenceCacheEnabled === undefined ||
-    existing.maxCoResidentModels === undefined ||
-    existing.fastCollabRoutingEnabled === undefined
+    existing.maxCoResidentModels === undefined
   ) {
     globalPerf.__autocoderPerfConfig = {
       ...DEFAULT_HARDWARE_AWARE_CONFIG,
@@ -219,17 +241,26 @@ export function getPerformanceConfig(): PerformanceConfig {
   return globalPerf.__autocoderPerfConfig!;
 }
 
+/**
+ * Validates and applies a partial update to the active `PerformanceConfig`.
+ */
 export function updatePerformanceConfig(partial: Partial<PerformanceConfig>): PerformanceConfig {
   const validated = validatePerformanceConfig(partial, getPerformanceConfig());
   globalPerf.__autocoderPerfConfig = validated;
   return validated;
 }
 
+/**
+ * Resets the active `PerformanceConfig` back to `DEFAULT_HARDWARE_AWARE_CONFIG`.
+ */
 export function resetPerformanceConfig(): PerformanceConfig {
   globalPerf.__autocoderPerfConfig = { ...DEFAULT_HARDWARE_AWARE_CONFIG };
   return globalPerf.__autocoderPerfConfig;
 }
 
+/**
+ * Computed inference options and memory budget breakdown for a single Ollama request.
+ */
 export interface HardwareInferenceEnvelope {
   numCtx: number;
   numThread: number;
@@ -295,6 +326,7 @@ export function computeHardwareInferenceEnvelope(params: {
     ? 95
     : 50;
 
+  // Align max safe context to 512-token boundaries based on remaining KV headroom
   const maxSafeCtxByRam = Math.max(2048, Math.floor((kvHeadroomMb / mbPer1k) * 1024 / 512) * 512);
   let cappedMaxCtx = Math.min(cfg.maxContextTokens, maxSafeCtxByRam);
   // Measured on this host: 14B @ 16384 ctx expands to ~12GB in Ollama; cap at 8192 (or 6144 under heavy swap)
@@ -341,6 +373,9 @@ export function computeHardwareInferenceEnvelope(params: {
   };
 }
 
+/**
+ * Point-in-time snapshot of host RAM, swap, CPU load, and memory-pressure status.
+ */
 export interface HostResourceSnapshot {
   ramTotalMb: number;
   ramAvailableMb: number;

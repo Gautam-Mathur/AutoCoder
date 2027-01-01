@@ -1,3 +1,9 @@
+/**
+ * @fileoverview Multi-stage deterministic workspace verification runner for Ruflo.
+ * Orchestrates static linting, cross-file TypeScript import/export checks, AST project validation,
+ * semantic validators (dependencies, framework boundaries, Prisma schema, API contracts, DOM contracts),
+ * production build execution, and runtime HTTP/headless-browser smoke tests.
+ */
 import path from 'path';
 import { runLinter, runCrossFileImportCheck } from './linter';
 import { validateGeneratedProject } from './project-validator';
@@ -28,6 +34,9 @@ export type {
 };
 export { computeWorkspaceFingerprint, verifyAndRepairWorkspace };
 
+/**
+ * Infers the project framework from an explicit declaration or VFS file layout heuristics.
+ */
 export function detectProjectFramework(
   files: Record<string, string>,
   declaredFramework?: string
@@ -48,6 +57,11 @@ export function detectProjectFramework(
   return 'STATIC_HTML';
 }
 
+/**
+ * Runs the full multi-layer static, semantic, build, and runtime verification suite
+ * against all project files in the conversation's VFS for a given repair `cycle`.
+ * Never marks `success: true` unless `overallStatus === 'PASS'`.
+ */
 export async function runFullWorkspaceTester(
   conversationId: string,
   cycle: number
@@ -504,6 +518,11 @@ export async function runFullWorkspaceTester(
   };
 }
 
+/**
+ * Executes {@link runFullWorkspaceTester}, persists a `VerificationRun` record in Prisma,
+ * and formats the deterministic `test_report.md` artifact containing Result (`PASS` | `FAIL` | `INCOMPLETE`),
+ * verification levels, semantic validator statuses, failures, and workspace fingerprint.
+ */
 export async function runDeterministicTesterReport(params: {
   conversationId: string;
   pipelineRunId: string;

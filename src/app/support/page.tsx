@@ -1,5 +1,12 @@
 'use client';
 
+/**
+ * @fileoverview Troubleshooting and Support Console page.
+ * Provides a searchable, category-filterable accordion of 50 documented
+ * Autocoder issues and resolutions across Ollama, validation gates, Prisma,
+ * browser execution, and UI telemetry.
+ */
+
 import React, { useState } from 'react';
 import Link from 'next/link';
 import {
@@ -17,6 +24,9 @@ import {
   ChevronUp
 } from 'lucide-react';
 
+/**
+ * Single troubleshooting knowledge-base entry.
+ */
 interface FAQItem {
   id: number;
   category: 'Ollama & SLM' | 'Validation & Gates' | 'Database & Prisma' | 'Browser & Frontend' | 'Autocoder UI & System';
@@ -24,6 +34,9 @@ interface FAQItem {
   solution: string;
 }
 
+/**
+ * Curated list of 50 troubleshooting cases indexed by problem category.
+ */
 const FAQS: FAQItem[] = [
   // 1. Ollama & SLM
   {
@@ -332,13 +345,18 @@ const FAQS: FAQItem[] = [
   }
 ];
 
+/**
+ * Troubleshooting & Support Console page component with search and category filtering.
+ */
 export default function SupportPage() {
   const [searchQuery, setSearchQuery] = useState('');
   const [activeCategory, setActiveCategory] = useState<string>('All');
   const [expandedId, setExpandedId] = useState<number | null>(null);
 
+  /** Available filter pill categories. */
   const categories = ['All', 'Ollama & SLM', 'Validation & Gates', 'Database & Prisma', 'Browser & Frontend', 'Autocoder UI & System'];
 
+  // Filter FAQs by both free-text query and active category pill
   const filteredFaqs = FAQS.filter((faq) => {
     const matchesSearch =
       faq.problem.toLowerCase().includes(searchQuery.toLowerCase()) ||
@@ -347,10 +365,12 @@ export default function SupportPage() {
     return matchesSearch && matchesCategory;
   });
 
+  /** Toggles accordion expansion for the selected FAQ item ID. */
   const toggleExpand = (id: number) => {
     setExpandedId(expandedId === id ? null : id);
   };
 
+  /** Maps a troubleshooting category name to its corresponding Lucide icon component. */
   const getCategoryIcon = (category: string) => {
     switch (category) {
       case 'Ollama & SLM': return Cpu;

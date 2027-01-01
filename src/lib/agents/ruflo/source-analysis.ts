@@ -1,5 +1,14 @@
+/**
+ * @fileoverview Deterministic TypeScript Compiler API AST analyzer that extracts
+ * compact module export records and dependency interface summaries for JS, TS,
+ * HTML, and CSS workspace files.
+ */
+
 import ts from 'typescript';
 
+/**
+ * Classification of an exported symbol parsed from a TypeScript/JavaScript module.
+ */
 export type ExportKind =
   | 'function'
   | 'class'
@@ -10,6 +19,9 @@ export type ExportKind =
   | 're-export'
   | 'unknown';
 
+/**
+ * Structured representation of a single top-level export or re-export declaration.
+ */
 export interface ExportRecord {
   exportedName: string;
   localName?: string;
@@ -20,6 +32,9 @@ export interface ExportRecord {
   sourceModule?: string;
 }
 
+/**
+ * Extracted export surface and syntax parse diagnostics for a single workspace file.
+ */
 export interface DependencyInterface {
   filePath: string;
   exports: ExportRecord[];

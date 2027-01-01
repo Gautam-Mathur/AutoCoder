@@ -1,5 +1,12 @@
 'use client';
 
+/**
+ * @fileoverview SLM & Cloud LLM Settings page.
+ * Allows configuring the active LLM routing provider (Ollama, OpenAI, Anthropic),
+ * tier-based 7B/14B/30B model routing tags, API credentials, inference temperature,
+ * connection verification, and on-demand Ollama model pulls.
+ */
+
 import React, { useState, useEffect } from 'react';
 import { useApp } from '@/context/AppContext';
 import { AgentModelRoutingTable } from '@/components/AgentModelBadge';
@@ -14,30 +21,48 @@ import {
   Sliders,
 } from 'lucide-react';
 
+/**
+ * Settings configuration page component.
+ */
 export default function SettingsPage() {
   const { checkProviderHealth, provider: activeProvider, providerConnected, availableModels, agentModels } = useApp();
 
+  /** Active routing provider key ('ollama' | 'openai' | 'anthropic'). */
   const [provider, setProvider] = useState('ollama');
+  /** Base URL for the local or remote Ollama server. */
   const [ollamaHost, setOllamaHost] = useState('http://127.0.0.1:11434');
+  /** Default Ollama model tag when tier routing is disabled or overridden. */
   const [ollamaModel, setOllamaModel] = useState('gemma3:12b');
+  /** Ollama model tag assigned to lightweight 7B-tier agents. */
   const [ollamaModel7b, setOllamaModel7b] = useState('qwen2.5:7b');
+  /** Ollama model tag assigned to mid-tier 14B architecture/design/debug agents. */
   const [ollamaModel14b, setOllamaModel14b] = useState('qwen2.5-coder:14b');
+  /** Ollama model tag assigned to the 30B Coder agent. */
   const [ollamaModel30b, setOllamaModel30b] = useState('qwen3-coder:30b');
+  /** Whether automatic tier-based per-agent Ollama routing is enabled. */
   const [tierRoutingEnabled, setTierRoutingEnabled] = useState(true);
+  /** Transient OpenAI API key input (never pre-populated from server). */
   const [openaiApiKey, setOpenaiApiKey] = useState('');
+  /** Whether an OpenAI API key is already saved on the server. */
   const [openaiApiKeyConfigured, setOpenaiApiKeyConfigured] = useState(false);
   const [openaiModel, setOpenaiModel] = useState('gpt-4o-mini');
+  /** Transient Anthropic API key input (never pre-populated from server). */
   const [anthropicApiKey, setAnthropicApiKey] = useState('');
+  /** Whether an Anthropic API key is already saved on the server. */
   const [anthropicApiKeyConfigured, setAnthropicApiKeyConfigured] = useState(false);
   const [anthropicModel, setAnthropicModel] = useState('claude-3-5-sonnet-20241022');
   const [temperature, setTemperature] = useState(0.2);
 
+  /** Status indicator for provider connection verification. */
   const [testStatus, setTestStatus] = useState<'idle' | 'testing' | 'success' | 'failed'>('idle');
+  /** Status indicator for settings persistence requests. */
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'success' | 'failed'>('idle');
+  /** Model tag currently being pulled via `/api/models/pull`, if any. */
   const [pullingModel, setPullingModel] = useState<string | null>(null);
+  /** Latest NDJSON status line emitted while pulling an Ollama model. */
   const [pullStatus, setPullStatus] = useState<string>('');
 
-  // Load existing settings
+  // Load existing persisted settings on mount (API keys are masked by the server)
   useEffect(() => {
     fetch('/api/settings')
       .then((res) => {
@@ -60,6 +85,10 @@ export default function SettingsPage() {
       .catch(() => {});
   }, []);
 
+  /**
+   * Persists updated provider, model routing, and API key settings to `/api/settings`
+   * and refreshes global provider health state.
+   */
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaveStatus('saving');
@@ -102,6 +131,9 @@ export default function SettingsPage() {
     }
   };
 
+  /**
+   * Runs a live remote verification check against the configured LLM provider.
+   */
   const handleTestConnection = async () => {
     setTestStatus('testing');
     const isConnected = await checkProviderHealth(true);
@@ -109,6 +141,11 @@ export default function SettingsPage() {
     setTimeout(() => setTestStatus('idle'), 4000);
   };
 
+  /**
+   * Streams an Ollama model download from `/api/models/pull` and updates progress status.
+   *
+   * @param modelTag - Target Ollama model tag to pull.
+   */
   const handlePullModel = async (modelTag: string) => {
     if (!modelTag || pullingModel) return;
     setPullingModel(modelTag);
@@ -124,6 +161,7 @@ export default function SettingsPage() {
         setPullStatus(errData.error || `Failed to pull ${modelTag}`);
         return;
       }
+      // Consume newline-delimited JSON progress events from Ollama pull stream
       if (res.body) {
         const reader = res.body.getReader();
         const decoder = new TextDecoder();

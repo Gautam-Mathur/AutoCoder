@@ -1,5 +1,15 @@
+/**
+ * @fileoverview Pre-pipeline request classifier that determines whether an incoming
+ * user prompt pertains to software development before invoking Ruflo orchestration.
+ */
+
 import { cleanJsonResponse, runInference } from '../inference';
 
+/**
+ * Queries the Queen model in strict JSON mode to classify whether `prompt` is a
+ * software development request. Fails open (`{ isSoftware: true, reason: null }`)
+ * if inference or JSON parsing throws.
+ */
 export async function classifyIsSoftwareRequest(
   prompt: string,
   signal?: AbortSignal,
@@ -18,7 +28,6 @@ Do not output any markdown code blocks, explanation text, or extra characters. R
       ],
       {
         agentName: 'Queen',
-        mode: 'COLLABORATION',
         conversationId,
         temperature: 0.1,
         format: 'json',
@@ -35,6 +44,7 @@ Do not output any markdown code blocks, explanation text, or extra characters. R
       reason: parsed.reason || null,
     };
   } catch {
+    // Default to allowing execution if classification inference errors or times out
     return { isSoftware: true, reason: null };
   }
 }

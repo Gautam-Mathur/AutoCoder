@@ -1,13 +1,26 @@
+/**
+ * @fileoverview Specification contradiction arbitrator that computes invariant-safe
+ * resolution strategies (`ALIGN_TO_ARCHITECTURE`, `UPGRADE_ARCHITECTURE`,
+ * `REFINE_REQUIREMENTS`) and selects among permitted options via deterministic
+ * backend-topology rules or bounded Queen LLM arbitration.
+ */
+
 import { runInference, cleanJsonResponse } from '../inference';
 import { ProjectContract } from './contracts';
 import { determineBackendTopology, BackendTopologyDecision } from './backend-topology';
 
+/**
+ * Candidate strategy allowed by user-intent invariants to resolve a spec contradiction.
+ */
 export interface PermittedResolutionStrategy {
   strategy: 'ALIGN_TO_ARCHITECTURE' | 'UPGRADE_ARCHITECTURE' | 'REFINE_REQUIREMENTS';
   targetStage: 'Planner' | 'Architect' | 'System';
   description: string;
 }
 
+/**
+ * Chosen reconciliation plan and directive returned by `arbitrateSpecificationContradiction`.
+ */
 export interface ArbitrationDecision {
   selectedApproach: 'ALIGN_TO_ARCHITECTURE' | 'UPGRADE_ARCHITECTURE' | 'REFINE_REQUIREMENTS';
   targetStage: 'Planner' | 'Architect' | 'System';
@@ -136,7 +149,6 @@ Backend Spec Summary: ${params.specs['backend_spec.md']?.slice(0, 300) || 'None'
       ],
       {
         agentName: 'Queen',
-        mode: 'COLLABORATION',
         temperature: 0.1,
         format: 'json',
         timeoutMs: 60000,
@@ -176,6 +188,10 @@ Backend Spec Summary: ${params.specs['backend_spec.md']?.slice(0, 300) || 'None'
   };
 }
 
+/**
+ * Builds a deterministic fallback reconciliation directive when LLM arbitration is
+ * skipped (single permitted option) or unavailable.
+ */
 function generateDeterministicDirective(
   strategy: string,
   targetStage: string,

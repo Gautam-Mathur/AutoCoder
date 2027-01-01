@@ -1,3 +1,10 @@
+/**
+ * @fileoverview Canonical Repair Coordinator orchestrating the closed-loop
+ * `Tester -> Debugger -> Coder -> Tester` verification and surgical repair workflow.
+ * Enforces persisted verification provenance, trajectory halting (oscillation /
+ * diminishing returns / cycle budget), authorized file scope, and canonical repair context.
+ */
+
 import path from 'path';
 import { findLatestVerificationRun } from './verification-repo';
 import { computeWorkspaceFingerprint } from './workspace-fingerprint';
@@ -34,6 +41,7 @@ export * from './repair-context-resolver';
 
 /**
  * The Canonical Repair Coordinator owning Tester -> Debugger -> Coder -> Tester lifecycle.
+ * Iterates up to `maxCycles`, halting immediately on pass, trajectory stall, or policy violation.
  */
 export async function coordinateRepair(params: CoordinateRepairParams): Promise<void> {
   const {
@@ -68,6 +76,7 @@ export async function coordinateRepair(params: CoordinateRepairParams): Promise<
       throw new Error(`Tester execution failed on cycle ${cycle}.`);
     }
 
+    // Parse report outcome headers; PASS must not coexist with FAIL or INCOMPLETE
     const reportPass =
       /###\s*Result\s*\r?\n\s*PASS\b/i.test(testerResult.content || '') &&
       !/###\s*Result\s*\r?\n\s*FAIL\b/i.test(testerResult.content || '') &&
@@ -81,6 +90,7 @@ export async function coordinateRepair(params: CoordinateRepairParams): Promise<
 
     const latestVerification = await findLatestVerificationRun(conversationId, pipelineRunId);
 
+    // Enforce persisted verification when explicitly requested or when run evidence is present
     const mustEnforcePersistedVerification =
       requirePersistedVerification || Boolean(expectedRunId) || Boolean(latestVerification);
 
@@ -99,6 +109,7 @@ export async function coordinateRepair(params: CoordinateRepairParams): Promise<
         );
       }
 
+      // Confirm the verified workspace hash matches the live workspace fingerprint
       const currentWorkspaceVersion = await computeWorkspaceFingerprint(conversationId);
       if (latestVerification.workspaceHash !== currentWorkspaceVersion) {
         throw new Error(
@@ -128,6 +139,7 @@ export async function coordinateRepair(params: CoordinateRepairParams): Promise<
     }
 
     if (isPass) {
+      // Invalidate any lingering failure finding in memory once verification passes
       try {
         markMemoryStaleBySource({
           conversationId,
@@ -226,6 +238,7 @@ export async function coordinateRepair(params: CoordinateRepairParams): Promise<
         ].join('\n')
       : '';
 
+    // Snapshot pre-cycle file contents and assemble canonical context for candidate targets
     const preCycleContents = new Map<string, string>();
     let canonicalDebugSourcesBlock = '';
     try {
@@ -421,6 +434,7 @@ export async function coordinateRepair(params: CoordinateRepairParams): Promise<
       }
     }
 
+    // Route unpatched targets to Coder with canonical inflow context, DOM contracts, and prior-cycle diffs
     if (targetsNeedingCoder.length > 0) {
       emit({
         type: 'AGENT_START',
@@ -467,6 +481,7 @@ export async function coordinateRepair(params: CoordinateRepairParams): Promise<
           }
           await executeStageFn('Coder', fileRepairInstructions, targetFile);
 
+          // Record compact diff so subsequent cycles know what was changed
           try {
             const afterRepairContent = await readVirtualFile(conversationId, normTarget);
             if (preRepairContent !== undefined && typeof afterRepairContent === 'string') {
@@ -499,6 +514,10 @@ export async function coordinateRepair(params: CoordinateRepairParams): Promise<
   }
 }
 
+/**
+ * Convenience wrapper around `coordinateRepair` that unpacks optional overrides
+ * for authorized files, custom authorization loader, cycle budget, and persisted verification.
+ */
 export async function verifyAndRepairWorkspace(
   conversationId: string,
   pipelineRunId: string,

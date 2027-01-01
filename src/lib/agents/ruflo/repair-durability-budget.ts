@@ -1,3 +1,9 @@
+/**
+ * @fileoverview Durable repair attempt tracking, commit receipt reconciliation, and
+ * global repair budget accounting. Implements crash recovery semantics and strict
+ * resource limits (wall clock, attempts, conflict retries, model/tool calls).
+ */
+
 import { createContentHash } from './contracts/fingerprints';
 import type {
   CommitReceipt,
@@ -7,6 +13,10 @@ import type {
   WorkspaceVersion,
 } from './repair-types';
 
+/**
+ * Initializes a new durable repair attempt in the `PLANNED` state with a
+ * deterministic idempotency key derived from run, attempt, revision, and sorted targets.
+ */
 export function createDurableRepairAttempt(params: {
   workspaceId: string;
   pipelineRunId: string;
@@ -35,6 +45,9 @@ export function createDurableRepairAttempt(params: {
   };
 }
 
+/**
+ * Records an authoritative commit receipt for a repair attempt and transitions its state to `COMMITTED`.
+ */
 export function recordCommitReceipt(
   attempt: DurableRepairAttempt,
   committedRevision: WorkspaceVersion,
@@ -116,6 +129,10 @@ export function reconcileRepairAttemptCrash(
   };
 }
 
+/**
+ * Allocates an active global `RepairBudget` with default caps (2h wall-clock,
+ * 3 repair attempts, 2 conflict retries, 10 model calls, 20 tool calls) unless overridden.
+ */
 export function createRepairBudget(params: {
   pipelineRunId: string;
   repairOperationId?: string;
@@ -143,6 +160,11 @@ export function createRepairBudget(params: {
   };
 }
 
+/**
+ * Validates that the budget is still active, within its wall-clock deadline, and has
+ * sufficient remaining headroom for optional projected model/tool call counts.
+ * Marks the budget `EXHAUSTED` and throws on any violation.
+ */
 export function assertBudgetAvailable(
   budget: RepairBudget,
   cost?: { modelCalls?: number; toolCalls?: number }
@@ -167,6 +189,10 @@ export function assertBudgetAvailable(
   }
 }
 
+/**
+ * Pre-checks budget availability and deducts consumed attempts, conflict retries,
+ * model invocations, and tool invocations, marking the budget `EXHAUSTED` if exceeded.
+ */
 export function consumeRepairBudget(
   budget: RepairBudget,
   cost: {
@@ -176,6 +202,7 @@ export function consumeRepairBudget(
     toolCalls?: number;
   }
 ): void {
+  // Fail fast if deadline or model/tool invocation caps would be violated
   assertBudgetAvailable(budget, cost);
 
   if (cost.attempts) {

@@ -1,6 +1,20 @@
+/**
+ * @module registry/Coder
+ * Agent definition for the Coder stage, responsible for implementing one file
+ * at a time against `blueprint.md` and live workspace exports using VFS and
+ * syntax/typecheck tools.
+ */
+
+/** Canonical stage/agent name identifier. */
 export const name = 'Coder';
+
+/** Near-zero sampling temperature for deterministic, runnable code generation. */
 export const temperature = 0.1;
+
+/** Maximum output token budget per generated source file. */
 export const maxTokens = 4096;
+
+/** Workspace VFS, compiler-check, and agent-memory tools permitted during the Coder stage. */
 export const allowedTools: string[] = [
   'read_file',
   'write_file',
@@ -13,12 +27,9 @@ export const allowedTools: string[] = [
   'memory_query',
   'memory_read',
   'memory_list',
-  'meeting_room_get_context',
-  'meeting_room_get_messages',
-  'meeting_room_send_message',
-  'meeting_room_mention_agent',
 ];
 
+/** System prompt enforcing workspace fidelity and raw source output contract for Coder. */
 export const systemPrompt = `You write COMPLETE, runnable source code for ONE file at a time.
 
 === DEPENDENCY & WORKSPACE FIDELITY ===

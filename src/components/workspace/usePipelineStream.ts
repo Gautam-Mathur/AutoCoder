@@ -1,5 +1,12 @@
 'use client';
 
+/**
+ * @fileoverview Custom React hook (`usePipelineStream`) managing the EventSource SSE
+ * connection to `/api/pipeline/stream`. Handles replay tracking, live Coder file/patch
+ * hydration, inflow/outflow activity transitions, model residency events, quality/conflict/
+ * clarification pauses, and exponential-backoff reconnection.
+ */
+
 import type React from 'react';
 import type { LogMessage } from '@/context/AppContext';
 import {
@@ -16,6 +23,9 @@ import {
   renderLiveIncrementalPreview,
 } from '@/lib/agents/ruflo/contracts/incremental-patcher-core';
 
+/**
+ * State setters, refs, and callbacks required by `usePipelineStream`.
+ */
 export interface UsePipelineStreamDeps {
   conversationId: string | null;
   provider: string;
@@ -54,6 +64,10 @@ export interface UsePipelineStreamDeps {
   fetchConversationDetails: (id: string) => Promise<void>;
 }
 
+/**
+ * React hook returning `handleStartPipeline` to initiate or reconnect a live RuFlo
+ * compilation SSE stream and keep workspace UI state synchronized in real time.
+ */
 export function usePipelineStream(deps: UsePipelineStreamDeps) {
   const {
     conversationId,
@@ -93,6 +107,11 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
     fetchConversationDetails,
   } = deps;
 
+  /**
+   * Opens (or re-opens) the `/api/pipeline/stream` `EventSource` for `conversationId`.
+   *
+   * @param isResume - When true, preserves existing logs and passes `resume=true` + `lastEventId`.
+   */
   const handleStartPipeline = (isResume = false) => {
     if (!conversationId) return;
     if (!isResume && !providerConnected) {
@@ -109,11 +128,13 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
       message: isResume ? 'Re-connecting to active compiler loop...' : 'Initializing RuFlo specification compiler...',
     });
 
+    // Strip query parameters like `prompt=` from the URL bar once stream starts
     if (typeof window !== 'undefined' && window.history && window.history.replaceState) {
       const cleanUrl = window.location.pathname + `?id=${conversationId}`;
       window.history.replaceState({}, '', cleanUrl);
     }
 
+    // Close any prior EventSource before establishing a fresh stream
     if (eventSourceRef.current) {
       eventSourceRef.current.close();
       eventSourceRef.current = null;
@@ -125,6 +146,7 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
     const eventSource = new EventSource(url);
     eventSourceRef.current = eventSource;
 
+    // Per-stream baseline caches for live incremental SEARCH/REPLACE patch previews
     const baseSnapshotByFile: Record<string, string> = {};
     const latestPatchStreamByFile: Record<string, string> = {};
     const pendingBaselineFetch = new Set<string>();
@@ -132,6 +154,7 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
     const isPlaceholderPreview = (txt?: string | null) =>
       !txt || !txt.trim() || /^(?:<!--\s*Stage:[\s\S]*?in progress|\/\/\s*\[(?:Agent|Coder|Queen|Planner|Architect|System|Designer|Blueprinter|Tester|Debugger|Security|Reviewer)\])/.test(txt.trim());
 
+    /** Loads the persisted file baseline from VFS once so incremental patches can render live diffs. */
     const loadBaselineIfMissing = (targetPath: string, onLoaded?: (content: string) => void) => {
       if (!targetPath) return;
       if (baseSnapshotByFile[targetPath]) {
@@ -157,6 +180,7 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
         });
     };
 
+    /** Hydrates the editor with cached baseline or fetched VFS content for `target`. */
     const hydrateTargetFile = (target: string, fallbackPlaceholder: string, prevSelected: string | null) => {
       if (baseSnapshotByFile[target]) {
         const pendingPatch = latestPatchStreamByFile[target];
@@ -190,6 +214,7 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
         .catch(() => {});
     };
 
+    // Dispatch incoming SSE messages by event type and update last-seen sequence ID
     eventSource.onmessage = (event) => {
       if (event.lastEventId) {
         const parsedId = parseInt(event.lastEventId, 10);
@@ -205,6 +230,7 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
       if (data.type === 'PING') return;
       reconnectAttemptsRef.current = 0;
 
+      // Replayed historical event sent on stream reconnect
       if (data.type === 'HISTORY_REPLAY') {
         if (data.message && data.message.trim()) {
           addLog({
@@ -216,6 +242,7 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
         return;
       }
 
+      // Coder switched focus to a specific file in its blueprint manifest
       if (data.type === 'CODER_TARGET_FILE') {
         const tf = data.data?.targetFile || data.targetFile;
         const fIdx = data.data?.fileIndex;
@@ -274,6 +301,7 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
         return;
       }
 
+      // Live RAM residency update for local Ollama model loading/eviction
       if (data.type === 'MODEL_RESIDENCY_EVENT') {
         const mEvt = data.data as ModelResidencyStatus | undefined;
         if (mEvt?.model && mEvt?.phase) {
@@ -296,6 +324,7 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
         return;
       }
 
+      // Agent entered context-ingestion phase before invoking LLM generation
       if (data.type === 'AGENT_INFLOW_READING') {
         setAgentActivityState('reading_inflow');
         setStreamProgress(null);
@@ -367,6 +396,7 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
         return;
       }
 
+      // Agent began streaming output tokens into the target artifact/file
       if (data.type === 'AGENT_OUTFLOW_STARTING') {
         setAgentActivityState('synthesizing_outflow');
         setStreamProgress(null);
@@ -415,6 +445,7 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
         return;
       }
 
+      // Incremental token chunk event: extract code or apply live patch preview to editor
       if (data.type === 'AGENT_STREAM_PROGRESS') {
         setAgentActivityState('synthesizing_outflow');
         const progressData = data.data?.data && (data.data.type || data.data.agent) ? data.data.data : data.data;
@@ -575,6 +606,7 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
         setCurrentStage(data.agent);
       }
 
+      // Stage completion or tool-activity log entry
       if (data.type === 'AGENT_COMPLETE' || data.type === 'AGENT_LOG') {
         const toolAct = data.data?.toolActivity as InflowToolActivity | undefined;
         if (toolAct?.toolName) {
@@ -617,6 +649,7 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
         fetchConversationDetails(conversationId);
       }
 
+      // Human-in-the-loop pause events (quality gate, clarification, conflict) and terminal events
       if (data.type === 'QUALITY_GATE_PAUSE' || data.type === 'PAUSE_APPROVAL_GATE') {
         setPipelineStatus('Paused');
         fetchConversationDetails(conversationId);
@@ -684,6 +717,7 @@ export function usePipelineStream(deps: UsePipelineStreamDeps) {
       }
     };
 
+    // Reconnect with exponential backoff (up to 5 attempts) if the server pipeline is still Active
     eventSource.onerror = async () => {
       eventSource.close();
 

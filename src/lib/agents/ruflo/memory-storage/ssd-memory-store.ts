@@ -1,3 +1,11 @@
+/**
+ * @fileoverview SSD-backed Agent Memory Storage (`ssd-memory-store`).
+ * Provides conversation-isolated, atomic, versioned, and authority-enforced
+ * JSON persistence for artifacts, workspace snapshots, decisions, continuity state,
+ * knowledge, and stage findings, along with an inverted token index, full-text
+ * search/grep, cascade invalidation, and automatic VFS mutation staleness hooks.
+ */
+
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
@@ -7,6 +15,7 @@ import { createContentHash } from '../contracts/fingerprints';
 import { isControlPlaneArtifact, normalizeProjectPath } from '../workspace-policy';
 import { enforceSsdStorageBudget, invalidateSsdCacheEntries } from '../cache/ssd-cache-manager';
 
+/** Logical memory partition separating authoritative snapshots from notes and findings. */
 export type MemoryNamespace =
   | 'artifact'
   | 'workspace'
@@ -15,12 +24,14 @@ export type MemoryNamespace =
   | 'knowledge'
   | 'finding';
 
+/** Provenance/trust tier enforced on writes and prompt injection. */
 export type MemoryAuthorityLevel =
   | 'AUTHORITATIVE_REF'
   | 'COMMITTED_DECISION'
   | 'DERIVED_NOTE'
   | 'UNTRUSTED_DISCUSSION';
 
+/** Historical version entry retained inside a `MemoryRecord` when overwritten. */
 export interface MemoryVersionSnapshot {
   version: number;
   contentHash: string;
@@ -29,6 +40,7 @@ export interface MemoryVersionSnapshot {
   updatedBy: string;
 }
 
+/** Full versioned SSD memory record persisted as JSON under `records/<namespace>/<id>.json`. */
 export interface MemoryRecord {
   id: string;
   conversationId: string;
@@ -53,6 +65,7 @@ export interface MemoryRecord {
   history: MemoryVersionSnapshot[];
 }
 
+/** Lightweight index entry stored in `index.json` for fast metadata queries and filtering. */
 export interface MemoryIndexEntry {
   id: string;
   namespace: MemoryNamespace;
@@ -74,6 +87,7 @@ export interface MemoryIndexEntry {
   recordPath: string;
 }
 
+/** Integrity manifest persisted in `manifest.json` summarizing index revision and digest. */
 export interface MemoryStorageManifest {
   schemaVersion: string;
   conversationId: string;
@@ -85,12 +99,14 @@ export interface MemoryStorageManifest {
   updatedAt: string;
 }
 
+/** Ranked search hit returned by `searchMemoryRecords`. */
 export interface MemorySearchHit {
   entry: MemoryIndexEntry;
   score: number;
   snippet: string;
 }
 
+/** Line-level match returned by `grepMemoryRecords`. */
 export interface MemoryGrepMatch {
   key: string;
   namespace: MemoryNamespace;
@@ -100,11 +116,16 @@ export interface MemoryGrepMatch {
   lineText: string;
 }
 
+/** Current on-disk schema version for SSD memory manifests. */
 const MEMORY_SCHEMA_VERSION = '1.0.0';
+/** Maximum number of conversation indexes kept in the in-process LRU-like cache. */
 const MAX_CACHED_INDEXES = 48;
+/** Maximum number of full `MemoryRecord` payloads cached in memory. */
 const MAX_CACHED_RECORDS = 96;
+/** TTL in milliseconds for cached per-conversation index entries. */
 const INDEX_CACHE_TTL_MS = 60_000;
 
+/** Actor identities permitted to write `AUTHORITATIVE_REF` or `COMMITTED_DECISION` records. */
 const TRUSTED_AUTHORITATIVE_WRITERS = new Set([
   'SYSTEM_SYNC',
   'ARTIFACT_STORE',
@@ -113,6 +134,7 @@ const TRUSTED_AUTHORITATIVE_WRITERS = new Set([
   'Human',
 ]);
 
+/** Process-global cache container preserving in-memory indexes/records across Next.js hot reloads. */
 const globalMemoryCache = global as unknown as {
   __autocoderSsdMemoryIndexes?: Map<
     string,
@@ -122,6 +144,7 @@ const globalMemoryCache = global as unknown as {
   __autocoderSsdMemoryVfsHook?: boolean;
 };
 
+/** Returns (initializing if needed) the global per-conversation memory index cache. */
 function getIndexCache() {
   if (!globalMemoryCache.__autocoderSsdMemoryIndexes) {
     globalMemoryCache.__autocoderSsdMemoryIndexes = new Map();
@@ -129,6 +152,7 @@ function getIndexCache() {
   return globalMemoryCache.__autocoderSsdMemoryIndexes;
 }
 
+/** Returns (initializing if needed) the global content-addressed `MemoryRecord` cache. */
 function getRecordCache() {
   if (!globalMemoryCache.__autocoderSsdMemoryRecords) {
     globalMemoryCache.__autocoderSsdMemoryRecords = new Map();
@@ -136,6 +160,12 @@ function getRecordCache() {
   return globalMemoryCache.__autocoderSsdMemoryRecords;
 }
 
+/**
+ * Splits camelCase, snake_case, kebab-case, and path delimiters into up to 250 search tokens.
+ *
+ * @param text - Record metadata and content text to index.
+ * @returns Deduplicated array of lowercased tokens (length >= 2).
+ */
 function tokenizeForMemoryIndex(text: string): string[] {
   const splitCamel = String(text || '').replace(/([a-z])([A-Z])/g, '$1 $2');
   const raw = splitCamel.toLowerCase().split(/[^a-z0-9_.\-/]+/);
@@ -151,6 +181,14 @@ function tokenizeForMemoryIndex(text: string): string[] {
   return Array.from(tokens);
 }
 
+/**
+ * Reads a `MemoryRecord` from the in-process cache or disk with path-confinement validation.
+ *
+ * @param conversationId - Owning conversation ID.
+ * @param convDir - Resolved realpath of the conversation's SSD memory directory.
+ * @param entry - Index metadata pointing to `recordPath`.
+ * @returns Parsed `MemoryRecord`, or `null` if missing, invalid, or outside `convDir`.
+ */
 function readRecordWithCache(conversationId: string, convDir: string, entry: MemoryIndexEntry): MemoryRecord | null {
   const cache = getRecordCache();
   const rKey = `${conversationId}:${entry.id}:${entry.contentHash}`;
@@ -162,6 +200,7 @@ function readRecordWithCache(conversationId: string, convDir: string, entry: Mem
   try {
     const parsed: MemoryRecord = JSON.parse(fs.readFileSync(absPath, 'utf8'));
     if (cache.size >= MAX_CACHED_RECORDS) {
+      // Evict oldest inserted cache entry (FIFO via Map insertion order)
       const oldest = cache.keys().next().value;
       if (oldest) cache.delete(oldest);
     }
@@ -172,6 +211,11 @@ function readRecordWithCache(conversationId: string, convDir: string, entry: Mem
   }
 }
 
+/**
+ * Resolves and ensures existence of the root SSD memory directory (`AUTOCODER_MEMORY_DIR` or `./agent-memory`).
+ *
+ * @returns Realpath of the memory storage root directory.
+ */
 export function resolveMemoryRootDir(): string {
   const configured = process.env.AUTOCODER_MEMORY_DIR?.trim();
   const base = configured ? path.resolve(configured) : path.join(process.cwd(), 'agent-memory');
@@ -183,6 +227,9 @@ export function resolveMemoryRootDir(): string {
 
 /**
  * Resolves a project's isolated SSD memory directory with strict traversal & symlink containment guards.
+ *
+ * @param conversationId - Validated conversation identifier.
+ * @returns Realpath of the conversation's isolated SSD memory directory.
  */
 export function resolveConversationMemoryDir(conversationId: string): string {
   assertValidConversationId(conversationId);
@@ -205,6 +252,12 @@ export function resolveConversationMemoryDir(conversationId: string): string {
   return convReal;
 }
 
+/**
+ * Writes UTF-8 content to a temporary sibling file and atomically renames it into `filePath`.
+ *
+ * @param filePath - Destination file path.
+ * @param content - UTF-8 text content to persist.
+ */
 function atomicWriteFile(filePath: string, content: string): void {
   const dir = path.dirname(filePath);
   if (!fs.existsSync(dir)) {
@@ -215,14 +268,17 @@ function atomicWriteFile(filePath: string, content: string): void {
   fs.renameSync(tmpPath, filePath);
 }
 
+/** Computes a deterministic record ID from `(namespace, key)`. */
 function makeRecordId(namespace: MemoryNamespace, key: string): string {
   return `${namespace}_${crypto.createHash('sha256').update(`${namespace}:${key}`).digest('hex').slice(0, 16)}`;
 }
 
+/** Returns the relative path inside a conversation memory dir for a record ID. */
 function makeRelativeRecordPath(namespace: MemoryNamespace, id: string): string {
   return path.join('records', namespace, `${id}.json`);
 }
 
+/** Projects a full `MemoryRecord` into a compact `MemoryIndexEntry` for `index.json`. */
 function toIndexEntry(record: MemoryRecord, recordPath: string): MemoryIndexEntry {
   return {
     id: record.id,
@@ -246,6 +302,7 @@ function toIndexEntry(record: MemoryRecord, recordPath: string): MemoryIndexEntr
   };
 }
 
+/** Normalizes line breaks and truncates record content into a concise summary preview. */
 function compactSummaryFromContent(content: string, maxLen: number = 320): string {
   const normalized = String(content || '')
     .replace(/\r\n/g, '\n')
@@ -255,6 +312,7 @@ function compactSummaryFromContent(content: string, maxLen: number = 320): strin
   return `${normalized.slice(0, maxLen).trimEnd()}...`;
 }
 
+/** Computes an order-independent SHA-256 digest over all index entries' versions, hashes, and stale flags. */
 function computeIndexDigest(entries: MemoryIndexEntry[]): string {
   const sig = entries
     .map((e) => `${e.id}:${e.version}:${e.contentHash}:${e.stale ? '1' : '0'}`)
@@ -263,10 +321,20 @@ function computeIndexDigest(entries: MemoryIndexEntry[]): string {
   return createContentHash(sig);
 }
 
+/**
+ * Evicts the in-memory index cache entry for a single conversation.
+ *
+ * @param conversationId - Target conversation identifier.
+ */
 export function invalidateMemoryCacheForConversation(conversationId: string): void {
   getIndexCache().delete(conversationId);
 }
 
+/**
+ * Deletes a conversation's entire SSD memory directory and invalidates related caches.
+ *
+ * @param conversationId - Target conversation identifier.
+ */
 export function deleteConversationMemoryDir(conversationId: string): void {
   invalidateMemoryCacheForConversation(conversationId);
   try {
@@ -280,6 +348,7 @@ export function deleteConversationMemoryDir(conversationId: string): void {
   } catch {}
 }
 
+/** Clears both in-process SSD memory caches (intended for unit tests). */
 export function clearSsdMemoryCacheForTests(): void {
   getIndexCache().clear();
   getRecordCache().clear();
@@ -287,6 +356,9 @@ export function clearSsdMemoryCacheForTests(): void {
 
 /**
  * Loads the SSD-backed memory index, inverted token postings & manifest for a conversation.
+ *
+ * @param conversationId - Target conversation identifier.
+ * @returns Cached or disk-loaded `entries`, `manifest`, and inverted `tokenIndex`.
  */
 export function loadProjectMemoryIndex(conversationId: string): {
   entries: MemoryIndexEntry[];
@@ -358,12 +430,21 @@ export function loadProjectMemoryIndex(conversationId: string): {
   return { entries, manifest, tokenIndex };
 }
 
+/**
+ * Updates the inverted token index by removing old postings for `recordId` and inserting new `tokens`.
+ *
+ * @param tokenIndex - Existing token-to-recordId map.
+ * @param recordId - Record identifier being added or updated.
+ * @param tokens - Tokenized terms extracted from the updated record.
+ * @returns Updated inverted token index map.
+ */
 function updateTokenIndexForRecord(
   tokenIndex: Record<string, string[]>,
   recordId: string,
   tokens: string[]
 ): Record<string, string[]> {
   const next: Record<string, string[]> = { ...tokenIndex };
+  // Remove stale postings for this recordId before re-indexing its current tokens
   for (const tok of Object.keys(next)) {
     const filtered = next[tok].filter((id) => id !== recordId);
     if (filtered.length > 0) next[tok] = filtered;
@@ -376,6 +457,10 @@ function updateTokenIndexForRecord(
   return next;
 }
 
+/**
+ * Atomically persists `index.json`, `manifest.json`, and optional `token-index.json`,
+ * and refreshes the in-process index cache.
+ */
 function persistIndexAndManifest(params: {
   conversationId: string;
   pipelineRunId?: string;
@@ -485,6 +570,7 @@ export function writeMemoryRecord(params: {
     }
   }
 
+  // Skip disk write when content, sourceHash, staleness, authority, and title are unchanged
   if (
     existing &&
     existing.contentHash === contentHash &&
@@ -496,6 +582,7 @@ export function writeMemoryRecord(params: {
     return { record: existing, written: false, skippedUnchanged: true };
   }
 
+  // Cap per-record version history to the 20 most recent snapshots
   const nextVersion = existing ? existing.version + 1 : 1;
   const history: MemoryVersionSnapshot[] = existing ? [...existing.history] : [];
   if (existing) {
@@ -919,7 +1006,7 @@ export async function syncProjectMemoryFromAuthoritative(params: {
 }): Promise<{ syncedCount: number; skippedUnchanged: number }> {
   const { conversationId, pipelineRunId } = params;
 
-  const [vfsPaths, acceptedArtifacts, requirements, room] = await Promise.all([
+  const [vfsPaths, acceptedArtifacts, requirements] = await Promise.all([
     listVirtualFiles(conversationId).catch(() => [] as string[]),
     prisma.artifactVersion
       .findMany({
@@ -937,23 +1024,7 @@ export async function syncProjectMemoryFromAuthoritative(params: {
         orderBy: { reqCode: 'asc' },
       })
       .catch(() => []),
-    prisma.meetingRoom
-      .findFirst({
-        where: { conversationId },
-        orderBy: [{ status: 'asc' }, { updatedAt: 'desc' }],
-        select: { id: true },
-      })
-      .catch(() => null),
   ]);
-
-  const decisions = room
-    ? await prisma.meetingDecisionRecord
-        .findMany({
-          where: { roomId: room.id, status: { in: ['ACCEPTED', 'COMMITTED'] } },
-          orderBy: { updatedAt: 'desc' },
-        })
-        .catch(() => [])
-    : [];
 
   const allPaths = Array.from(
     new Set([
@@ -1045,28 +1116,6 @@ export async function syncProjectMemoryFromAuthoritative(params: {
     else skippedUnchanged++;
   }
 
-  // 4. Meeting Room Decisions (distinguish COMMITTED vs ACCEPTED)
-  for (const d of decisions) {
-    const isCommitted = d.status === 'COMMITTED';
-    const content = `Title: ${d.title}\nStatus: ${d.status}\nContext: ${d.context}\nProblem: ${d.problem}\nDecision: ${d.decision}\nEvidence: ${d.supportingEvidence || 'None'}`;
-    const res = writeMemoryRecord({
-      conversationId,
-      pipelineRunId,
-      namespace: 'decision',
-      key: `decision:${d.id}`,
-      title: `${d.status}: ${d.title}`,
-      content,
-      sourceKind: 'DECISION',
-      sourceId: d.id,
-      sourceHash: createContentHash(`${d.status}:${d.version}:${d.decision}`),
-      authorityLevel: isCommitted ? 'COMMITTED_DECISION' : 'DERIVED_NOTE',
-      tags: ['decision', d.status.toLowerCase()],
-      actor: 'SYSTEM_SYNC',
-    });
-    if (res.written) syncedCount++;
-    else skippedUnchanged++;
-  }
-
   return { syncedCount, skippedUnchanged };
 }
 
@@ -1124,6 +1173,8 @@ export async function retrieveRelevantSsdMemoryBlock(params: {
 
 /**
  * SSD Persistence for AgentContinuityState (survives server restarts).
+ *
+ * @param params - Conversation, pipeline run, agent name, and JSON-serializable state.
  */
 export function saveContinuityToSsd(params: {
   conversationId: string;
@@ -1138,6 +1189,12 @@ export function saveContinuityToSsd(params: {
   atomicWriteFile(filePath, JSON.stringify(params.state, null, 2));
 }
 
+/**
+ * Loads a previously persisted agent continuity snapshot from SSD.
+ *
+ * @param params - Conversation, pipeline run, and agent name.
+ * @returns Deserialized continuity state, or `null` if absent or unreadable.
+ */
 export function loadContinuityFromSsd<T>(params: {
   conversationId: string;
   pipelineRunId: string;
@@ -1155,6 +1212,11 @@ export function loadContinuityFromSsd<T>(params: {
   }
 }
 
+/**
+ * Deletes persisted continuity state for a specific `(pipelineRunId, agentName)` or all continuity files.
+ *
+ * @param params - Conversation ID and optional run/agent scope.
+ */
 export function deleteContinuityFromSsd(params: {
   conversationId: string;
   pipelineRunId?: string;
@@ -1179,6 +1241,7 @@ export function deleteContinuityFromSsd(params: {
   } catch {}
 }
 
+/** Stages whose accepted reports contain actionable findings indexed into `finding` memory. */
 const FINDING_STAGES = new Set(['Security', 'Reviewer', 'Debugger', 'Tester']);
 
 /**
