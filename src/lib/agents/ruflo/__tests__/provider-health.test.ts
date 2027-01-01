@@ -1,8 +1,14 @@
+/**
+ * @fileoverview Unit tests for multi-provider LLM health resolution (`resolveProviderHealth`).
+ * Covers OpenAI key checks without unnecessary Ollama probes, Anthropic remote model
+ * verification, and Ollama `/api/tags` model discovery.
+ */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { resolveProviderHealth } from '../../provider-health';
 import type { LLMConfig } from '../../inference';
 
+/** Baseline multi-provider configuration fixture cloned per test case. */
 const baseConfig: LLMConfig = {
   provider: 'ollama',
   ollamaHost: 'http://127.0.0.1:11434',
@@ -13,7 +19,9 @@ const baseConfig: LLMConfig = {
   anthropicModel: 'claude-3-5-sonnet-20241022',
 };
 
+// Suite validating provider-specific health probe routing and status reporting
 describe('Multi-Provider Health Resolution', () => {
+  // Ensures OpenAI short-circuits to connected when an API key is present without hitting Ollama
   test('openai provider reports connected when API key is configured without probing Ollama', async () => {
     let calledUrls: string[] = [];
     const res = await resolveProviderHealth(
@@ -34,6 +42,7 @@ describe('Multi-Provider Health Resolution', () => {
     assert.ok(res.models.includes('gpt-4o-mini'));
   });
 
+  // Ensures missing OpenAI API key reports disconnected with an actionable reason
   test('openai provider reports disconnected when API key is missing', async () => {
     const res = await resolveProviderHealth({
       ...baseConfig,
@@ -46,6 +55,7 @@ describe('Multi-Provider Health Resolution', () => {
     assert.match(res.reason || '', /OpenAI API key is not configured/i);
   });
 
+  // Ensures Anthropic probes /v1/models with x-api-key header when verifyRemote=true
   test('anthropic provider verifies remote models endpoint when verifyRemote=true', async () => {
     let seenHeaders: Record<string, string> | undefined;
     const res = await resolveProviderHealth(
@@ -65,6 +75,7 @@ describe('Multi-Provider Health Resolution', () => {
     assert.equal(seenHeaders?.['x-api-key'], 'sk-ant-test-999');
   });
 
+  // Ensures Ollama health check queries /api/tags and extracts installed model names
   test('ollama provider probes /api/tags and returns installed models', async () => {
     const res = await resolveProviderHealth(
       { ...baseConfig, provider: 'ollama' },

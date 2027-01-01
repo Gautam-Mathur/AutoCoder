@@ -1,29 +1,27 @@
-import { findPipelineRunIdForConversation } from "./pipeline-state-repo";
-import { createAgentStreamChunkHandler } from "./agent-stream-buffer";
+/**
+ * @file Core execution harness for running individual Ruflo pipeline agents.
+ * Handles RAID+ prompt composition, context building and integrity gating,
+ * model/tier routing, tool-loop vs single-turn inference, output sanitization,
+ * and post-run persistence/telemetry delegation.
+ */
 import {
-  runInference,
   getLLMConfig,
   InferenceOptions,
   InferenceTurnResult,
   Message,
-} from "../inference";
-import { getToolsForAgent } from "./toolbox";
-import { executeToolLoop, ToolCallLogEntry } from "./tool-loop";
-import { writeAgentOutput } from "../sml";
-import { AGENT_DEFS } from "./agents";
-import { StageLedger, writeExecutiveMemoryRecord, OWNERSHIP } from "./memory";
-import { calculateTokenBudget } from "./token-budgeter";
-import { writeVirtualFile, readVirtualFile, listVirtualFiles } from "./vfs";
-import { getStageContract } from "./contracts/registry";
-import { normalizeProjectPath } from "./workspace-policy";
-import { resolveModule, parseTsConfigOptions } from "./module-resolver";
+  runInference,
+} from '../inference';
+import { createAgentStreamChunkHandler } from './agent-stream-buffer';
+import { emitRaidPromptTelemetry, persistAgentRunOutcome } from './agent-telemetry';
+import { AGENT_DEFS } from './agents';
+import { sanitizeCoderOutputForFile, sanitizeStageOutput } from './code-sanitizer';
 import {
-  getPerformanceConfig,
-  markTraceTimestamp,
-  recordTraceMetrics,
-  resolveAgentModelRoute,
-  startExecutionTrace,
-} from "./runtime";
+  buildArtifactContext,
+  composeAgentUserContent,
+  EXPECTED_FIRST_HEADERS,
+  prepareCoderTargetInflow,
+  VFS_OUTPUT_MAP,
+} from './coder-context';
 import {
   buildAgentContext,
   composeRaidPrompt,
@@ -32,31 +30,26 @@ import {
   selectTaskGuidelines,
   type BuiltAgentContext,
   type ContextSourceRef,
-} from "./context";
-import { classifyArchitectureFile } from "./architecture-file-policy";
-import { readStagingDraft, writeStagingDraft } from "./draft-staging";
+} from './context';
+import { getStageContract } from './contracts/registry';
+import type { StageLedger } from './memory';
+import { pipelineEvents, writeHistoryLog, type PipelineEventCallback } from './pipeline-lifecycle';
 import {
-  pipelineEvents,
-  writeHistoryLog,
-  writeRichTelemetryLog,
-  type PipelineEventCallback,
-} from "./pipeline-lifecycle";
-import {
-  VFS_OUTPUT_MAP,
-  EXPECTED_FIRST_HEADERS,
-  extractMdSection,
-  buildArtifactContext,
-  extractDependencyInterface,
-  getTargetLanguagePolicy,
-  buildCoderContext,
-  composeAgentUserContent,
-} from "./coder-context";
-import { parseBlueprintFiles, classifyBlueprintDependency } from "./blueprint-graph";
-import {
-  sanitizeStageOutput,
-  sanitizeCoderOutputForFile,
-} from "./code-sanitizer";
+  getPerformanceConfig,
+  markTraceTimestamp,
+  recordTraceMetrics,
+  resolveAgentModelRoute,
+  startExecutionTrace,
+} from './runtime';
+import { calculateTokenBudget } from './token-budgeter';
+import { executeToolLoop, type ToolCallLogEntry } from './tool-loop';
+import { getToolsForAgent } from './toolbox';
+import { readVirtualFile } from './vfs';
+import { normalizeProjectPath } from './workspace-policy';
 
+/**
+ * Optional runtime overrides and mode flags for {@link runAgent}.
+ */
 export interface RunAgentRuntimeOptions {
   pipelineRunId?: string;
   stageExecutionId?: string;
@@ -71,7 +64,7 @@ export interface RunAgentRuntimeOptions {
   allFiles?: string[];
   /** When true, keeps candidate output buffered in memory instead of writing VFS mid-stream or before validation. */
   bufferVfsWrites?: boolean;
-  /** Compact surgical patch mode: avoids reloading full upstream docs/meeting history and caps output budget. */
+  /** Compact surgical patch mode: avoids reloading full upstream docs and caps output budget. */
   incrementalPatchMode?: {
     artifactName: string;
     revisionPacket: string;
@@ -83,6 +76,67 @@ export interface RunAgentRuntimeOptions {
   };
 }
 
+/**
+ * Builds deterministic, static workspace-tool instructions injected into the
+ * RAID+ system prefix for tool-enabled agents (`Coder`, `Debugger`).
+ * Kept byte-static across iterations for `Coder` to preserve KV prefix cache hits.
+ *
+ * @param agentName - Logical Ruflo stage name.
+ * @param permittedToolNames - Authorized tool identifiers available to the stage.
+ * @returns Static tool guidance block, or empty string when no tools apply.
+ */
+function buildStaticToolsGuidance(agentName: string, permittedToolNames: string[]): string {
+  if (permittedToolNames.length === 0) return '';
+  if (agentName === 'Coder') {
+    // Byte-static across every targetFile so Ollama KV prefix cache stays 100% warm across file iterations
+    return `=== WORKSPACE TOOLS ENABLED (SCOPED TO ACTIVE TARGET FILE) ===
+You have interactive workspace tools to verify dependencies and check syntax before finishing:
+- list_files(): list existing workspace files.
+- read_file({ file_path }): inspect exact exports, types, or DOM IDs in dependency files (returns contentHash required for apply_diff).
+- write_file({ file_path, content }): write complete file content to the active target file declared in ACTION/TASK GUIDELINES.
+- apply_diff({ file_path, start_line, end_line, new_content, expected_content_hash }): surgically patch the active target file after reading it.
+- check_syntax({ file_path }): run TypeScript/JavaScript compiler syntax & type diagnostics on the active target file.
+- typecheck(): run workspace-wide tsc --noEmit if tsconfig.json exists.
+- memory_search/memory_grep/memory_query/memory_read/memory_list: inspect persistent SSD project memory (accepted specs, findings).
+Mutation scope is strictly restricted to the active target file in userPrompt. Always run check_syntax on the written file before finishing, or output ONLY the raw complete source code.`;
+  }
+  if (agentName === 'Debugger') {
+    return `=== WORKSPACE TOOLS DIAGNOSTIC & REPAIR GUIDANCE ===
+You have access to authorized workspace tools (${permittedToolNames.join(', ')}).
+- Use read_file({ file_path }) before apply_diff to inspect exact lines and obtain expected_content_hash (= contentHash).
+- Use memory_search/memory_grep/memory_query/memory_read/memory_list to retrieve relevant specs or project findings without reloading full docs.
+- Use check_syntax, typecheck, or build_project to verify fixes against the actual workspace.
+- Only describe modifications in ### Patches Applied and verification results in ### Verification that reflect real edits and actual checks.`;
+  }
+  return '';
+}
+
+/**
+ * Executes a single Ruflo pipeline agent stage end-to-end.
+ *
+ * Lifecycle:
+ * 1. Resolves agent definition, target file, execution trace, and model/tier route.
+ * 2. Composes either an in-place SEARCH/REPLACE patch prompt or a RAID+ prompt.
+ * 3. Builds context via `buildAgentContext` / `prepareCoderTargetInflow` and enforces
+ *    pre- and post-composition `ContextIntegrityGate` checks.
+ * 4. Runs either an interactive tool loop or single-turn inference with live streaming.
+ * 5. Sanitizes output (preferring direct VFS tool mutations for Coder when present)
+ *    and delegates persistence/telemetry to {@link persistAgentRunOutcome}.
+ *
+ * @param conversationId - Active project/conversation identifier.
+ * @param agentName - Registry key of the agent to execute (e.g., `'Architect'`, `'Coder'`).
+ * @param userPromptText - Original user prompt text.
+ * @param rawOnEvent - Pipeline event callback for streaming and lifecycle updates.
+ * @param ledger - Shared in-memory {@link StageLedger} for cross-stage artifacts.
+ * @param attempt - 1-based retry attempt counter (default `1`).
+ * @param customUserContent - Optional repair feedback or stage-specific directives.
+ * @param signal - Optional abort signal to cancel in-flight inference.
+ * @param validationError - Prior validation error string when retrying a failed attempt.
+ * @param targetFile - Target workspace file path (primarily for `Coder`).
+ * @param persistOutput - Whether to persist outputs to VFS/executive memory (default `true`).
+ * @param runtimeOptions - Optional runtime flags, budgets, and incremental patch settings.
+ * @returns Execution result containing sanitized content, raw response, tool telemetry, and timings.
+ */
 export async function runAgent(
   conversationId: string,
   agentName: string,
@@ -102,9 +156,10 @@ export async function runAgent(
     throw new Error(`Unknown agent: ${agentName}`);
   }
 
+  // Resolve target file from explicit arg or stage-level VFS output mapping
   const canonicalTargetFile = targetFile || VFS_OUTPUT_MAP[agentName] || undefined;
-
   const onEvent: PipelineEventCallback = (event) => rawOnEvent(event);
+
   onEvent({
     type: 'AGENT_START',
     agent: agentName,
@@ -131,8 +186,7 @@ export async function runAgent(
   });
 
   const patchMode = runtimeOptions?.incrementalPatchMode;
-
-  // Concurrent bootstrap: fetch cached LLM config & batched upstream artifacts in parallel
+  // Skip loading full upstream artifact context in patch mode or targeted Coder runs (handled by prepareCoderTargetInflow)
   const [config, upstreamContext] = await Promise.all([
     getLLMConfig(),
     patchMode || (agentName === 'Coder' && targetFile)
@@ -141,13 +195,10 @@ export async function runAgent(
   ]);
   const perfCfg = getPerformanceConfig();
 
+  // Tier routing is only active for Ollama unless explicitly disabled in LLM config
   const tierRoutingEnabled = config.provider === 'ollama' && config.tierRoutingEnabled !== false;
   const tierModels = tierRoutingEnabled
-    ? {
-        '7B': config.ollamaModel7b,
-        '14B': config.ollamaModel14b,
-        '30B': config.ollamaModel30b,
-      }
+    ? { '7B': config.ollamaModel7b, '14B': config.ollamaModel14b, '30B': config.ollamaModel30b }
     : undefined;
   const route = resolveAgentModelRoute({
     agentName,
@@ -162,11 +213,9 @@ export async function runAgent(
     enableTierRouting: tierRoutingEnabled,
   });
   const resolvedModelTag = route.deterministicOnly ? 'deterministic' : route.modelTag;
-  recordTraceMetrics(trace.correlationId, {
-    model: resolvedModelTag,
-    modelTier: route.modelTier,
-  });
+  recordTraceMetrics(trace.correlationId, { model: resolvedModelTag, modelTier: route.modelTier });
 
+  // Tools require a pipelineRunId for scoping/auditing and are suppressed under MOCK_INFERENCE
   const permittedTools =
     agentDef.tools.length > 0 &&
     Boolean(runtimeOptions?.pipelineRunId) &&
@@ -175,34 +224,17 @@ export async function runAgent(
       ? getToolsForAgent(agentDef.tools)
       : [];
 
+  // Default markdown structural constraints omitted for Coder, which emits source files rather than spec docs
   const constraintsBlock = `Active System Constraints:
 - Output MUST be valid structured markdown matching the exact header specifications.
 - Do NOT wrap your entire response in markdown code blocks (\`\`\`markdown). Return raw text directly.`;
 
-  let staticToolsGuidance = '';
-  if (permittedTools.length > 0) {
-    if (agentName === 'Coder') {
-      // Static across every targetFile so Ollama KV prefix cache stays 100% warm across file iterations
-      staticToolsGuidance = `=== WORKSPACE TOOLS ENABLED (SCOPED TO ACTIVE TARGET FILE) ===
-You have interactive workspace tools to verify dependencies and check syntax before finishing:
-- list_files(): list existing workspace files.
-- read_file({ file_path }): inspect exact exports, types, or DOM IDs in dependency files (returns contentHash required for apply_diff).
-- write_file({ file_path, content }): write complete file content to the active target file declared in ACTION/TASK GUIDELINES.
-- apply_diff({ file_path, start_line, end_line, new_content, expected_content_hash }): surgically patch the active target file after reading it.
-- check_syntax({ file_path }): run TypeScript/JavaScript compiler syntax & type diagnostics on the active target file.
-- typecheck(): run workspace-wide tsc --noEmit if tsconfig.json exists.
-- memory_search/memory_grep/memory_query/memory_read/memory_list: inspect persistent SSD project memory (accepted specs, decisions, findings).
-Mutation scope is strictly restricted to the active target file in userPrompt. Always run check_syntax on the written file before finishing, or output ONLY the raw complete source code.`;
-    } else if (agentName === 'Debugger') {
-      staticToolsGuidance = `=== WORKSPACE TOOLS DIAGNOSTIC & REPAIR GUIDANCE ===
-You have access to authorized workspace tools (${permittedTools.map((t) => t.name).join(', ')}).
-- Use read_file({ file_path }) before apply_diff to inspect exact lines and obtain expected_content_hash (= contentHash).
-- Use memory_search/memory_grep/memory_query/memory_read/memory_list to retrieve relevant specs, decisions, or project findings without reloading full docs.
-- Use check_syntax, typecheck, or build_project to verify fixes against the actual workspace.
-- Only describe modifications in ### Patches Applied and verification results in ### Verification that reflect real edits and actual checks.`;
-    }
-  }
+  const staticToolsGuidance = buildStaticToolsGuidance(
+    agentName,
+    permittedTools.map((t) => t.name)
+  );
 
+  // Compose RAID+ prompt (Role/Action/Information/Directives) for standard execution; patchMode uses minimal diff instructions
   const raidPrompt = !patchMode
     ? composeRaidPrompt({
         agentName,
@@ -241,9 +273,6 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
       ].join('\n')
     : raidPrompt!.systemPrompt;
 
-  const isInProgressPlaceholder = (content: string | null | undefined): boolean =>
-    !content || /^<!--\s*Stage:\s*[\s\S]*?in progress\.\.\.\s*-->$/i.test(content.trim());
-
   let userContent: string;
   let builtContextRef: BuiltAgentContext | null = null;
   if (patchMode) {
@@ -256,169 +285,16 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
       .filter(Boolean)
       .join('\n\n');
   } else if (agentName === 'Coder' && targetFile) {
-    const blueprintText = await readVirtualFile(conversationId, 'blueprint.md');
-    let targetSection = '';
-    let dependencyInterfaces = '';
-    const includedDepPaths = new Set<string>();
-
-    if (blueprintText) {
-      const parsedSections = parseBlueprintFiles(blueprintText);
-      const normalizedTarget = normalizeProjectPath(targetFile).toLowerCase();
-      const match = parsedSections.find(
-        (s) => normalizeProjectPath(s.file).toLowerCase() === normalizedTarget
-      );
-      if (match) {
-        targetSection = match.rawSection;
-        const workspaceFiles = await listVirtualFiles(conversationId);
-        const tsConfigContent = (await readVirtualFile(conversationId, 'tsconfig.json')) || '';
-        const tsOptions = parseTsConfigOptions(tsConfigContent);
-        const allKnownFiles = Array.from(
-          new Set([
-            ...workspaceFiles.map((f) => normalizeProjectPath(f)),
-            ...parsedSections.map((s) => normalizeProjectPath(s.file)),
-          ])
-        );
-        const moduleContext = {
-          files: allKnownFiles,
-          baseUrl: tsOptions.baseUrl || '.',
-          paths: tsOptions.paths || {
-            '@/*': ['./src/*', './*'],
-            '~/*': ['./src/*', './*'],
-          },
-        };
-        const isHtmlTarget = normalizedTarget.endsWith('.html');
-
-        for (const dep of match.dependencies) {
-          if (classifyBlueprintDependency(dep) !== 'LOCAL_FILE') continue;
-
-          const resolvedDependency = resolveModule(targetFile, dep, moduleContext);
-          if (!resolvedDependency) {
-            throw new Error(
-              `Coder preflight failed for "${targetFile}": local dependency "${dep}" could not be resolved from the Blueprint.`
-            );
-          }
-
-          const depContent = await readVirtualFile(conversationId, resolvedDependency);
-          if (isInProgressPlaceholder(depContent)) {
-            // Static HTML entry templates run before their linked .css/.js assets so they can establish DOM IDs;
-            // forward asset mount references in HTML must not trigger missing-dependency failures.
-            if (isHtmlTarget) {
-              continue;
-            }
-            throw new Error(
-              `Coder preflight failed for "${targetFile}": required dependency "${resolvedDependency}" is not present in the VFS.`
-            );
-          }
-
-          const normResolved = normalizeProjectPath(resolvedDependency);
-          includedDepPaths.add(normResolved.toLowerCase());
-          const iface = extractDependencyInterface(normResolved, depContent!);
-          dependencyInterfaces += `${normResolved}:\n${iface}\n`;
-        }
-
-        // For static HTML CSS/JS targets, also surface the already-generated HTML host entry's DOM contract
-        // even when Blueprinter declared the asset link on index.html rather than on style.css/script.js.
-        if (!isHtmlTarget && /\.(?:css|scss|js|mjs)$/i.test(normalizedTarget)) {
-          for (const htmlSection of parsedSections) {
-            const normHtml = normalizeProjectPath(htmlSection.file);
-            if (!normHtml.toLowerCase().endsWith('.html')) continue;
-            if (includedDepPaths.has(normHtml.toLowerCase())) continue;
-            const referencesTarget = htmlSection.dependencies.some(
-              (d) => normalizeProjectPath(d).toLowerCase() === normalizedTarget
-            );
-            if (referencesTarget || normHtml.toLowerCase() === 'index.html') {
-              const htmlContent = await readVirtualFile(conversationId, normHtml);
-              if (htmlContent && !isInProgressPlaceholder(htmlContent)) {
-                includedDepPaths.add(normHtml.toLowerCase());
-                const htmlIface = extractDependencyInterface(normHtml, htmlContent);
-                dependencyInterfaces += `${normHtml}:\n${htmlIface}\n`;
-              }
-            }
-          }
-        }
-      }
-    }
-
-    if (!targetSection) {
-      const fileClass = classifyArchitectureFile(normalizeProjectPath(targetFile));
-      const isAllowedFallback =
-        runtimeOptions?.isSetupOperation === true ||
-        fileClass === 'config' ||
-        fileClass === 'schema' ||
-        fileClass === 'documentation';
-      if (!isAllowedFallback) {
-        throw new Error(
-          `Coder preflight failed for "${targetFile}": implementation file is absent from blueprint.md and no fallback is permitted.`
-        );
-      }
-      const archText = await readVirtualFile(conversationId, 'architecture.md');
-      const techStackSummary = archText ? extractMdSection(archText, 'Tech Stack') : '';
-      targetSection = `### File: ${targetFile}\n- **Purpose**: Configuration and build manifest for ${targetFile}\n- **Dependencies**: Grounded from Architecture Tech Stack: ${techStackSummary.replace(/\n+/g, ' ').trim() || 'Required project dependencies'}`;
-    }
-
-    let coderContext = await buildCoderContext(conversationId, targetSection, dependencyInterfaces);
-
-    const existingFileInVfs = await readVirtualFile(conversationId, targetFile);
-    const hasUsableVfsFile = Boolean(
-      existingFileInVfs && !isInProgressPlaceholder(existingFileInVfs) && existingFileInVfs.trim().length > 0
-    );
-    const stagedDraft = !hasUsableVfsFile
-      ? await readStagingDraft(conversationId, targetFile).catch(() => null)
-      : null;
-    const partialSourceContent = hasUsableVfsFile ? existingFileInVfs : stagedDraft?.content || null;
-    const partialSourceBytes = partialSourceContent?.length ?? 0;
-    let partialInflowBlock = '';
-    const repairInstructionsAlreadyHaveTarget = Boolean(
-      customUserContent && customUserContent.includes('(TARGET_FILE:')
-    );
-
-    if (partialSourceContent && !isInProgressPlaceholder(partialSourceContent) && partialSourceContent.trim().length > 0) {
-      const existingClean = sanitizeCoderOutputForFile(partialSourceContent, targetFile);
-      const isCompleteValidSource = existingClean.trim().length > 0;
-
-      if (!isCompleteValidSource && partialSourceContent.trim().length > 50) {
-        partialInflowBlock = `\n\n=== EXISTING PARTIAL / REPAIR IMPLEMENTATION FOR "${targetFile}" ===\n` +
-          `A partial implementation (${partialSourceBytes} bytes) was generated prior to interruption:\n` +
-          `\`\`\`\n${partialSourceContent.slice(0, 8000)}\n\`\`\`\n` +
-          `CRITICAL INSTRUCTION: Inspect this existing partial code. Fix any syntax errors (e.g. unclosed functions or braces), complete any missing sections, and output or write the COMPLETE, VALID file. Do NOT start from scratch unless the partial logic is completely invalid.`;
-      } else if (isCompleteValidSource && !repairInstructionsAlreadyHaveTarget) {
-        const targetSnapshot = existingClean.slice(0, 24000);
-        const wasTruncated = existingClean.length > targetSnapshot.length;
-        coderContext +=
-          `\n\n=== EXISTING TARGET FILE: ${targetFile} ===\n` +
-          `${targetSnapshot}` +
-          (wasTruncated ? '\n[Existing target snapshot truncated at 24,000 characters.]' : '') +
-          `\n=== END EXISTING TARGET FILE ===\n`;
-      }
-    }
-
-    const inflowDesc = partialInflowBlock
-      ? `Blueprint + dependencies + Inflow Partial Attempt (${partialSourceBytes} bytes)`
-      : `Blueprint section + tech stack dependencies (${coderContext.length.toLocaleString()} chars)`;
-
-    onEvent({
-      type: 'AGENT_LOG',
-      agent: 'Coder',
-      message: `📥 Inflow Context for ${targetFile}: ${inflowDesc}`,
+    userContent = await prepareCoderTargetInflow({
+      conversationId,
+      targetFile,
+      userPromptText,
+      attempt,
+      validationError,
+      customUserContent,
+      isSetupOperation: runtimeOptions?.isSetupOperation,
+      onEvent,
     });
-    const retryPrefix =
-      attempt > 1
-        ? `[RETRY ${attempt}/3] Your previous implementation of ${targetFile} had errors:\n${
-            validationError || 'Fix all syntax, import, and logic errors.'
-          }\nPlease fix these issues and output the complete, corrected code.\n\n`
-        : '';
-
-    const langPolicy = getTargetLanguagePolicy(targetFile);
-    const langPolicyBlock = `### Target Language Policy (${langPolicy.language.toUpperCase()})\n` +
-      langPolicy.rules.map(r => `- ${r}`).join('\n');
-
-    userContent =
-      `${retryPrefix}TARGET FILE TO IMPLEMENT: ${targetFile}\n` +
-      `Output ONLY the complete raw source code for "${targetFile}". Do NOT output markdown code fences or headers.\n\n` +
-      `${langPolicyBlock}\n\n` +
-      `${coderContext}${partialInflowBlock}\n\n` +
-      `=== ORIGINAL USER REQUEST ===\nOriginal Request:\n"${userPromptText}"` +
-      `${customUserContent ? `\n\n=== ADDITIONAL DIRECTIVES ===\n${customUserContent}` : ''}`;
 
     const coderBuiltContext = await buildAgentContext({
       conversationId,
@@ -434,9 +310,7 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
       modelTag: resolvedModelTag,
       correlationId: trace.correlationId,
     }).catch((err) => {
-      if (err instanceof Error && err.message.includes('Context Integrity Gate BLOCKED')) {
-        throw err;
-      }
+      if (err instanceof Error && err.message.includes('Context Integrity Gate BLOCKED')) throw err;
       return null;
     });
 
@@ -446,17 +320,12 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
       );
     }
     builtContextRef = coderBuiltContext;
-    if (coderBuiltContext?.userContext) {
-      const committedMatch = coderBuiltContext.userContext.match(
-        /(=== COMMITTED DECISIONS \(BINDING EXECUTION AUTHORITY\) ===[\s\S]*?)(?=\n\n===|\n*$)/
-      );
-      const ssdMatch = coderBuiltContext.userContext.match(
-        /(=== PERSISTENT AGENT MEMORY \(SSD INDEX\) ===[\s\S]*?)(?=\n\n===|\n*$)/
-      );
-      const extraBlocks = [committedMatch?.[1], ssdMatch?.[1]].filter(Boolean).join('\n\n');
-      if (extraBlocks) {
-        userContent = `${userContent}\n\n${extraBlocks}`;
-      }
+    // Append SSD persistent memory index if present without re-running full upstream context assembly
+    const ssdMatch = coderBuiltContext?.userContext?.match(
+      /(=== PERSISTENT AGENT MEMORY \(SSD INDEX\) ===[\s\S]*?)(?=\n\n===|\n*$)/
+    );
+    if (ssdMatch?.[1]) {
+      userContent = `${userContent}\n\n${ssdMatch[1]}`;
     }
   } else {
     const { budget: earlyBudget } = calculateTokenBudget(agentName, ledger);
@@ -475,9 +344,7 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
       correlationId: trace.correlationId,
       customDirectives: customUserContent,
     }).catch((err) => {
-      if (err instanceof Error && err.message.includes('Context Integrity Gate BLOCKED')) {
-        throw err;
-      }
+      if (err instanceof Error && err.message.includes('Context Integrity Gate BLOCKED')) throw err;
       return null;
     });
 
@@ -496,33 +363,28 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
       validationError,
     });
 
+    // Prefer curated builtContext on clean attempt 1 when no upstream artifact string exists; otherwise merge SSD index into legacy inflow
     if (builtContext && !upstreamContext.trim() && attempt === 1 && !validationError) {
       userContent = builtContext.userContext.includes('Original Request:')
         ? builtContext.userContext
         : `${builtContext.userContext}\n\nOriginal Request:\n${userPromptText}`;
     } else if (builtContext?.userContext) {
-      const committedMatch = builtContext.userContext.match(
-        /(=== COMMITTED DECISIONS \(BINDING EXECUTION AUTHORITY\) ===[\s\S]*?)(?=\n\n===|\n*$)/
-      );
       const ssdMatch = builtContext.userContext.match(
         /(=== PERSISTENT AGENT MEMORY \(SSD INDEX\) ===[\s\S]*?)(?=\n\n===|\n*$)/
       );
-      const extras = [
-        committedMatch?.[1] && !legacyComposed.includes('COMMITTED DECISIONS') ? committedMatch[1] : '',
-        ssdMatch?.[1] && !legacyComposed.includes('PERSISTENT AGENT MEMORY') ? ssdMatch[1] : '',
-      ]
-        .filter(Boolean)
-        .join('\n\n');
-      userContent = extras ? `${legacyComposed}\n\n${extras}` : legacyComposed;
+      const extraSsd =
+        ssdMatch?.[1] && !legacyComposed.includes('PERSISTENT AGENT MEMORY') ? ssdMatch[1] : '';
+      userContent = extraSsd ? `${legacyComposed}\n\n${extraSsd}` : legacyComposed;
     } else {
       userContent = legacyComposed;
     }
+    // Prepend dynamic [A — ACTION] / [I — TASK GUIDELINES] RAID+ user block so systemPrompt stays static for KV cache reuse
     if (raidPrompt?.userPrompt) {
       userContent = `${raidPrompt.userPrompt}\n\n${userContent}`;
     }
   }
 
-  // Post-composition Context Integrity Gate on exact assembled EXECUTION prompt bytes
+  // Final post-composition integrity gate verifies combined system + user token budget and provenance before inference
   if (!patchMode) {
     const providerDefaultInputWindow =
       config.provider === 'ollama'
@@ -544,15 +406,11 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
       systemContext: systemInstructions,
       userContext: userContent,
       sourceRefs: (builtContextRef?.sourceRefs || []) as ContextSourceRef[],
-      estimatedInputTokens: estimateTokensForModel(
-        `${systemInstructions}\n${userContent}`,
-        resolvedModelTag
-      ),
+      estimatedInputTokens: estimateTokensForModel(`${systemInstructions}\n${userContent}`, resolvedModelTag),
       maxInputTokens: effectiveMaxInputTokens,
       mandatoryReqCodes: [],
       requiredArtifactNames: [],
       expectedArtifactHashes: {},
-      committedDecisionTitles: [],
       cacheHit: false,
     });
     if (postCompositionReport.status === 'BLOCKED') {
@@ -562,74 +420,27 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
     }
 
     if (raidPrompt && runtimeOptions?.pipelineRunId) {
-      const provenanceTags = [
-        'USER_REQUIREMENT',
-        'WORKSPACE_EVIDENCE',
-        'COMMITTED_DECISION',
-        'AGENT_ASSUMPTION',
-        'UNRESOLVED_DISCUSSION',
-      ].filter((tag) => userContent.includes(`[${tag} |`));
-      const extractBlock = (src: string, marker: string, maxLen = 1200): string => {
-        const idx = src.indexOf(marker);
-        if (idx < 0) return '';
-        const rest = src.slice(idx);
-        const nextIdx = rest.slice(marker.length).search(/\n\[(?:R|I|A|D)\s*—/);
-        const slice = nextIdx >= 0 ? rest.slice(0, marker.length + nextIdx) : rest;
-        return slice.trim().slice(0, maxLen);
-      };
-      const dataSections = Array.from(
-        new Set(
-          Array.from(userContent.matchAll(/^===\s*([^=\n]+?)\s*===$/gm)).map((m) => m[1].trim())
-        )
-      ).slice(0, 16);
-
-      import('./pipeline-events')
-        .then(({ appendPipelineEvent }) =>
-          appendPipelineEvent({
-            conversationId,
-            pipelineRunId: runtimeOptions.pipelineRunId!,
-            eventType: 'RAID_PROMPT_COMPOSED',
-            stageName: agentName,
-            payload: {
-              agentName,
-              role: agentDef.role,
-              autonomyTier: agentDef.autonomyTier,
-              modelTag: resolvedModelTag,
-              mode: 'EXECUTION',
-              targetFile: canonicalTargetFile || null,
-              systemPromptHash: raidPrompt.systemPrefixHash,
-              promptVersion: raidPrompt.promptVersion,
-              policyVersion: raidPrompt.policyVersion,
-              provenanceTags,
-              dataSections,
-              integrityStatus: postCompositionReport.status,
-              integrityChecksPassed: postCompositionReport.checksPassed,
-              integrityWarnings: postCompositionReport.warnings,
-              cacheHit: Boolean(builtContextRef?.cacheHit),
-              estimatedInputTokens: builtContextRef?.estimatedInputTokens ?? null,
-              rolePreview: extractBlock(raidPrompt.systemPrompt, '[R — ROLE]', 600),
-              guardrailsPreview: extractBlock(raidPrompt.systemPrompt, '[I — MANDATORY GUARDRAILS]', 1200),
-              guidelinesPreview: [
-                extractBlock(raidPrompt.systemPrompt, '[I — CORE MODE GUIDELINES', 800),
-                extractBlock(raidPrompt.userPrompt, '[I — TASK GUIDELINES]', 800),
-              ]
-                .filter(Boolean)
-                .join('\n\n'),
-              actionPreview: extractBlock(raidPrompt.userPrompt, '[A — ACTION]', 800),
-              dataPreview: userContent.slice(0, 2000),
-            },
-          })
-        )
-        .catch(() => {});
+      emitRaidPromptTelemetry({
+        conversationId,
+        pipelineRunId: runtimeOptions.pipelineRunId,
+        agentName,
+        agentDef,
+        resolvedModelTag,
+        canonicalTargetFile,
+        raidPrompt,
+        userContent,
+        postCompositionReport,
+        cacheHit: Boolean(builtContextRef?.cacheHit),
+        estimatedInputTokens: builtContextRef?.estimatedInputTokens ?? null,
+      });
     }
   }
   markTraceTimestamp(trace.correlationId, 'promptConstructionEndAt');
 
   let requiredArtifactNames: string[] = [];
   try {
-    const contract = getStageContract(agentName);
-    requiredArtifactNames = contract.inputArtifacts.map((i) => i.name);
-  } catch (e) {
+    requiredArtifactNames = getStageContract(agentName).inputArtifacts.map((i) => i.name);
+  } catch {
     requiredArtifactNames = [];
   }
 
@@ -644,11 +455,11 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
     })),
   };
 
+  // Fail fast if Architect did not receive its required upstream contract artifacts (e.g., plan.md / requirements.md)
   if (agentName === 'Architect' && !patchMode) {
     const missingRequiredContext = contextTelemetry.requiredArtifactsPresent
       .filter((item) => !item.included)
       .map((item) => item.artifact);
-
     if (missingRequiredContext.length > 0) {
       throw new Error(
         `Architect context invariant violated. Required artifacts were not included in the inference input: ${missingRequiredContext.join(', ')}`
@@ -671,13 +482,10 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
       : `Agent ${agentName} started (Attempt ${attempt}/3)... Estimated tokens: ${budget}`
   );
 
-  // Live progress streams exclusively via AGENT_STREAM_PROGRESS events; keep VirtualFile untouched until validated commit.
-
   const resolvedInflowArtifacts = requiredArtifactNames.map((art) => ({
     name: art,
     included: userContent.includes(`=== ARTIFACT: ${art} ===`),
   }));
-
   const inflowItemsList = patchMode
     ? [
         patchMode.artifactName,
@@ -685,7 +493,7 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
         ...(patchMode.batchLabel ? [`Sections: ${patchMode.batchLabel}`] : []),
       ]
     : [
-        ...(resolvedInflowArtifacts.filter((a) => a.included).map((a) => a.name)),
+        ...resolvedInflowArtifacts.filter((a) => a.included).map((a) => a.name),
         ...(userContent.includes('Original Request:') || !upstreamContext.trim() ? ['User Prompt'] : []),
         ...(customUserContent ? ['Directives/Repair Feedback'] : []),
       ];
@@ -694,18 +502,18 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
     ? patchMode.revisionPacket.length + patchMode.directives.length + (patchMode.upstreamHints?.length || 0)
     : upstreamContext.length + userPromptText.length;
 
-  const inflowDesc = inflowItemsList.length > 0
-    ? `[${inflowItemsList.join(', ')}] (${inflowCharCount.toLocaleString()} chars)`
-    : upstreamContext.trim().length > 0
-    ? `Upstream specifications (${upstreamContext.length.toLocaleString()} chars)`
-    : userPromptText
-    ? `User Prompt (${userPromptText.length.toLocaleString()} chars)`
-    : 'System Directives';
+  const inflowDesc =
+    inflowItemsList.length > 0
+      ? `[${inflowItemsList.join(', ')}] (${inflowCharCount.toLocaleString()} chars)`
+      : upstreamContext.trim().length > 0
+      ? `Upstream specifications (${upstreamContext.length.toLocaleString()} chars)`
+      : userPromptText
+      ? `User Prompt (${userPromptText.length.toLocaleString()} chars)`
+      : 'System Directives';
 
   const resolvedInflowFiles = patchMode
     ? [patchMode.artifactName]
     : resolvedInflowArtifacts.filter((a) => a.included).map((a) => a.name);
-  const availableToolNames = permittedTools.map((t) => t.name);
 
   const evtReadingInflow = {
     type: 'AGENT_INFLOW_READING',
@@ -721,7 +529,7 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
       inflow: inflowDesc,
       inflowArtifacts: inflowItemsList,
       inflowFiles: resolvedInflowFiles,
-      availableTools: availableToolNames,
+      availableTools: permittedTools.map((t) => t.name),
       targetFile: canonicalTargetFile,
       fileIndex: runtimeOptions?.fileIndex,
       totalFiles: runtimeOptions?.totalFiles,
@@ -819,9 +627,9 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
     );
   }
 
+  // If Coder mutated targetFile directly via write_file/apply_diff, read authoritative VFS content instead of raw LLM text
   const normTargetFile = targetFile ? normalizeProjectPath(targetFile) : '';
   let mutatedTargetViaTool = false;
-
   let finalContent: string;
   if (agentName === 'Coder') {
     if (
@@ -839,107 +647,46 @@ You have access to authorized workspace tools (${permittedTools.map((t) => t.nam
       finalContent = sanitizeCoderOutputForFile(rawResponse, targetFile);
     }
   } else {
+    // Strip unexpected preamble/fences and enforce canonical first header for markdown specification stages
     finalContent = sanitizeStageOutput(rawResponse, patchMode ? undefined : EXPECTED_FIRST_HEADERS[agentName]);
   }
 
-  // Commit output artifacts/memory ONLY when not buffered; buffered stages persist on validation acceptance.
+  // Defer VFS/ledger commit when bufferVfsWrites is active so validation gates can inspect candidate output first
   const shouldCommitPersistence = persistOutput && !runtimeOptions?.bufferVfsWrites;
-  const outputFilename = VFS_OUTPUT_MAP[agentName];
-  if (outputFilename && shouldCommitPersistence) {
-    const runId =
-      runtimeOptions?.pipelineRunId ||
-      (await findPipelineRunIdForConversation(conversationId)) ||
-      'system-run';
-    await writeVirtualFile(conversationId, outputFilename, finalContent, {
-      pipelineRunId: runId,
-      allowControlPlane: true,
-    });
-  } else if (!shouldCommitPersistence && (canonicalTargetFile || outputFilename)) {
-    void writeStagingDraft({
-      conversationId,
-      filePath: canonicalTargetFile || outputFilename!,
-      stageName: agentName,
-      content: finalContent,
-    }).catch(() => {});
-  }
-
   const durationMs = Date.now() - startTime;
   const estimatedTokens = Math.round((systemInstructions.length + userContent.length + finalContent.length) / 4);
 
-  const STAGE_TELEMETRY_STATUS = shouldCommitPersistence ? 'Completed' : 'CandidateGenerated';
-  // Run independent post-inference telemetry & history persistence concurrently
-  const [, , inferenceId] = await Promise.all([
-    writeRichTelemetryLog({
-      conversationId,
-      agentName,
-      status: STAGE_TELEMETRY_STATUS,
-      richLog: {
-        telemetryType: 'rich_step_log',
-        correlationId: trace.correlationId,
-        executionMemory: { stage: agentName, buffered: !shouldCommitPersistence },
-        orchestration: {
-          durationMs,
-          toolIterations,
-          toolCallCount: toolExecutions.length,
-          mutatedFiles,
-        },
-        inflow: { systemInstructions, userContent, context: contextTelemetry },
-        thought: finalContent,
-        ...(toolExecutions.length > 0 ? { toolExecutions } : {}),
-        model: resolvedModelTag,
-        budget,
-        timeoutMs,
-      },
-    }),
-    shouldCommitPersistence
-      ? writeAgentOutput({
-          conversationId,
-          agentName,
-          stage: agentName,
-          schemaVersion: '2.0.0',
-          model: resolvedModelTag,
-          validatedJson: { content: finalContent },
-          executionTime: durationMs,
-          tokenUsage: estimatedTokens,
-          attempt,
-        })
-      : Promise.resolve(null),
-    shouldCommitPersistence
-      ? writeExecutiveMemoryRecord({
-          conversationId,
-          agentName,
-          contentMd: finalContent,
-          filePath: targetFile,
-          tokenCount: estimatedTokens,
-          durationMs,
-          consumedInferenceIds: [],
-        })
-      : Promise.resolve('buffered'),
-    writeHistoryLog(
-      conversationId,
-      agentName,
-      STAGE_TELEMETRY_STATUS,
-      canonicalTargetFile
-        ? `Agent ${agentName} ${shouldCommitPersistence ? 'completed' : 'generated candidate for'} file "${canonicalTargetFile}"${runtimeOptions?.fileIndex && runtimeOptions?.totalFiles ? ` (${runtimeOptions.fileIndex} of ${runtimeOptions.totalFiles})` : ''} in ${durationMs}ms (${finalContent.length} bytes generated${toolExecutions.length > 0 ? `, ${toolExecutions.length} tool call(s)` : ''}). Estimated tokens: ${estimatedTokens}`
-        : `Agent ${agentName} ${shouldCommitPersistence ? 'completed' : 'generated candidate'} in ${durationMs}ms (${finalContent.length} bytes generated${toolExecutions.length > 0 ? `, ${toolExecutions.length} tool call(s)` : ''}). Estimated tokens: ${estimatedTokens}`
-    ),
-  ]);
+  const inferenceId = await persistAgentRunOutcome({
+    conversationId,
+    pipelineRunId: runtimeOptions?.pipelineRunId,
+    agentName,
+    targetFile,
+    canonicalTargetFile,
+    outputFilename: VFS_OUTPUT_MAP[agentName],
+    shouldCommitPersistence,
+    systemInstructions,
+    userContent,
+    contextTelemetry,
+    rawResponse,
+    finalContent,
+    resolvedModelTag,
+    budget,
+    timeoutMs,
+    durationMs,
+    estimatedTokens,
+    attempt,
+    toolIterations,
+    toolExecutions,
+    mutatedFiles,
+    correlationId: trace.correlationId,
+    ledger,
+    fileIndex: runtimeOptions?.fileIndex,
+    totalFiles: runtimeOptions?.totalFiles,
+  });
 
   markTraceTimestamp(trace.correlationId, 'artifactPersistedAt');
   markTraceTimestamp(trace.correlationId, 'completedAt');
   recordTraceMetrics(trace.correlationId, { status: 'COMPLETED' });
-
-  // 2. Synchronize in-flight ledger ONLY when committed (buffered stages update ledger on acceptance)
-  const fieldName = (OWNERSHIP as any)[agentName]?.[0];
-  if (fieldName && ledger && shouldCommitPersistence) {
-    if (agentName === 'Coder' && targetFile) {
-      const currentCoder = ledger.read('coder') || {};
-      currentCoder[targetFile] = { content: finalContent };
-      (ledger.getState() as any).coder = currentCoder;
-    } else {
-      (ledger.getState() as any)[fieldName] = { content: finalContent };
-    }
-  }
 
   onEvent({
     type: 'AGENT_LOG',

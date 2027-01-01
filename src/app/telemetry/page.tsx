@@ -1,5 +1,12 @@
 'use client';
 
+/**
+ * @fileoverview Telemetry Dashboard page.
+ * Displays live pipeline execution status, runtime inference/cache/SSD pool performance
+ * metrics, the 11-stage Pipeline X-Ray & RAID+ internals strip, tool/latency/token charts,
+ * and a filterable audit log table with a multi-tab step inspector.
+ */
+
 import React, { useState, useEffect } from 'react';
 import { useApp } from '@/context/AppContext';
 import { AgentModelBadge, AgentModelRoutingTable } from '@/components/AgentModelBadge';
@@ -17,6 +24,9 @@ import {
   Download,
 } from 'lucide-react';
 
+/**
+ * Single pipeline execution log entry returned by `/api/conversations/[id]`.
+ */
 interface LogRecord {
   id: string;
   conversationId: string;
@@ -26,6 +36,9 @@ interface LogRecord {
   createdAt: string;
 }
 
+/**
+ * Aggregated pipeline telemetry payload returned by `/api/conversations/[id]/telemetry`.
+ */
 interface TelemetryData {
   totalTokens: number;
   avgLatency: number;
@@ -107,6 +120,9 @@ interface TelemetryData {
   };
 }
 
+/**
+ * Host runtime, cache hit-rate, percentile latency, and SSD pool snapshot returned by `/api/performance`.
+ */
 interface RuntimePerfData {
   telemetry?: {
     cacheHitRate?: number;
@@ -145,6 +161,10 @@ interface RuntimePerfData {
   };
 }
 
+/**
+ * Telemetry Dashboard page component for inspecting pipeline metrics, RAID+ prompt layers,
+ * and execution audit logs.
+ */
 export default function TelemetryDashboard() {
   const { activeId, setActiveId, setActiveTitle, agentModels } = useApp();
   const [logsList, setLogsList] = useState<LogRecord[]>([]);
@@ -161,6 +181,9 @@ export default function TelemetryDashboard() {
   const [runtimePerf, setRuntimePerf] = useState<RuntimePerfData | null>(null);
   const [telemetrySubTab, setTelemetrySubTab] = useState<'inflow' | 'thought' | 'outflow' | 'orchestration' | 'schema' | 'ledger' | 'memory' | 'raid'>('inflow');
 
+  /**
+   * Classifies a raw log record into a high-level telemetry category for filtering and badge coloring.
+   */
   const categorizeLog = (log: LogRecord): string => {
     const stage = (log.stage || '').toLowerCase();
     const text = (log.logs || '').toLowerCase();
@@ -183,6 +206,10 @@ export default function TelemetryDashboard() {
     return 'LLM Specialist Inference';
   };
 
+  /**
+   * Extracts execution duration in milliseconds from either structured `rich_step_log` JSON
+   * or a fallback `"in <N>ms"` regex match.
+   */
   const getLogDuration = (log: LogRecord): number => {
     if (log.logs.trim().startsWith('{') && log.logs.includes('"telemetryType":"rich_step_log"')) {
       try {
@@ -195,6 +222,7 @@ export default function TelemetryDashboard() {
   };
 
   // Fetch list of conversations to support switching projects in telemetry
+  // Adaptive polling loop: 4s cadence while pipeline is Active, 5s otherwise
   useEffect(() => {
     fetch('/api/conversations')
       .then((res) => {
@@ -206,6 +234,9 @@ export default function TelemetryDashboard() {
       .catch(() => {});
   }, []);
 
+  /**
+   * Fetches global runtime performance plus conversation history and telemetry for `activeId`.
+   */
   const fetchTelemetryAndLogs = async () => {
     fetch('/api/performance')
       .then((r) => (r.ok ? r.json() : null))
@@ -248,6 +279,10 @@ export default function TelemetryDashboard() {
     }
   };
 
+  /**
+   * Serializes the currently loaded log records (expanding embedded `rich_step_log` JSON)
+   * and triggers a browser JSON file download.
+   */
   const downloadLogs = () => {
     if (!logsList || logsList.length === 0) return;
     const formattedData = logsList.map((log) => {
@@ -277,6 +312,7 @@ export default function TelemetryDashboard() {
     URL.revokeObjectURL(url);
   };
 
+  // Adaptive polling loop: 4s cadence while pipeline is Active, 5s otherwise
   useEffect(() => {
     fetchTelemetryAndLogs();
 
@@ -330,6 +366,7 @@ export default function TelemetryDashboard() {
     };
   }, [activeId]);
 
+  // Apply status, category, and free-text filters followed by the active sort comparator
   const filteredLogs = logsList
     .filter((log) => {
       const isOk = ['success', 'completed', 'started', 'skipped'].includes((log.status || '').toLowerCase());
@@ -365,6 +402,9 @@ export default function TelemetryDashboard() {
       return 0;
     });
 
+  /**
+   * Builds a CSS `conic-gradient` string representing per-agent token usage shares.
+   */
   const getTokenPieGradient = () => {
     if (!telemetry || telemetry.tokenUsage.length === 0) {
       return 'conic-gradient(#475569 0% 100%)';

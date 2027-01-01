@@ -1,5 +1,16 @@
+/**
+ * @fileoverview Contract compatibility, version comparison, and artifact freshness checks.
+ *
+ * Ensures upstream inputs and produced outputs match expected contract names,
+ * semantic version minimums, persisted content hashes, and dependency fingerprints
+ * before a stage is permitted to consume or commit artifacts.
+ */
 import { StageInputArtifact } from './registry';
 
+/**
+ * Snapshot of an artifact's persisted metadata and current hash/fingerprint state
+ * used to verify whether it can be safely consumed downstream.
+ */
 export interface ProducedArtifactInfo {
   name: string;
   contract: string;
@@ -13,6 +24,9 @@ export interface ProducedArtifactInfo {
   expectedArtifactVersion: number;
 }
 
+/**
+ * Compares two dot-separated version strings numerically (`1` if `v1 > v2`, `-1` if `v1 < v2`, `0` if equal).
+ */
 export function compareVersions(v1: string, v2: string): number {
   const parts1 = v1.split('.').map((p) => parseInt(p, 10) || 0);
   const parts2 = v2.split('.').map((p) => parseInt(p, 10) || 0);
@@ -27,6 +41,10 @@ export function compareVersions(v1: string, v2: string): number {
   return 0;
 }
 
+/**
+ * Checks whether a produced artifact satisfies any matching entry in `required` by
+ * verifying contract name equality and minimum semantic version.
+ */
 export function checkArtifactCompatibility(params: {
   produced: { name: string; contract: string; version: string };
   required: StageInputArtifact[];
@@ -50,6 +68,9 @@ export function checkArtifactCompatibility(params: {
   return { compatible: true };
 }
 
+/**
+ * Asserts artifact compatibility and throws a formatted blocking error if incompatible.
+ */
 export function assertArtifactCompatibility(params: {
   produced: { name: string; contract: string; version: string };
   required: StageInputArtifact[];
@@ -63,6 +84,9 @@ export function assertArtifactCompatibility(params: {
   }
 }
 
+/**
+ * Aggregated result of evaluating all stage input policies against resolved artifacts.
+ */
 export interface InputPolicyCheckResult {
   compatible: boolean;
   errors: string[];
@@ -70,6 +94,10 @@ export interface InputPolicyCheckResult {
   fallbacksUsed: string[];
 }
 
+/**
+ * Evaluates a stage's `requiredInputs` against `resolvedInputs`, enforcing `BLOCK`,
+ * `USE_FALLBACK`, and `WARN` missing-input policies as well as contract/version checks.
+ */
 export function checkInputPolicyCompatibility(params: {
   stageName: string;
   requiredInputs: StageInputArtifact[];
@@ -81,6 +109,7 @@ export function checkInputPolicyCompatibility(params: {
 
   for (const req of params.requiredInputs) {
     const resolved = params.resolvedInputs[req.name];
+    // Default to BLOCK when an input omits missingBehaviour so required inputs fail closed.
     const missingBehaviour = req.missingBehaviour || 'BLOCK';
 
     if (!resolved) {
@@ -121,6 +150,9 @@ export function checkInputPolicyCompatibility(params: {
   };
 }
 
+/**
+ * Asserts that all resolved inputs satisfy the stage's input policy, throwing the first error otherwise.
+ */
 export function assertInputCompatibility(params: {
   stageName: string;
   requiredInputs: StageInputArtifact[];
@@ -132,6 +164,9 @@ export function assertInputCompatibility(params: {
   }
 }
 
+/**
+ * Asserts that a stage's produced output matches the expected contract name and minimum version.
+ */
 export function assertOutputCompatibility(params: {
   stageName: string;
   expectedOutput: { name: string; contract: string; version: string };
@@ -149,6 +184,10 @@ export function assertOutputCompatibility(params: {
   }
 }
 
+/**
+ * Verifies that an artifact is `ACCEPTED`, uncorrupted (hash match), fresh (dependency
+ * fingerprint match), and at the expected monotonic artifact version.
+ */
 export function verifyArtifactConsumable(artifact: ProducedArtifactInfo): { consumable: boolean; reason?: string } {
   if (artifact.status !== 'ACCEPTED') {
     return { consumable: false, reason: `Artifact status is ${artifact.status}, expected ACCEPTED` };
@@ -165,6 +204,10 @@ export function verifyArtifactConsumable(artifact: ProducedArtifactInfo): { cons
   return { consumable: true };
 }
 
+/**
+ * Asserts that a persisted stage artifact is `ACCEPTED` and matches `expectedDependencyFingerprint`,
+ * preventing downstream stages from consuming stale upstream revisions.
+ */
 export function assertArtifactFreshForStage(params: {
   artifact: {
     filePath: string;

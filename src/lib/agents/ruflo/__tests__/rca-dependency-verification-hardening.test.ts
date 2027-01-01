@@ -1,3 +1,9 @@
+/**
+ * @fileoverview Regression test suite for Root-Cause Analysis (RCA) dependency and verification hardening.
+ * Covers blueprint dependency parsing and cycle detection, topological Coder execution ordering vs.
+ * static HTML exception, compile-time VFS dependency preflight, AST external package scanning, and
+ * persisted `VerificationRun` authority enforcement in `coordinateRepair`.
+ */
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { prisma } from '../../../db';
@@ -29,10 +35,14 @@ import { StageLedger, loadExecutiveMemory } from '../memory';
 import * as CoderRegistry from '../registry/Coder';
 import * as DebuggerRegistry from '../registry/Debugger';
 
+// Suite covering blueprint dependency graphs, Coder safeguards, package AST scanning, and VerificationRun integrity
 describe('RCA Remediation: Dependency Graph, Coder Context, AST Package Scanner & Verification Authority', () => {
   const prefix = `rca-hardening-${Date.now()}`;
   const createdConvIds: string[] = [];
 
+  /**
+   * Seeds a Conversation, leased PipelineRun, accepted Architect/Blueprinter contracts, and a RUNNING StageExecution.
+   */
   async function createSeededConversation(
     suffix: string,
     stage: string = 'Coder',
@@ -158,7 +168,9 @@ describe('RCA Remediation: Dependency Graph, Coder Context, AST Package Scanner 
     }
   });
 
+  // Section 1: Blueprint parser alignment, Next.js non-HTML behavior, alias resolution, and cycle rejection
   describe('1. Canonical Blueprint Dependency Parsing & Graph Validation', () => {
+    // Verifies both parseBlueprintContract and parseBlueprintFiles agree on multi-line dependencies
     it('parses multiline bullets (1+ space indent), strips ./ and /, ignores hyphenated field prose, and matches across both parsers', () => {
       const bp = `### file: src/pages/Home.tsx (Main View)
 - **Owner Module**: UI Module
@@ -211,6 +223,7 @@ describe('RCA Remediation: Dependency Graph, Coder Context, AST Package Scanner 
       assert.equal(graphVal.valid, true, `Expected valid graph, got: ${graphVal.errors.join('; ')}`);
     });
 
+    // Ensures Next.js App Router + Prisma blueprints do not synthesize a bogus index.html entry
     it('does not inject phantom index.html into Next.js src/app + Prisma blueprints', () => {
       const nextPrismaBlueprint = `### File: next.config.mjs
 - **Owner Module**: Config/Setup
@@ -242,6 +255,7 @@ describe('RCA Remediation: Dependency Graph, Coder Context, AST Package Scanner 
       assert.equal(graphVal.valid, true, `Unexpected boundary errors: ${graphVal.errors.join('; ')}`);
     });
 
+    // Verifies .scss/.mjs/.cjs/.sql/.html classification and default ~/ alias resolution
     it('supports broader local file extensions and preserves ~/ alias in tsconfig without explicit paths', () => {
       for (const extFile of ['theme.scss', 'seed.mjs', 'config.cjs', 'schema.sql', 'layout.html']) {
         assert.equal(classifyBlueprintDependency(extFile), 'LOCAL_FILE', `Expected ${extFile} to be LOCAL_FILE`);
@@ -258,6 +272,7 @@ describe('RCA Remediation: Dependency Graph, Coder Context, AST Package Scanner 
       assert.equal(resolvedAlias, 'src/lib/client.ts');
     });
 
+    // Rejects blueprint dependency cycles and unapproved file references at Blueprinter acceptance
     it('rejects cyclic dependencies and unapproved architecture files during Blueprinter stage acceptance', async () => {
       const archMd = `### Tech Stack
 - **Frontend**: TypeScript
@@ -353,7 +368,9 @@ project-root/
     });
   });
 
+  // Section 2: Topological Coder ordering, static HTML DOM-ID forwarding, and VFS preflight safeguards
   describe('2. Topological Ordering vs Static HTML Exception & Coder Context Safeguards', () => {
+    // Orders dependency providers ahead of consumers regardless of alphabetical file path
     it('orders TypeScript/React providers before consumers even when consumer sorts alphabetically first', () => {
       const bp = `### File: src/app.ts
 - **Owner Module**: Core
@@ -375,6 +392,7 @@ project-root/
       assert.deepEqual(res.orderedFiles, ['src/z_provider.ts', 'src/app.ts']);
     });
 
+    // Generates index.html first in static HTML projects and forwards its DOM IDs to script.js
     it('applies Static HTML exception: processes index.html first and passes HTML DOM IDs to CSS/JS without failing preflight', async () => {
       const { convId, runId, seedExecId } = await createSeededConversation('static-html');
       const staticBp = `### File: index.html
@@ -483,6 +501,7 @@ project-root/
       assert.match(jsPromptCaptured, /lantern-grid/, 'script.js must receive DOM IDs extracted from index.html');
     });
 
+    // Fails closed on missing VFS dependencies, ignores placeholders, and avoids duplicate TARGET_FILE injection
     it('fails closed on missing compile-time VFS dependencies and prevents duplicate target injection', async () => {
       const { convId, runId, seedExecId } = await createSeededConversation('coder-safeguards');
       const tsBp = `### File: src/app.ts
@@ -655,7 +674,9 @@ project-root/
     });
   });
 
+  // Section 3: AST extraction of external npm package imports vs Node built-ins and path aliases
   describe('3. TypeScript AST External Package Dependency Scanner', () => {
+    // Extracts static/dynamic/CJS npm packages while ignoring node: built-ins, subpaths, and aliases
     it('detects ESM imports, re-exports, dynamic imports, and CommonJS require while excluding Node built-ins and aliases', () => {
       const files = {
         'src/index.ts': `
@@ -701,7 +722,9 @@ project-root/
     });
   });
 
+  // Section 4: Persisted VerificationRun authority, stage warnings, prompt invariants, and cycle budget caps
   describe('4. VerificationRun Authority, Stage Acceptance Warnings & Prompt Alignment', () => {
+    // Rejects missing, failed, or hash-stale VerificationRun rows when enforcing persisted verification
     it('enforces persisted VerificationRun integrity against missing, failed, or stale records while accepting valid PASS', async () => {
       const { convId, runId, seedExecId } = await createSeededConversation('verification-authority', 'Tester');
       await writeVirtualFile(convId, 'src/index.ts', 'export const ok = true;\n', {
@@ -811,6 +834,7 @@ project-root/
       });
     });
 
+    // Verifies ACCEPTED != PASS warning semantics and Coder/Debugger system prompt invariants
     it('emits explicit ACCEPTED != PASS warnings on Tester/Debugger acceptance and keeps Coder/Debugger prompts consistent', async () => {
       const hash = 'f'.repeat(64);
       const failTester = await validateStageCandidate({
@@ -852,6 +876,7 @@ project-root/
       assert.ok(!DebuggerRegistry.systemPrompt.includes('build, or test verification available'));
     });
 
+    // Verifies maxCycles < 1 throws immediately and exhausting maxCycles terminates with BUDGET_EXCEEDED
     it('halts terminally with BUDGET_EXCEEDED when repair cycles are exhausted and rejects maxCycles < 1', async () => {
       const { convId, runId } = await createSeededConversation('cycle-budget', 'Tester');
 

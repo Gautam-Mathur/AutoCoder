@@ -1,5 +1,11 @@
 'use client';
 
+/**
+ * @fileoverview Persistent left-hand navigation sidebar component.
+ * Displays provider readiness status, a "New Project" reset action, primary route links,
+ * and footer links to Documentation and Support.
+ */
+
 import React from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
@@ -7,7 +13,6 @@ import { useApp } from '@/context/AppContext';
 import {
   LayoutDashboard,
   Terminal,
-  MessagesSquare,
   Activity,
   HeartPulse,
   Settings,
@@ -18,16 +23,19 @@ import {
   CheckCircle,
 } from 'lucide-react';
 
+/**
+ * Left navigation sidebar rendered inside the root shell layout.
+ */
 export default function Sidebar() {
   const pathname = usePathname();
   const { activeId, setActiveId, provider, providerConnected } = useApp();
   const providerLabel =
     provider === 'openai' ? 'OpenAI' : provider === 'anthropic' ? 'Anthropic' : 'Ollama';
 
+  /** Primary application navigation routes, preserving the active workspace ID when present. */
   const menuItems = [
     { name: 'Dashboard', path: '/', icon: LayoutDashboard },
     { name: 'Workspace', path: activeId ? `/workspace?id=${activeId}` : '/workspace', icon: Terminal },
-    { name: 'Meeting Room', path: activeId ? `/meeting-room?id=${activeId}` : '/meeting-room', icon: MessagesSquare },
     { name: 'Telemetry', path: '/telemetry', icon: Activity },
     { name: 'Health', path: '/health', icon: HeartPulse },
     { name: 'Settings', path: '/settings', icon: Settings },

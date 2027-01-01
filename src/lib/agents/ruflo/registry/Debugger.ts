@@ -1,6 +1,20 @@
+/**
+ * @module registry/Debugger
+ * Agent definition for the Debugger repair stage, invoked during Tester or
+ * audit remediation cycles to apply minimal safe patches and emit a structured
+ * Markdown repair report.
+ */
+
+/** Canonical stage/agent name identifier. */
 export const name = 'Debugger';
+
+/** Low sampling temperature for surgical, minimal-diff bug fixes. */
 export const temperature = 0.2;
+
+/** Maximum output token budget for tool-assisted repair and Markdown summary. */
 export const maxTokens = 4096;
+
+/** Read, diff-patch, verification, and memory lookup tools permitted during repair cycles. */
 export const allowedTools: string[] = [
   'read_file',
   'apply_diff',
@@ -13,12 +27,9 @@ export const allowedTools: string[] = [
   'memory_query',
   'memory_read',
   'memory_list',
-  'meeting_room_get_context',
-  'meeting_room_get_messages',
-  'meeting_room_send_message',
-  'meeting_room_mention_agent',
 ];
 
+/** System prompt instructing Debugger on surgical repair protocol and verification authority boundaries. */
 export const systemPrompt = `You are a surgical code repair agent. Resolve reported syntax, type, build, or test failures with minimal safe edits, verify via workspace tools, and produce a concise Markdown repair report.
 
 IMPORTANT VERIFICATION AUTHORITY:

@@ -1,3 +1,8 @@
+/**
+ * @fileoverview Tests for hardware-aware RAM/iGPU budget enforcement and 5GB SSD cache acceleration.
+ * Verifies `computeHardwareInferenceEnvelope`, `evictOtherModelsIfLowRam`, LRU SSD cache
+ * eviction, L2 SSD context-pack fallback after L1 flush, and AST summary caching.
+ */
 import { after, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
@@ -27,9 +32,9 @@ import {
 } from '../context';
 import { buildLogicFlowFromSnapshot } from '../logic-flow-builder';
 import { deleteConversationMemoryDir } from '../memory-storage';
-import { runContinuousDeliberativeConsensus } from '../meeting-room';
 import type { InferenceOptions } from '../../inference';
 
+// Suite covering 20GB RAM / 1GB iGPU runtime limits and 5GB fixed SSD cache mechanics
 describe('Hardware Budget (20GB RAM + 1GB iGPU) & 5GB Fixed SSD Cache Acceleration', () => {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'autocoder-ssd-5gb-'));
   const prevMemDir = process.env.AUTOCODER_MEMORY_DIR;
@@ -56,6 +61,7 @@ describe('Hardware Budget (20GB RAM + 1GB iGPU) & 5GB Fixed SSD Cache Accelerati
     fs.rmSync(tempRoot, { recursive: true, force: true });
   });
 
+  // Verifies 20GB RAM / 1GB iGPU / 5GB SSD defaults, context sizing, and resident model eviction
   it('1. Enforces default 20GB RAM, 1GB iGPU, 5GB SSD budgets and tunes Ollama options safely', async () => {
     assert.strictEqual(DEFAULT_HARDWARE_AWARE_CONFIG.maxRamBudgetMb, 20480);
     assert.strictEqual(DEFAULT_HARDWARE_AWARE_CONFIG.gpuVramBudgetMb, 1024);
@@ -111,6 +117,7 @@ describe('Hardware Budget (20GB RAM + 1GB iGPU) & 5GB Fixed SSD Cache Accelerati
     assert.deepStrictEqual(evicted, ['gemma3:12b']);
   });
 
+  // Verifies LRU eviction removes cold blobs when SSD budget is exceeded while keeping hot keys
   it('2. Enforces fixed SSD quota via LRU eviction and preserves hot entries', async () => {
     const capBytes = 8192;
     const largeChunk = 'X'.repeat(2400);
@@ -177,6 +184,7 @@ describe('Hardware Budget (20GB RAM + 1GB iGPU) & 5GB Fixed SSD Cache Accelerati
     assert.ok(stats.hitCount >= 1);
   });
 
+  // Verifies L2 SSD context packs survive L1 RAM eviction and AST summaries populate L2 cache
   it('3. Serves L2 SSD Context Packs after L1 RAM cache flush and accelerates repeated AST graph builds', async () => {
     const convId = `test-ssd-l2-${Date.now()}`;
     createdConvIds.push(convId);
@@ -269,6 +277,7 @@ describe('Hardware Budget (20GB RAM + 1GB iGPU) & 5GB Fixed SSD Cache Accelerati
     assert.ok(stats.buckets['ast-summaries'].bytes > 0);
   });
 
+  // Verifies selective eviction unloads the heaviest co-resident model first before loading a 14B model
   it('4. Keeps small fast chat model co-resident with 14B inside 20GB and selectively evicts heaviest excess', async () => {
     type EvictFetch = NonNullable<Parameters<typeof evictOtherModelsIfLowRam>[0]['fetchImpl']>;
     const evicted: string[] = [];
@@ -305,115 +314,5 @@ describe('Hardware Budget (20GB RAM + 1GB iGPU) & 5GB Fixed SSD Cache Accelerati
       !res.evictedModels.includes('qwen2.5:3b') || res.availableMbBefore < 10600,
       'Lightweight qwen2.5:3b stays co-resident unless free host RAM itself is critically low'
     );
-  });
-
-  it('5. Deliberation passes agentName/COLLABORATION routing and deduplicates repeated topic challenges', async () => {
-    const convId = `test-cdc-dedup-${Date.now()}`;
-    createdConvIds.push(convId);
-
-    await prisma.conversation.create({
-      data: {
-        id: convId,
-        title: 'CDC Routing & Dedup Project',
-        status: 'Active',
-        currentStage: 'Queen',
-        originalPrompt: 'Build an e-commerce store with catalog search functionality.',
-      },
-    });
-    const run = await prisma.pipelineRun.create({
-      data: {
-        conversationId: convId,
-        state: 'RUNNING',
-        currentStage: 'Queen',
-      },
-    });
-
-    const observedOptions: InferenceOptions[] = [];
-    const cdcRes = await runContinuousDeliberativeConsensus({
-      conversationId: convId,
-      pipelineRunId: run.id,
-      topic: 'cdc-dedup-routing',
-      topicTitle: 'Catalog Search Clarification',
-      originalObjective: 'Build an e-commerce store with catalog search functionality.',
-      initialProposalContext: 'Initial Queen directive covering catalog search.',
-      seedAgents: ['Planner', 'Architect', 'Security'],
-      maxRounds: 1,
-      inferenceTurnFn: async (messages, opts = {}) => {
-        observedOptions.push(opts);
-        const sys = messages[0]?.content || '';
-        if (sys.startsWith('You are Queen,')) {
-          return {
-            content: JSON.stringify({
-              action: 'CONCLUDE',
-              updatedInterpretation: 'E-commerce store with keyword and category catalog search',
-              assessmentReason: 'Consolidated catalog search challenge into single resolution',
-              criteria: {
-                objectiveAlignment: true,
-                technicalCoherence: true,
-                feasibility: true,
-                qualityAndSafety: true,
-                reasonedAgreement: true,
-              },
-              resolvedDisagreementIds: ['D1'],
-              finalOutcome: {
-                decision: 'Include keyword + category filter API for catalog search',
-                interpretation: 'E-commerce store with catalog search',
-                rationale: 'Covers all consolidated findings in 1 round',
-                collectiveContributions: ['Consolidated catalog search finding'],
-                rejectedAlternatives: [],
-                unresolvedRisks: [],
-                implementationPlan: ['Specify GET /api/products?q= endpoint'],
-                validationCriteria: ['Verify catalog search filter tests pass'],
-              },
-            }),
-            toolCalls: [],
-            provider: 'ollama',
-            model: 'qwen2.5:3b',
-            durationMs: 1,
-          };
-        }
-
-        const agentVariant = sys.includes('You are Planner')
-          ? 'lack of detail regarding the catalog search functionality'
-          : sys.includes('You are Architect')
-          ? 'lack of specificity regarding the catalog search functionality'
-          : 'insufficient detail regarding the catalog search functionality';
-        return {
-          content: JSON.stringify({
-            message: `I challenge the ${agentVariant}.`,
-            directedTo: 'Queen',
-            stance: 'CHALLENGE',
-            epistemicType: 'TECHNICAL_REASONING',
-            newDisagreement: agentVariant,
-          }),
-          toolCalls: [],
-          provider: 'ollama',
-          model: 'qwen2.5:3b',
-          durationMs: 1,
-        };
-      },
-    });
-
-    assert.strictEqual(cdcRes.status, 'CONCLUDED');
-    assert.strictEqual(observedOptions.length, 4, '3 speakers + 1 Queen synthesis call');
-    for (const opt of observedOptions) {
-      assert.ok(opt.agentName, 'Each CDC inference call must pass agentName');
-      assert.strictEqual(opt.mode, 'COLLABORATION', 'Each CDC inference call must pass mode=COLLABORATION');
-      assert.ok(opt.correlationId, 'Each CDC inference call must pass correlationId for telemetry');
-    }
-
-    const delibRow = await prisma.deliberationState.findUnique({ where: { id: cdcRes.deliberationId } });
-    const disagreements = JSON.parse(delibRow?.disagreementsJson || '[]');
-    assert.strictEqual(
-      disagreements.length,
-      1,
-      `3 paraphrased catalog search challenges must collapse into 1 disagreement (got ${disagreements.length})`
-    );
-    assert.ok(disagreements[0].parties.includes('Planner'));
-    assert.ok(disagreements[0].parties.includes('Architect'));
-    assert.ok(disagreements[0].parties.includes('Security'));
-
-    await prisma.deliberationState.deleteMany({ where: { conversationId: convId } }).catch(() => {});
-    await prisma.meetingRoom.deleteMany({ where: { conversationId: convId } }).catch(() => {});
   });
 });

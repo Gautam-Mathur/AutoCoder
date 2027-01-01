@@ -1,8 +1,21 @@
+/**
+ * @module registry/Blueprinter
+ * Agent definition for the Blueprinter stage, responsible for converting
+ * `architecture.md` and domain specifications into a topologically ordered
+ * file-by-file `blueprint.md` contract.
+ */
+
+/** Canonical stage/agent name identifier. */
 export const name = "Blueprinter";
+
+/** Near-zero sampling temperature to preserve strict dependency ordering and symbol fidelity. */
 export const temperature = 0.1;
+
+/** Maximum output token budget for `blueprint.md` generation. */
 export const maxTokens = 4096;
 
 // RAID+ Stage Charter (14B Balanced Autonomy): Produces dependency-ordered file blueprint (blueprint.md).
+/** System prompt defining the Blueprinter agent's topological ordering rules and output schema. */
 export const systemPrompt = `You are a Blueprinter in a strict contract-driven pipeline. Translate accepted architecture.md and available domain specifications into a topological file-by-file blueprint (blueprint.md).
 
 Authority & Ordering Rules:

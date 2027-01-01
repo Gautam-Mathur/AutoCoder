@@ -1,8 +1,17 @@
 'use client';
 
+/**
+ * @fileoverview Interactive modal and gate overlay components for the Workspace page:
+ * Queen clarification prompts, context conflict resolution, Architect approval gate,
+ * and interrupted/failed pipeline recovery banner.
+ */
+
 import React from 'react';
 import { AlertTriangle, ArrowRight, Gavel, HelpCircle, Play } from 'lucide-react';
 
+/**
+ * Props for `WorkspaceModals`.
+ */
 interface WorkspaceModalsProps {
   needsClarification: boolean;
   clarificationQuestions: string[];
@@ -22,6 +31,10 @@ interface WorkspaceModalsProps {
   onExitHome: () => void;
 }
 
+/**
+ * Conditionally renders blocking modals and floating action panels whenever the
+ * pipeline pauses for user clarification, conflict resolution, gate approval, or error recovery.
+ */
 export function WorkspaceModals({
   needsClarification,
   clarificationQuestions,

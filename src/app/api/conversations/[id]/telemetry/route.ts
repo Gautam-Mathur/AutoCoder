@@ -1,15 +1,35 @@
+/**
+ * @file src/app/api/conversations/[id]/telemetry/route.ts
+ * @description API route (`GET /api/conversations/[id]/telemetry`) aggregating
+ * per-conversation token usage, stage latencies, invocation frequencies, active
+ * `PipelineRun` / `StageExecution` states, non-streaming `PipelineEvent` logs,
+ * and RAID+ prompt/acceptance/scope-grant audit telemetry.
+ */
+
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { verifyConversationOwnership } from '@/lib/auth';
 import { getTierAGrantAuditLog } from '@/lib/agents/ruflo/workspace-policy';
 
+/**
+ * Forces dynamic rendering so telemetry reflects live execution metrics.
+ */
 export const dynamic = 'force-dynamic';
 
+/**
+ * Aggregates execution telemetry, stage progress, and RAID+ audit events for
+ * conversation `id`.
+ *
+ * @param request - Incoming Next.js GET request.
+ * @param context - Route parameters containing the conversation `id`.
+ * @returns JSON telemetry payload or an error response.
+ */
 export async function GET(
   request: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
   try {
+    // Verify caller owns the requested conversation.
     const { id } = await context.params;
     const auth = await verifyConversationOwnership(request, id);
     if (!auth.authorized) {
@@ -35,11 +55,12 @@ export async function GET(
 
     history.forEach((h: any) => {
       const logMsg = h.logs || '';
+      // Prefer structured JSON telemetry logs (`rich_step_log`) when available.
       if (logMsg.trim().startsWith('{') && logMsg.includes('"telemetryType":"rich_step_log"')) {
         try {
           const parsed = JSON.parse(logMsg);
           const stage = parsed.executionMemory?.stage || h.stage;
-          if (stage && stage !== 'System' && stage !== 'Unknown') {
+          if (stage && stage !== 'Unknown' && stage !== 'Pipeline') {
             frequencyMap[stage] = (frequencyMap[stage] || 0) + 1;
             if (parsed.orchestration?.durationMs) {
               latencyHistory.push({
@@ -47,8 +68,9 @@ export async function GET(
                 timeMs: parsed.orchestration.durationMs,
               });
             }
+            // Approximate token count from character length (~4 chars/token) across prompt & response.
             const inputLen = (parsed.inflow?.systemInstructions?.length || 0) + (parsed.inflow?.userContent?.length || 0);
-            const outputLen = parsed.thought?.length || 0;
+            const outputLen = (parsed.outflow?.content?.length ?? parsed.thought?.length ?? 0);
             const estTokens = Math.round((inputLen + outputLen) / 4);
             tokenUsageMap[stage] = (tokenUsageMap[stage] || 0) + estTokens;
           }
@@ -58,14 +80,16 @@ export async function GET(
         }
       }
 
+      // Regex fallback for plain-text token usage log lines.
       const match = logMsg.match(/(?:Estimated tokens:|Tokens generated: ~)\s*(\d+)/i);
       if (match) {
         const val = parseInt(match[1]);
-        if (h.stage !== 'System' && h.stage !== 'Unknown') {
+        if (h.stage !== 'Unknown' && h.stage !== 'Pipeline') {
           tokenUsageMap[h.stage] = (tokenUsageMap[h.stage] || 0) + val;
         }
       }
 
+      // Regex fallback for plain-text latency log lines.
       const lMatch = logMsg.match(/in (\d+)ms/i);
       if (lMatch) {
         latencyHistory.push({
@@ -74,6 +98,7 @@ export async function GET(
         });
       }
 
+      // Count stage invocations from attempt/loop start markers.
       if (logMsg.includes('started (Attempt') || logMsg.includes('loop started')) {
         frequencyMap[h.stage] = (frequencyMap[h.stage] || 0) + 1;
       }
@@ -96,6 +121,7 @@ export async function GET(
       }
     });
 
+    // Compute aggregate token total and per-agent percentage share.
     let totalTokens = 0;
     Object.keys(tokenUsageMap).forEach((k) => {
       totalTokens += tokenUsageMap[k];
@@ -116,6 +142,7 @@ export async function GET(
       count: frequencyMap[name],
     }));
 
+    // Fetch RAID+ audit events, latest pipeline run metadata, and recent non-stream pipeline events in parallel.
     const [raidEvents, latestRun, allPipelineEvents] = await Promise.all([
       prisma.pipelineEvent
         .findMany({
@@ -146,6 +173,7 @@ export async function GET(
         .catch(() => []),
     ]);
 
+    // Load stage execution timeline rows for the latest pipeline run if present.
     const stageExecutions = latestRun
       ? await prisma.stageExecution
           .findMany({
@@ -163,6 +191,9 @@ export async function GET(
           .catch(() => [])
       : [];
 
+    /**
+     * Safely parses JSON event payload strings, returning `{}` on empty or malformed payloads.
+     */
     const parsePayload = (raw: string | null | undefined) => {
       try {
         return raw ? JSON.parse(raw) : {};
@@ -189,6 +220,7 @@ export async function GET(
         ...parsePayload(e.payload),
       }));
 
+    // Retrieve in-memory Tier-A workspace scope grant audit entries for the active run.
     const scopeGrants = latestRun ? getTierAGrantAuditLog(id, latestRun.id) : [];
 
     return NextResponse.json({

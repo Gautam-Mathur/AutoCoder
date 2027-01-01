@@ -1,18 +1,31 @@
+/**
+ * @fileoverview Multi-language workspace linter and cross-file import checker.
+ * Provides single-file TypeScript/JavaScript linting backed by an in-memory VFS
+ * compiler host, structural bracket balance checking, HTML link/module validation,
+ * CSS property spelling checks, Prisma preamble checks, and recursive cross-file
+ * export/import verification.
+ */
+
 import * as ts from 'typescript';
 import { listAllVirtualFileRecords } from './vfs';
 import { normalizeProjectPath } from './workspace-policy';
 
+/** Result payload returned by all linting entry points in this module. */
 export interface LintResult {
+  /** True when zero `error`-severity diagnostics were found. */
   success: boolean;
+  /** Collected line/column diagnostics. */
   errors: Array<{
     line: number;
     character: number;
     message: string;
     severity: 'error' | 'warning';
   }>;
+  /** Concise human-readable summary of lint outcome. */
   summary: string;
 }
 
+/** Standard DOM element properties suppressed for vanilla JS when `@ts-check` is absent. */
 export const STANDARD_DOM_PROPERTIES = new Set([
   'value',
   'style',
@@ -34,6 +47,12 @@ export const STANDARD_DOM_PROPERTIES = new Set([
   'offsetHeight',
 ]);
 
+/**
+ * Checks whether a JS/JSX file opts into strict TypeScript checking via a top-of-file `@ts-check` pragma.
+ *
+ * @param content - File source text.
+ * @returns True if `@ts-check` appears in the first 5 lines.
+ */
 // Top-of-file check to avoid being triggered by comments or string literals deeper in the file
 export function isTsCheckEnabled(content: string): boolean {
   const topLines = content.split('\n').slice(0, 5).join('\n');
@@ -43,6 +62,10 @@ export function isTsCheckEnabled(content: string): boolean {
 /**
  * Runs the TypeScript compiler on a file from the virtual workspace.
  * Pre-loads all workspace files in the conversation into memory to support synchronous module resolution.
+ *
+ * @param conversationId - Target conversation owning the virtual workspace.
+ * @param filePath - Workspace-relative path of the file to lint.
+ * @returns `LintResult` tailored to the file extension (HTML, CSS, Prisma, JS/TS, or generic).
  */
 export async function runLinter(
   conversationId: string,
@@ -90,6 +113,7 @@ export async function runLinter(
 
   const cwd = process.cwd().replace(/\\/g, '/');
 
+  /** Resolves a compiler-requested file path against the pre-loaded VFS `fileMap`. */
   function getVirtualContent(fileName: string): { key: string; content: string } | undefined {
     const cleanName = fileName.replace(/\\/g, '/');
     // Critical: never hijack real installed node_modules with virtual workspace files
@@ -258,6 +282,10 @@ export async function runLinter(
 /**
  * State-aware fallback bracket check for non-TS files.
  * Ignores comments, string literals, and escape sequences to avoid false positives.
+ *
+ * @param content - Raw file text to scan for balanced `{}`, `()`, and `[]`.
+ * @param filePath - File path used in diagnostic summaries.
+ * @returns `LintResult` reporting the first mismatched or unclosed bracket, if any.
  */
 export function runBracketBalanceCheck(content: string, filePath: string): LintResult {
   const stack: Array<{ char: string; line: number }> = [];
@@ -382,6 +410,15 @@ export function runBracketBalanceCheck(content: string, filePath: string): LintR
   };
 }
 
+/**
+ * Validates local `<link href>` and `<script src>` references in an HTML file against `fileMap`,
+ * and flags ES module scripts loaded without `type="module"`.
+ *
+ * @param content - Raw HTML document content.
+ * @param filePath - Workspace-relative HTML path.
+ * @param fileMap - Map of normalized workspace files.
+ * @returns `LintResult` with missing-asset warnings and missing-module-attribute errors.
+ */
 function runHtmlLinkCheck(content: string, filePath: string, fileMap: Map<string, string>): LintResult {
   const errors: Array<{ line: number; character: number; message: string; severity: 'error' | 'warning' }> = [];
   const lines = content.split('\n');
@@ -445,10 +482,18 @@ function runHtmlLinkCheck(content: string, filePath: string, fileMap: Map<string
   };
 }
 
+/**
+ * Runs bracket balance validation plus non-blocking CSS property name spelling checks.
+ *
+ * @param content - Raw CSS stylesheet text.
+ * @param filePath - Workspace-relative CSS path.
+ * @returns `LintResult` (warnings for unknown properties, errors only on bracket imbalance).
+ */
 export function runCssPropertyCheck(content: string, filePath: string): LintResult {
   const bracketCheck = runBracketBalanceCheck(content, filePath);
   if (!bracketCheck.success) return bracketCheck;
 
+  /** Allowlist of standard CSS properties (vendor prefixes and `--*` custom props bypass this check). */
   const COMMON_CSS_PROPS = new Set([
     'color', 'background', 'background-color', 'background-image', 'background-size', 'background-position', 'background-repeat',
     'font-family', 'font-size', 'font-weight', 'font-style', 'line-height', 'text-align', 'text-decoration', 'text-transform',
@@ -503,6 +548,10 @@ export function runCssPropertyCheck(content: string, filePath: string): LintResu
 
 /**
  * Validates Prisma schema files for LLM-generated preamble contamination.
+ *
+ * @param content - Raw `.prisma` file content.
+ * @param filePath - Workspace-relative schema path.
+ * @returns `LintResult` failing if non-Prisma lines precede the first `generator|datasource|model|enum` block.
  */
 export function runPrismaSchemaCheck(content: string, filePath: string): LintResult {
   const errors: LintResult['errors'] = [];
@@ -529,8 +578,11 @@ export function runPrismaSchemaCheck(content: string, filePath: string): LintRes
   };
 }
 
+/** Exported symbol summary collected for cross-file import checking. */
 export interface ModuleExports {
+  /** Named exports declared or re-exported by the module. */
   named: Set<string>;
+  /** Whether the module defines or re-exports a default export. */
   hasDefault: boolean;
 }
 
@@ -538,6 +590,14 @@ export interface ModuleExports {
  * Recursively resolves all exported symbols from a module file, tracking re-export chains
  * and preventing circular dependency infinite loops.
  * Strictly enforces that export * from ... NEVER re-exports default exports.
+ *
+ * @param targetFile - Workspace-relative file path to inspect.
+ * @param fileMap - Map of workspace paths to file contents.
+ * @param compilerOptions - TypeScript compiler options used for module resolution.
+ * @param resolutionHost - Virtual TypeScript module resolution host.
+ * @param visited - Set of visited normalized paths for cycle termination.
+ * @param errors - Optional error array populated on missing local/re-exported symbols.
+ * @returns `ModuleExports` describing available named and default exports.
  */
 function resolveExportedSymbols(
   targetFile: string,
@@ -684,6 +744,9 @@ function resolveExportedSymbols(
  * Cross-file import resolution check.
  * Validates that all relative imports resolve to existing files in the workspace
  * and that named imports correspond to actual exports.
+ *
+ * @param fileMap - Map of workspace paths to file contents.
+ * @returns `LintResult` summarizing all broken imports, missing exports, and invalid re-exports.
  */
 export function runCrossFileImportCheck(
   fileMap: Map<string, string>

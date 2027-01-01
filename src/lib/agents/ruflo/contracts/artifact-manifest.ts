@@ -1,7 +1,17 @@
+/**
+ * @fileoverview Canonical Project Artifact Manifest management and rendering utilities.
+ *
+ * Synchronizes file-level ownership, lifecycle states (`PLANNED` through `VERIFIED`),
+ * dependencies, and folder-tree views in Prisma from `architecture.md` and subsequent
+ * VFS materialization events, serving as the single source of truth for file inventories.
+ */
 import { prisma } from '../../../db';
 import { normalizeProjectPath, isControlPlaneArtifact } from '../workspace-policy';
 import { parseArchitecture } from '../architecture-parser';
 
+/**
+ * Lifecycle state of an artifact entry in the canonical manifest.
+ */
 type ManifestFileState =
   | 'PLANNED'
   | 'SPECIFIED'
@@ -10,8 +20,14 @@ type ManifestFileState =
   | 'VERIFIED'
   | 'DEPRECATED';
 
+/**
+ * Coarse functional category of a tracked manifest artifact.
+ */
 type ManifestArtifactType = 'spec' | 'source' | 'schema' | 'config' | 'test' | 'style' | 'doc';
 
+/**
+ * Input payload shape for creating or updating a canonical manifest entry.
+ */
 interface CanonicalManifestItemInput {
   filePath: string;
   artifactId?: string;
@@ -28,6 +44,9 @@ interface CanonicalManifestItemInput {
   contentHash?: string;
 }
 
+/**
+ * Infers a `ManifestArtifactType` from a file's extension or conventional path.
+ */
 function inferArtifactType(filePath: string): ManifestArtifactType {
   const lower = filePath.toLowerCase();
   if (lower.endsWith('.prisma') || lower.endsWith('.sql')) return 'schema';
@@ -38,6 +57,9 @@ function inferArtifactType(filePath: string): ManifestArtifactType {
   return 'source';
 }
 
+/**
+ * Infers the default responsible pipeline stage/agent from a file path and owning module name.
+ */
 function inferResponsibleAgent(filePath: string, modName: string): string {
   if (filePath.toLowerCase().endsWith('.prisma')) return 'System';
   if (/^backend_spec\.md$/i.test(filePath)) return 'System';
@@ -144,6 +166,7 @@ export async function updateManifestFileState(params: {
       where: { id: existing.id },
       data: {
         creationStatus: params.creationStatus,
+        // Bump monotonic artifactVersion only on material content mutations (CREATED / MODIFIED).
         artifactVersion:
           params.creationStatus === 'MODIFIED' || params.creationStatus === 'CREATED'
             ? existing.artifactVersion + 1
@@ -183,6 +206,9 @@ export async function updateManifestFileState(params: {
   });
 }
 
+/**
+ * Fetches all non-deprecated canonical manifest entries for a conversation, sorted by `filePath`.
+ */
 export async function getCanonicalManifest(conversationId: string) {
   return prisma.canonicalArtifactEntry.findMany({
     where: { conversationId, creationStatus: { not: 'DEPRECATED' } },
@@ -213,6 +239,7 @@ export function renderProjectTreeFromManifest(
   entries: Array<{ filePath: string; creationStatus?: string }>
 ): string {
   const active = renderProjectFilesFromManifest(entries);
+  /** Internal trie node representing a directory or leaf file in the rendered tree. */
   interface TreeNode {
     name: string;
     children: Map<string, TreeNode>;
@@ -239,6 +266,7 @@ export function renderProjectTreeFromManifest(
 
   const lines: string[] = ['project-root/'];
   const walk = (node: TreeNode, prefix: string) => {
+    // Render subdirectories before files, sorting alphabetically within each group.
     const items = Array.from(node.children.values()).sort((a, b) => {
       if (a.isFile !== b.isFile) return a.isFile ? 1 : -1;
       return a.name.localeCompare(b.name);

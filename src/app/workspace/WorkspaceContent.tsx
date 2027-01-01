@@ -1,5 +1,11 @@
 'use client';
 
+/**
+ * @fileoverview Main Workspace client view orchestrating the left compiler console
+ * (live stage banners, console log feed, prompt trigger) and right multi-tab workspace
+ * (interactive Flowchart, Monaco Code Explorer, sandboxed Live Preview, and telemetry dock).
+ */
+
 import React, { useState, useEffect, useRef } from 'react';
 import { useSearchParams, useRouter } from 'next/navigation';
 import { useApp, LogMessage } from '@/context/AppContext';
@@ -30,6 +36,10 @@ import { CodeExplorerTab } from '@/components/workspace/CodeExplorerTab';
 import { LivePreviewTab } from '@/components/workspace/LivePreviewTab';
 import { WorkspaceModals } from '@/components/workspace/WorkspaceModals';
 
+/**
+ * Core workspace UI component synchronizing database conversation state, SSE pipeline
+ * streaming (`usePipelineStream`), VFS file browsing, and gate/conflict/clarification modals.
+ */
 export default function WorkspaceContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -151,7 +161,10 @@ export default function WorkspaceContent() {
     logEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [logs]);
 
-  // Load and bundle live app DOM preview
+  /**
+   * Fetches `index.html`, `style.css`, and `script.js` from the VFS (or active in-memory
+   * stream buffers) and bundles them into a self-contained HTML document for the iframe preview.
+   */
   const loadLivePreview = async () => {
     if (!conversationId) return;
     setPreviewLoading(true);
@@ -225,13 +238,17 @@ export default function WorkspaceContent() {
     }
   };
 
+  // Refresh sandboxed DOM preview whenever the user switches to the Preview tab
   useEffect(() => {
     if (activeTab === 'preview' && conversationId) {
       loadLivePreview();
     }
   }, [activeTab, conversationId]);
 
-  // Load details from DB
+  /**
+   * Loads conversation metadata, execution history logs, SML outputs, pipeline events,
+   * and disk VFS files for the given `conversationId`, auto-reconnecting SSE if active.
+   */
   const fetchConversationDetails = async (id: string) => {
     try {
       let data: any = null;
@@ -496,6 +513,10 @@ export default function WorkspaceContent() {
   };
 
 
+  /**
+   * Extracts structured SML artifacts (`agentOutputs`, `modules`, `entities`, `navigation`,
+   * `componentsList`) and populates stage markdown filenames in the file tree.
+   */
   const loadSMLData = (outputs: any[]) => {
     // Populate agent outputs map
     const outputsMap: Record<string, any> = {};
@@ -649,6 +670,10 @@ export default function WorkspaceContent() {
     return () => window.removeEventListener('pipeline-resumed', handleResume as EventListener);
   }, [conversationId, promptText]);
 
+  /**
+   * Resumes a failed or paused pipeline from its halted stage via `/api/pipeline/resume`
+   * and reconnects the SSE execution stream.
+   */
   const handleRetryFailedPipeline = async () => {
     if (!conversationId) return;
     setIsRetrying(true);
@@ -688,7 +713,9 @@ export default function WorkspaceContent() {
     }
   };
 
-  // Handle Clarification Submit
+  /**
+   * Appends user clarification answers to the prompt and resumes the Queen orchestrator.
+   */
   const handleClarificationSubmit = async () => {
     if (!conversationId) return;
     addLog({
@@ -719,7 +746,9 @@ export default function WorkspaceContent() {
     }
   };
 
-  // Handle Conflict Submit
+  /**
+   * Submits the selected conflict-resolution option to `/api/pipeline/resume` and restarts streaming.
+   */
   const handleConflictSubmit = async () => {
     if (!conversationId || !conflictData) return;
     addLog({
@@ -757,7 +786,9 @@ export default function WorkspaceContent() {
     }
   };
 
-  // Handle Approve Gate
+  /**
+   * Approves the Architect review quality gate and dispatches `pipeline-resumed` to advance to System.
+   */
   const handleApproveGate = async () => {
     if (!conversationId) return;
     addLog({
@@ -790,6 +821,7 @@ export default function WorkspaceContent() {
   };
 
 
+  /** Toggles directory expansion state in the Code Explorer file tree. */
   const toggleDir = (dirPath: string) => {
     setExpandedDirs((prev) => ({
       ...prev,
@@ -797,7 +829,10 @@ export default function WorkspaceContent() {
     }));
   };
 
-  // Select file in tree
+  /**
+   * Selects a file in the Code Explorer and loads its contents from the live stream buffer,
+   * the disk VFS API, or fallback DB agent outputs.
+   */
   const handleSelectFile = async (filepath: any) => {
     const pathStr = normalizeFilePath(filepath);
     if (!pathStr) return;

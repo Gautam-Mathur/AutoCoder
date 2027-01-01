@@ -1,5 +1,16 @@
+/**
+ * @fileoverview Contract schema and authoritative requirement source definitions for the
+ * Architect stage (`architecture.md`).
+ *
+ * Defines accepted module header/bullet formats, required vs. optional module fields,
+ * empty-module policies, and structural ownership/DAG invariants enforced during validation.
+ */
 import { CONTRACT_VERSIONS } from '../versions';
 
+/**
+ * Authoritative upstream sources consulted when grounding architectural requirements
+ * and validating against requirement inflation or false-positive rejections.
+ */
 export const AUTHORITATIVE_REQUIREMENT_SOURCES = {
   functionalRequirements: ['plan.md', 'requirements.md', 'user_prompt'] as const,
   authentication: ['plan.md', 'requirements.md', 'user_prompt'] as const,
@@ -7,12 +18,16 @@ export const AUTHORITATIVE_REQUIREMENT_SOURCES = {
   stageContracts: 'STAGE_CONTRACTS',
 } as const;
 
+/**
+ * Schema metadata, module contract rules, and mandatory structural invariants for `ArchitectureOutput`.
+ */
 export const ARCHITECT_SCHEMA = {
   contractName: CONTRACT_VERSIONS.Architect.name,
   version: CONTRACT_VERSIONS.Architect.version,
   format: CONTRACT_VERSIONS.Architect.format,
   requiredSections: CONTRACT_VERSIONS.Architect.requiredHeadings,
   requiredFields: ['techStack', 'treeFiles', 'projectFiles', 'modules', 'conventions'],
+  // Accepted markdown representations and field policies for entries under `### Modules`.
   moduleContract: {
     headerFormats: [
       '**Module Name**',
@@ -31,6 +46,7 @@ export const ARCHITECT_SCHEMA = {
       supportsOptionalDependencyAndFeatureFields: true,
       supportsExplicitLogicalNonFileOwningModule: true,
     },
+    // Conceptual shell modules with bare "Owned Files: None" are rejected unless explicitly marked Logical.
     emptyModulePolicy:
       'Every declared module MUST own concrete files from Project Folder Structure OR explicitly declare itself a logical non-file-owning module ("- Module Type: Logical" or "- Owned Files: Logical Module (No Files)"). Bare "Owned Files: None" conceptual shells and placeholder filenames are forbidden.',
   },

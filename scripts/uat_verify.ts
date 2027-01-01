@@ -1,3 +1,12 @@
+/**
+ * @file scripts/uat_verify.ts
+ * @description Programmatic User Acceptance Testing (UAT) script that exercises the
+ * full 11-stage Autocoder pipeline in mock inference mode across Pass 1 (planning/architecture),
+ * simulated Architect approval gate resumption, Pass 2 (synthesis/review), and DB/disk checks.
+ *
+ * Run with: `npx tsx scripts/uat_verify.ts`
+ */
+
 // Programmatic UAT Verification Script
 // Run this with: npx tsx scripts/uat_verify.ts
 
@@ -6,9 +15,14 @@ import { runOrchestrator } from '../src/lib/agents/ruflo/orchestrator';
 import fs from 'fs';
 import path from 'path';
 
-// Force mock inference environment
+// Force mock inference environment so UAT runs deterministically without external LLM calls.
 process.env.MOCK_INFERENCE = 'true';
 
+/**
+ * Executes the two-pass UAT scenario (Queen -> Architect pause, simulated gate
+ * approval, System -> Reviewer completion) and verifies execution logs and
+ * generated files on disk before cleaning up temporary project artifacts.
+ */
 async function runUAT() {
   console.log('----------------------------------------------------');
   console.log('Starting Autocoder Multi-Agent Pipeline UAT Check...');
@@ -31,6 +45,7 @@ async function runUAT() {
   console.log('\n[2/5] Initiating Pass 1 execution loop (Queen -> Planner -> Architect)...');
   
   let eventsReceived: any[] = [];
+  // Collect emitted orchestrator events and print key lifecycle milestones.
   const captureEvent = (event: any) => {
     eventsReceived.push(event);
     if (event.type === 'AGENT_START' || event.type === 'AGENT_COMPLETE' || event.type === 'PAUSE_APPROVAL_GATE' || event.type === 'PIPELINE_SUCCESS') {
@@ -105,6 +120,7 @@ async function runUAT() {
   console.log('----------------------------------------------------');
 }
 
+// Execute UAT flow and fail fast with exit code 1 on any assertion failure.
 runUAT().catch((err) => {
   console.error('\n🔴 UAT CHECK FAILED:', err.message);
   process.exit(1);

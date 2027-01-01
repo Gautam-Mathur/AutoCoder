@@ -1,11 +1,30 @@
+/**
+ * @file src/app/api/pipeline/stream/route.ts
+ * @description Server-Sent Events (SSE) API route (`GET /api/pipeline/stream`)
+ * that replays missed persisted `PipelineEvent` / `ExecutionHistory` entries,
+ * subscribes to live background orchestrator events, emits 5-second keep-alive
+ * pings, and atomically starts or attaches to the conversation's pipeline run.
+ */
+
 import { NextRequest } from 'next/server';
 import { prisma } from '@/lib/db';
-import { runOrchestrator, startPipelineIfUnowned } from '@/lib/agents/ruflo/orchestrator';
+import { runOrchestrator } from '@/lib/agents/ruflo/orchestrator';
+import { startPipelineIfUnowned } from '@/lib/agents/ruflo/pipeline-recovery';
 import { activePipelines, pipelineEvents } from '@/lib/agents/ruflo/pipeline-lifecycle';
 import { verifyConversationOwnership } from '@/lib/auth';
 
+/**
+ * Forces dynamic rendering so SSE streams are never buffered or cached by Next.js.
+ */
 export const dynamic = 'force-dynamic';
 
+/**
+ * Opens an SSE stream for `conversationId`, supporting `Last-Event-ID` /
+ * `lastEventId` sequence resumption and launching the pipeline if unowned.
+ *
+ * @param request - Incoming Next.js GET request with `conversationId` and optional `prompt` / `resume` params.
+ * @returns `text/event-stream` `Response` or 400/401/403 error response.
+ */
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
   const conversationId = searchParams.get('conversationId');
@@ -15,6 +34,7 @@ export async function GET(request: NextRequest) {
     return new Response('conversationId is required', { status: 400 });
   }
 
+  // Verify caller owns the target conversation before opening the event stream.
   const auth = await verifyConversationOwnership(request, conversationId);
   if (!auth.authorized) {
     return new Response(JSON.stringify({ error: auth.error }), {
@@ -23,6 +43,7 @@ export async function GET(request: NextRequest) {
     });
   }
 
+  // Support SSE reconnect cursor via standard Last-Event-ID header or query fallback.
   const lastEventIdHeader = request.headers.get('Last-Event-ID') || searchParams.get('lastEventId');
   const lastSeq = lastEventIdHeader ? parseInt(lastEventIdHeader, 10) : 0;
 
@@ -33,6 +54,9 @@ export async function GET(request: NextRequest) {
     async start(controller) {
       let seqCounter = isNaN(lastSeq) ? 0 : lastSeq;
 
+      /**
+       * Formats and enqueues a single SSE frame with an `id` and JSON `data` payload.
+       */
       const sendEvent = (event: any, customId?: number) => {
         try {
           const eventId = customId !== undefined ? customId : ++seqCounter;
@@ -68,6 +92,7 @@ export async function GET(request: NextRequest) {
           take: 500,
         });
 
+        // Reverse descending initial fetch so events replay in chronological ascending order.
         if (lastSeq === 0) {
           events.reverse();
         }
@@ -81,6 +106,7 @@ export async function GET(request: NextRequest) {
               parsedPayload = { message: ev.payload };
             }
 
+            // Preserve structured event envelopes when payload already carries `type`.
             if (parsedPayload && typeof parsedPayload === 'object' && parsedPayload.type) {
               sendEvent(
                 {
@@ -160,11 +186,13 @@ export async function GET(request: NextRequest) {
 
       const isResume = searchParams.get('resume') === 'true';
 
+      // Launch or attach only when the conversation is runnable (not Completed, and not Failed/Cancelled unless resuming).
       if (
         conversation &&
         conversation.status !== 'Completed' &&
         (conversation.status === 'Active' || (conversation.status !== 'Failed' && conversation.status !== 'Cancelled') || isResume)
       ) {
+        // Persist a richer user prompt if provided on initial connect or resume.
         if (userPrompt && (!conversation.originalPrompt || userPrompt.length > conversation.originalPrompt.length)) {
           await prisma.conversation.update({
             where: { id: conversationId },
@@ -181,6 +209,7 @@ export async function GET(request: NextRequest) {
 
         const promptToUse = userPrompt || conversation.originalPrompt || conversation.title || 'Software development request';
 
+        // Atomically acquire pipeline execution lease or attach to an already-running worker.
         const launchResult = await startPipelineIfUnowned(
           conversationId,
           promptToUse,

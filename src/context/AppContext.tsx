@@ -1,7 +1,16 @@
 'use client';
 
+/**
+ * @fileoverview Global React Context (`AppProvider` / `useApp`) managing shared UI state:
+ * active project ID/title, LLM provider connectivity and per-agent model assignments,
+ * active model selection, and live workspace console logs/pipeline stage status.
+ */
+
 import React, { createContext, useContext, useState, useEffect } from 'react';
 
+/**
+ * Single log entry rendered in the Workspace console feed and telemetry dock.
+ */
 export interface LogMessage {
   type: string;
   agent?: string;
@@ -10,6 +19,9 @@ export interface LogMessage {
   timestamp: string;
 }
 
+/**
+ * Per-agent model routing metadata returned by `/api/health`.
+ */
 export interface AgentModelAssignment {
   agentName: string;
   modelTier: string | null;
@@ -21,6 +33,9 @@ export interface AgentModelAssignment {
   isInstalled: boolean;
 }
 
+/**
+ * Shape of the global application state exposed via `useApp()`.
+ */
 interface AppContextType {
   activeId: string | null;
   activeTitle: string;
@@ -53,8 +68,13 @@ interface AppContextType {
   setPipelineStatus: (status: string) => void;
 }
 
+/** React context storing global Autocoder client state. */
 const AppContext = createContext<AppContextType | undefined>(undefined);
 
+/**
+ * Context provider wrapping the application shell to synchronize project selection,
+ * provider health polling, and pipeline execution logs across pages.
+ */
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [activeTitle, setActiveTitle] = useState<string>('No Active Project');
@@ -70,7 +90,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [currentStage, setCurrentStage] = useState<string>('Queen');
   const [pipelineStatus, setPipelineStatus] = useState<string>('Idle');
 
-  // Load from localStorage on mount
+  // Restore last active project ID and title from localStorage on mount
   useEffect(() => {
     const savedId = localStorage.getItem('activeId');
     const savedTitle = localStorage.getItem('activeTitle');
@@ -78,6 +98,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (savedTitle) setActiveTitle(savedTitle);
   }, []);
 
+  /**
+   * Updates the active project ID and synchronizes/clears `localStorage`.
+   */
   const handleSetActiveId = (id: string | null) => {
     setActiveId(id);
     if (id) {
@@ -89,11 +112,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
+  /**
+   * Updates the active project title and persists it to `localStorage`.
+   */
   const handleSetActiveTitle = (title: string) => {
     setActiveTitle(title);
     localStorage.setItem('activeTitle', title);
   };
 
+  /**
+   * Polls `/api/health` to update provider connectivity, available models, and
+   * per-agent model routing assignments.
+   *
+   * @param verifyRemote - When true, requests active remote verification of cloud credentials.
+   * @returns Whether the active provider is currently connected/configured.
+   */
   const checkProviderHealth = async (verifyRemote = false) => {
     try {
       const url = verifyRemote ? '/api/health?verify=true' : '/api/health';
@@ -118,8 +151,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return false;
   };
 
+  /** @deprecated Backwards-compatible wrapper around `checkProviderHealth(false)`. */
   const checkOllama = () => checkProviderHealth(false);
 
+  /**
+   * Persists a newly selected default model tag for the active provider via `/api/settings`
+   * and immediately refreshes provider health state.
+   */
   const handleSetActiveModel = async (model: string) => {
     setActiveModel(model);
     const modelField =
@@ -147,6 +185,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
+  // Poll provider health every 5s and immediately on window focus/visibility changes
   useEffect(() => {
     checkProviderHealth();
     const interval = setInterval(() => checkProviderHealth(), 5000); // Check every 5s for rapid UI status updates
@@ -165,8 +204,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
+  /** Clears all in-memory console log messages. */
   const clearLogs = () => setLogs([]);
 
+  /** Appends a log entry stamped with the current local time string. */
   const addLog = (log: Omit<LogMessage, 'timestamp'>) => {
     setLogs((prev) => [
       ...prev,
@@ -213,6 +254,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
 }
 
+/**
+ * Hook for consuming global Autocoder application state inside client components.
+ * Throws if invoked outside an `AppProvider`.
+ */
 export function useApp() {
   const context = useContext(AppContext);
   if (!context) {

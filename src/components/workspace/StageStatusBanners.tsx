@@ -1,5 +1,11 @@
 'use client';
 
+/**
+ * @fileoverview Live status banners displayed above the workspace console log feed.
+ * Shows model residency transitions (loading/loaded/unloading), inflow reading strips
+ * (files + tools), outflow synthesis progress, and live LLM token streaming previews.
+ */
+
 import React from 'react';
 import {
   CoderFileProgress,
@@ -8,6 +14,9 @@ import {
   STAGE_OUTPUT_FILES,
 } from './workspace-helpers';
 
+/**
+ * Props for `StageStatusBanners`.
+ */
 interface StageStatusBannersProps {
   pipelineStatus: string;
   agentActivityState: 'idle' | 'reading_inflow' | 'synthesizing_outflow';
@@ -22,6 +31,10 @@ interface StageStatusBannersProps {
   streamProgress: any;
 }
 
+/**
+ * Renders stacked contextual banners tracking active model residency, inflow ingestion,
+ * outflow synthesis, and live token generation inside the left workspace pane.
+ */
 export function StageStatusBanners({
   pipelineStatus,
   agentActivityState,

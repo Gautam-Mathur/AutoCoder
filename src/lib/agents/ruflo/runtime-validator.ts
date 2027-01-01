@@ -1,3 +1,10 @@
+/**
+ * @fileoverview Deterministic build, dependency, server-smoke, and sandboxed headless
+ * Chrome CDP runtime validation helpers for generated projects under `projects/<id>`.
+ * Enforces `--ignore-scripts`, path-traversal confinement, origin-isolated Fetch
+ * allowlisting, and reliable child-process teardown.
+ */
+
 import http from 'http';
 import fs from 'fs';
 import path from 'path';
@@ -6,8 +13,12 @@ import { execFile, spawn } from 'child_process';
 import { promisify } from 'util';
 import { ApiEndpointContract, ProjectContract } from './contracts';
 
+/** Promisified `child_process.execFile` used for sandboxed package-manager and build invocations. */
 const execFileAsync = promisify(execFile);
 
+/**
+ * Outcome of installing project dependencies into `node_modules`.
+ */
 export interface DependencyInstallResult {
   executed: boolean;
   success: boolean;
@@ -18,6 +29,9 @@ export interface DependencyInstallResult {
   error?: string;
 }
 
+/**
+ * Outcome of running the project's production build (and optional Prisma generation).
+ */
 export interface BuildExecutionResult {
   executed: boolean;
   success: boolean;
@@ -28,6 +42,9 @@ export interface BuildExecutionResult {
   error?: string;
 }
 
+/**
+ * Outcome of live HTTP server or headless Chrome runtime smoke testing.
+ */
 export interface RuntimeExecutionResult {
   executed: boolean;
   success: boolean;
@@ -36,6 +53,9 @@ export interface RuntimeExecutionResult {
   error?: string;
 }
 
+/**
+ * Outcome of static/structural route probing against `ProjectContract` and VFS files.
+ */
 export interface RuntimeTestResult {
   success: boolean;
   structuralChecksPassed: boolean;
@@ -637,6 +657,9 @@ export async function probeGeneratedProjectRoutes(
   };
 }
 
+/**
+ * Options configuring the sandboxed headless Chrome CDP static smoke test.
+ */
 export interface StaticSmokeTestOptions {
   conversationId: string;
   projectDir: string;

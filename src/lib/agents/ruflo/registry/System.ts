@@ -1,8 +1,21 @@
+/**
+ * @module registry/System
+ * Agent definition for the System stage, responsible for designing the
+ * backend specification (`backend_spec.md`) including database models, seed data,
+ * API endpoints, services, and middleware anchored to `architecture.md`.
+ */
+
+/** Canonical stage/agent name identifier. */
 export const name = "System";
+
+/** Low sampling temperature for strict alignment with architecture and requirements contracts. */
 export const temperature = 0.2;
+
+/** Maximum output token budget for `backend_spec.md` generation. */
 export const maxTokens = 2048;
 
 // RAID+ Stage Charter (14B Balanced Autonomy): Designs backend_spec.md strictly anchored to architecture.md & requirements.md.
+/** System prompt defining the System agent's conditional exit rule and `backend_spec.md` schema. */
 export const systemPrompt = `You are the System Agent acting as backend system designer. Produce the backend specification (backend_spec.md) strictly aligned with plan.md, requirements.md, and architecture.md.
 
 Conditional Exit Rule:

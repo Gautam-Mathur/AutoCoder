@@ -1,5 +1,12 @@
 'use client';
 
+/**
+ * @fileoverview Interactive pan-and-zoom swimlane flowchart canvas (`LogicFlowchartCanvas`).
+ * Visualizes the end-to-end architecture across 6 semantic lanes (Features, Architecture,
+ * UI Screens, Backend APIs, Coder Logic, Database), supporting multi-hop dependency tracing,
+ * live build tracking, search/kind filtering, minimap, and a node detail inspector drawer.
+ */
+
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -31,6 +38,9 @@ import type {
   LogicNodeStatus,
 } from '@/lib/agents/ruflo/logic-flow-types';
 
+/**
+ * Props for `LogicFlowchartCanvas`.
+ */
 interface LogicFlowchartCanvasProps {
   graph: LogicFlowGraph | null;
   loading?: boolean;
@@ -38,6 +48,9 @@ interface LogicFlowchartCanvasProps {
   onOpenFile?: (filePath: string) => void;
 }
 
+/**
+ * Layout-computed coordinates and column index for a single `LogicFlowNode`.
+ */
 interface PositionedNode {
   node: LogicFlowNode;
   x: number;
@@ -47,13 +60,20 @@ interface PositionedNode {
   visualCol: number;
 }
 
+/** Standard node card width in canvas world pixels. */
 const NODE_W = 256;
+/** Standard node card height in canvas world pixels. */
 const NODE_H = 128;
+/** Horizontal spacing between swimlane columns. */
 const COL_GAP = 96;
+/** Vertical spacing between stacked cards in the same swimlane. */
 const ROW_GAP = 26;
+/** Horizontal canvas outer padding. */
 const PAD_X = 48;
+/** Vertical canvas top/bottom padding (accommodates lane header banners). */
 const PAD_Y = 64;
 
+/** Visual headers, agent badges, and accent styling for each of the 6 semantic swimlanes. */
 const LANE_TITLES: Record<
   number,
   { title: string; badge: string; accent: string; columnBg: string; borderTop: string }
@@ -102,6 +122,7 @@ const LANE_TITLES: Record<
   },
 };
 
+/** Styling tokens (tag label, card border/gradient, top stripe, port dot color) per node kind. */
 const KIND_META: Record<
   LogicNodeKind,
   { tag: string; accent: string; border: string; bg: string; stripe: string; portColor: string }
@@ -156,6 +177,7 @@ const KIND_META: Record<
   },
 };
 
+/** Tailwind badge styling keyed by authoring agent name. */
 const AGENT_CHIP_STYLES: Record<string, string> = {
   Queen: 'bg-amber-500/15 text-amber-200 border-amber-400/40',
   Planner: 'bg-indigo-500/15 text-indigo-200 border-indigo-400/40',
@@ -170,6 +192,7 @@ const AGENT_CHIP_STYLES: Record<string, string> = {
   Debugger: 'bg-orange-500/15 text-orange-200 border-orange-400/40',
 };
 
+/** Human-readable status labels and badge styles for node lifecycle states. */
 const STATUS_META: Record<LogicNodeStatus, { label: string; badgeClass: string }> = {
   verified: {
     label: 'VERIFIED',
@@ -197,6 +220,7 @@ const STATUS_META: Record<LogicNodeStatus, { label: string; badgeClass: string }
   },
 };
 
+/** Stroke and arrowhead hex colors keyed by semantic edge kind. */
 const EDGE_COLORS: Record<LogicEdgeKind, string> = {
   calls_api: '#38bdf8',
   imports: '#34d399',
@@ -206,6 +230,7 @@ const EDGE_COLORS: Record<LogicEdgeKind, string> = {
   data_access: '#fbbf24',
 };
 
+/** Returns the Lucide icon corresponding to a `LogicNodeKind`. */
 function renderKindIcon(kind: LogicNodeKind) {
   switch (kind) {
     case 'feature':
@@ -223,6 +248,7 @@ function renderKindIcon(kind: LogicNodeKind) {
   }
 }
 
+/** Returns a small status glyph icon for verified, built, live-coding, or issue nodes. */
 function renderStatusIcon(status: LogicNodeStatus) {
   if (status === 'issue') return <AlertTriangle className="w-2.5 h-2.5" aria-hidden="true" />;
   if (status === 'verified' || status === 'implemented') {
@@ -310,6 +336,10 @@ function computeLogicLayout(nodes: LogicFlowNode[], edges: LogicFlowEdge[]) {
   };
 }
 
+/**
+ * Interactive pan/zoom canvas rendering `LogicFlowGraph` nodes, cubic Bezier edges,
+ * live streaming animations, minimap, and a node detail inspector sidebar.
+ */
 export function LogicFlowchartCanvas({
   graph,
   loading = false,
@@ -418,6 +448,7 @@ export function LogicFlowchartCanvas({
     return { connectedToFocusIds: nodeIds, connectedToFocusEdgeIds: edgeIds };
   }, [focusNodeId, filteredData.edges, fullChainTrace]);
 
+  /** Scales and centers the entire flowchart graph within the current viewport bounds. */
   const fitView = useCallback(() => {
     const el = viewportRef.current;
     if (!el || layout.positioned.length === 0) return;
@@ -484,6 +515,7 @@ export function LogicFlowchartCanvas({
     return () => cancelAnimationFrame(raf);
   }, [followLive, lastLiveNodeId, layout.posById]);
 
+  /** Zooms by `delta`, preserving the world coordinates under `(clientX, clientY)` when provided. */
   const adjustZoom = useCallback((delta: number, clientX?: number, clientY?: number) => {
     setScale((prevScale) => {
       const nextScale = Math.min(2.2, Math.max(0.25, Number((prevScale + delta).toFixed(2))));
@@ -526,6 +558,7 @@ export function LogicFlowchartCanvas({
     return () => el.removeEventListener('wheel', handleWheel);
   }, [adjustZoom]);
 
+  /** Begins canvas background panning on primary pointer down outside cards/toolbar UI. */
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
     if ((e.target as HTMLElement).closest('[data-node-card="true"], [data-canvas-ui="true"]')) {
@@ -543,6 +576,7 @@ export function LogicFlowchartCanvas({
     setIsDragging(true);
   };
 
+  /** Updates viewport pan offset while dragging the canvas background. */
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!dragRef.current.active || dragRef.current.pointerId !== e.pointerId) return;
     const dx = e.clientX - dragRef.current.startX;
@@ -553,6 +587,7 @@ export function LogicFlowchartCanvas({
     });
   };
 
+  /** Completes active canvas drag panning on pointer release or cancellation. */
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (dragRef.current.active && dragRef.current.pointerId === e.pointerId) {
       dragRef.current.active = false;
@@ -560,6 +595,7 @@ export function LogicFlowchartCanvas({
     }
   };
 
+  /** Keyboard shortcuts for canvas navigation (`+`/`-` zoom, `0` fit view, `Escape` deselect). */
   const handleCanvasKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if ((e.target as HTMLElement).tagName === 'INPUT') return;
     if (e.key === '+' || e.key === '=') {
@@ -613,6 +649,7 @@ export function LogicFlowchartCanvas({
     return offsets;
   }, [filteredData.edges]);
 
+  /** Selects a linked peer node and centers the viewport on it (accounting for inspector drawer). */
   const jumpToNode = (nodeId: string) => {
     setSelectedNodeId(nodeId);
     const pos = layout.posById.get(nodeId);
@@ -1336,17 +1373,6 @@ export function LogicFlowchartCanvas({
                       </span>
                       <span className="text-slate-200 truncate">{peer.label}</span>
                     </button>
-                  ))}
-                </div>
-              )}
-
-              {selectedNode.decisions && selectedNode.decisions.length > 0 && (
-                <div className="flex flex-col gap-1">
-                  <div className="text-[10px] font-mono font-bold text-indigo-300 uppercase">Committed Decisions</div>
-                  {selectedNode.decisions.map((d, i) => (
-                    <div key={i} className="p-2 rounded bg-indigo-950/30 border border-indigo-700/40 text-[10px] text-indigo-200">
-                      {d}
-                    </div>
                   ))}
                 </div>
               )}

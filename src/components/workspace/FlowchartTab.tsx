@@ -1,5 +1,12 @@
 'use client';
 
+/**
+ * @fileoverview Workspace Flowchart tab component.
+ * Provides a top 11-stage status ribbon and switches between the interactive
+ * zoomable Logic & Feature Flow canvas (`LogicFlowchartCanvas`) and the classic
+ * 11-Agent Inflow/Outflow grid + live token HUD.
+ */
+
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Compass, Cpu, Database, FileCode, GitBranch, Layers, Terminal as TerminalIcon } from 'lucide-react';
 import type { LogMessage } from '@/context/AppContext';
@@ -14,6 +21,9 @@ import {
   getFileBasename,
 } from './workspace-helpers';
 
+/**
+ * Props for `FlowchartTab`.
+ */
 interface FlowchartTabProps {
   conversationId?: string | null;
   agentOutputs: Record<string, unknown>;
@@ -39,6 +49,7 @@ interface FlowchartTabProps {
   onOpenFileInCodeExplorer?: (filePath: string) => void;
 }
 
+/** Ordered list of the 11 RuFlo pipeline stages. */
 const STAGE_ORDER = [
   'Queen',
   'Planner',
@@ -52,7 +63,9 @@ const STAGE_ORDER = [
   'Security',
   'Reviewer',
 ];
+/** Stages that may execute iteratively across multiple files or repair cycles. */
 const DYNAMIC_STAGES = new Set(['Coder', 'Tester', 'Debugger']);
+/** Emoji icons displayed on stage pills and pipeline grid cards. */
 const STAGE_ICONS: Record<string, string> = {
   Queen: '👑',
   Planner: '📋',
@@ -67,6 +80,10 @@ const STAGE_ICONS: Record<string, string> = {
   Reviewer: '🔍',
 };
 
+/**
+ * Constructs a minimal client-side `LogicFlowGraph` from prompt, modules, and entities
+ * before the server `/logic-flow` endpoint returns a full AST/spec graph.
+ */
 function buildClientFallbackGraph(props: FlowchartTabProps): LogicFlowGraph {
   const nodes: LogicFlowGraph['nodes'] = [];
   const edges: LogicFlowGraph['edges'] = [];
@@ -151,6 +168,10 @@ function buildClientFallbackGraph(props: FlowchartTabProps): LogicFlowGraph {
   };
 }
 
+/**
+ * Flowchart tab component combining live logic-flow visualization and the 11-stage
+ * inflow/outflow summary view.
+ */
 export function FlowchartTab(props: FlowchartTabProps) {
   const {
     conversationId,
@@ -175,6 +196,7 @@ export function FlowchartTab(props: FlowchartTabProps) {
   const outputsCount = Object.keys(agentOutputs || {}).length;
   const completedCoderCount = coderFileProgress?.completedFiles?.length || 0;
 
+  /** Manually re-fetches the compiled logic-flow graph from the backend API. */
   const handleManualRefresh = useCallback(async () => {
     if (!conversationId) return;
     setGraphLoading(true);
@@ -193,6 +215,7 @@ export function FlowchartTab(props: FlowchartTabProps) {
     }
   }, [conversationId]);
 
+  // Fetch updated logic-flow graph whenever outputs, files, stage, or completed Coder files change
   useEffect(() => {
     if (!conversationId) return;
     const controller = new AbortController();
@@ -205,6 +228,7 @@ export function FlowchartTab(props: FlowchartTabProps) {
     return () => controller.abort();
   }, [conversationId, outputsCount, files.length, currentStage, completedCoderCount]);
 
+  // Poll `/logic-flow` every 3s while the pipeline is actively compiling
   useEffect(() => {
     if (!conversationId || pipelineStatus !== 'Active') return;
     const timer = setInterval(() => {
@@ -218,6 +242,7 @@ export function FlowchartTab(props: FlowchartTabProps) {
     return () => clearInterval(timer);
   }, [conversationId, pipelineStatus]);
 
+  // Overlay live streaming Coder progress onto either the server graph or client fallback graph
   const effectiveGraph = useMemo(() => {
     const base =
       serverGraph ||
@@ -268,6 +293,9 @@ export function FlowchartTab(props: FlowchartTabProps) {
     )
   );
 
+  /**
+   * Computes completion and active execution state for a given pipeline stage pill/card.
+   */
   const getStageState = (stage: string, stageIdx: number) => {
     const outputData = agentOutputs[stage];
     const isDynamic = DYNAMIC_STAGES.has(stage);
@@ -279,6 +307,10 @@ export function FlowchartTab(props: FlowchartTabProps) {
     return { outputData, isCompleted, isActive };
   };
 
+  /**
+   * Renders the live token streaming HUD (with speculative API/entity/file extraction)
+   * or an idle/waiting placeholder when no stream tokens are active.
+   */
   const renderLiveHudOrEmpty = () => {
     const latestText = streamProgress?.latestText || '';
     const speculativeApis =

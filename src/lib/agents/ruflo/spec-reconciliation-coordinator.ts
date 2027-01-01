@@ -1,3 +1,10 @@
+/**
+ * @fileoverview Two-phase transactional coordinator for specification contradiction
+ * reconciliation. Enforces single-owner reconciliation locking, snapshots pre-fix
+ * VFS state, commits superseded/resolved artifact records atomically, or rolls
+ * back cleanly on failure while detecting A -> B -> A oscillation.
+ */
+
 import { prisma } from '../../db';
 import { getDescendantStages } from './contracts/stage-graph';
 import { StageName } from './contracts/versions';
@@ -5,10 +12,16 @@ import { STAGE_CONTRACTS } from './contracts/registry';
 import { updateExecutiveMemoryStatus } from './memory';
 import { readVirtualFile, writeVirtualFile, listVirtualFiles, flushVfsToDisk } from './vfs';
 
+/**
+ * In-memory snapshot of VFS file contents captured prior to reconciliation re-execution.
+ */
 export interface VfsSnapshot {
   files: Map<string, string>; // filePath -> content
 }
 
+/**
+ * Context handle representing an in-flight two-phase specification reconciliation transaction.
+ */
 export interface PreparedReconciliationTransaction {
   reconciliationId: string;
   conversationId: string;

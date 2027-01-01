@@ -1,3 +1,11 @@
+/**
+ * @file File classification policy for architecture validation and Coder generation.
+ * Categorizes project paths into implementation, framework, static-asset, config,
+ * schema, or documentation classes to determine module ownership and build rules.
+ */
+/**
+ * Functional category of a project file within `architecture.md` governance.
+ */
 export type ArchitectureFileClass =
   | 'implementation'
   | 'framework'
@@ -6,12 +14,18 @@ export type ArchitectureFileClass =
   | 'schema'
   | 'documentation';
 
+/**
+ * Resolved policy metadata for a project file path.
+ */
 export interface ArchitectureFilePolicy {
   path: string;
   class: ArchitectureFileClass;
   requiresModuleOwnership: boolean;
 }
 
+/**
+ * Root/build configuration filenames exempt from module ownership requirements.
+ */
 const EXEMPT_CONFIG_FILES = new Set([
   'package.json',
   'package-lock.json',
@@ -48,16 +62,29 @@ const EXEMPT_CONFIG_FILES = new Set([
   'docker-compose.yml',
 ]);
 
+/**
+ * Database schema filenames exempt from explicit module ownership.
+ */
 const EXEMPT_SCHEMA_FILES = new Set([
   'prisma/schema.prisma',
   'schema.prisma',
 ]);
 
+/**
+ * Top-level documentation filenames exempt from module ownership and Coder generation.
+ */
 const EXEMPT_DOC_FILES = new Set([
   'readme.md',
   'license',
 ]);
 
+/**
+ * Classifies a workspace file path into its {@link ArchitectureFileClass} based on
+ * exact filename allowlists, schema/static directories, and Next.js/HTML framework conventions.
+ *
+ * @param filePath - Relative or `./`-prefixed project file path.
+ * @returns The determined file class.
+ */
 export function classifyArchitectureFile(filePath: string): ArchitectureFileClass {
   const clean = filePath.replace(/\\/g, '/').replace(/^\.\//, '').trim();
   const lower = clean.toLowerCase();
@@ -99,6 +126,13 @@ export function classifyArchitectureFile(filePath: string): ArchitectureFileClas
   return 'implementation';
 }
 
+/**
+ * Returns whether a file must be assigned to an owning module in `architecture.md`.
+ * Only `'implementation'` and `'framework'` files require explicit module ownership.
+ *
+ * @param filePath - Project file path to evaluate.
+ * @returns `true` if module ownership is required.
+ */
 export function requiresModuleOwnership(filePath: string): boolean {
   const fileClass = classifyArchitectureFile(filePath);
   switch (fileClass) {
@@ -113,6 +147,13 @@ export function requiresModuleOwnership(filePath: string): boolean {
   }
 }
 
+/**
+ * Returns whether a file is eligible to be synthesized by the `Coder` stage.
+ * Documentation files (`README.md`, `LICENSE`) are excluded.
+ *
+ * @param filePath - Project file path to evaluate.
+ * @returns `true` if the `Coder` stage may generate or update this file.
+ */
 export function isCoderGeneratedFile(filePath: string): boolean {
   const fileClass = classifyArchitectureFile(filePath);
   return (

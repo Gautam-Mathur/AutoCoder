@@ -1,3 +1,9 @@
+/**
+ * @fileoverview Integration and contract tests for Debugger stage remediation (C-01, C-02, C-03):
+ * schema/version alignment, control-plane mutation rejection, authorized VFS diff repair,
+ * Markdown debug report validation, and rejection of retired JSON patch payloads.
+ */
+
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert';
 import { executeTool } from '../../toolbox';
@@ -7,11 +13,16 @@ import { CONTRACT_VERSIONS } from '../versions';
 import { DEBUGGER_SCHEMA, parseDebuggerOutput } from '../schemas/debugger';
 import { prisma } from '../../../../db';
 
+/** Verifies Debugger contract schema alignment, VFS tool authorization, and Markdown report parsing. */
 describe('Debugger Contract Remediation (C-01, C-02, C-03)', () => {
+  /** Unique conversation ID isolating test DB and VFS fixtures. */
   const testConvoId = 'debugger-remediation-test-' + Date.now();
+  /** Pipeline run ID scoped to the Debugger test run. */
   const testRunId = 'run-' + testConvoId;
+  /** Running Debugger stage execution ID authorized for VFS repairs. */
   const testStageExecId = 'stage-dbg-' + testConvoId;
 
+  /** Seeds conversation, pipeline run, Debugger execution, and accepted Architecture/Blueprint artifacts. */
   before(async () => {
     // Clean test data before running
     await prisma.artifactVersion.deleteMany({ where: { conversationId: testConvoId } });
@@ -114,6 +125,7 @@ project-root/
     });
   });
 
+  /** Tears down seeded Prisma records and disconnects the Prisma client. */
   after(async () => {
     // Clean test data after running
     await prisma.artifactVersion.deleteMany({ where: { conversationId: testConvoId } });
@@ -124,6 +136,7 @@ project-root/
     await prisma.$disconnect();
   });
 
+  /** Verifies CONTRACT_VERSIONS.Debugger matches DEBUGGER_SCHEMA version, format, and headings. */
   it('proves CONTRACT_VERSIONS and DEBUGGER_SCHEMA alignment (C-01)', () => {
     assert.strictEqual(CONTRACT_VERSIONS.Debugger.format, 'markdown');
     assert.strictEqual(CONTRACT_VERSIONS.Debugger.version, '1.2.0');
@@ -137,6 +150,7 @@ project-root/
     assert.strictEqual(DEBUGGER_SCHEMA.contractName, 'DebuggerOutput');
   });
 
+  /** Verifies Debugger cannot overwrite or diff control-plane artifacts via toolbox tools. */
   it('enforces authorization boundaries against control-plane modifications (C-03 / Sec. 8)', async () => {
     // 1. Attempt to overwrite a control plane artifact via write_file tool (rejected by stage/tool gate or VFS)
     const cpWriteResult = await executeTool(
@@ -163,6 +177,7 @@ project-root/
     assert.ok(cpDiffResult.message.includes('Authorization Exception'));
   });
 
+  /** Verifies Debugger can read an approved workspace file and apply a hash-checked diff repair. */
   it('executes authorized workspace mutation and verifies repair (C-03)', async () => {
     const targetFile = 'src/math/calculator.ts';
     const brokenCode = `export function add(a: number, b: number): number {\n  return a - b;\n}`;
@@ -214,6 +229,7 @@ project-root/
     );
   });
 
+  /** Verifies valid Markdown repair report passes stage acceptance and parses cleanly. */
   it('validates Debugger Markdown report as evidence of repair (C-02)', async () => {
     const repairReport = `# Debugger Repair Report
 
@@ -254,6 +270,7 @@ project-root/
     assert.ok(parsed.output.verification.includes('Unit test suite'));
   });
 
+  /** Verifies legacy JSON patch arrays are rejected under the current Markdown Debugger contract. */
   it('strictly rejects retired JSON patch payload as current Debugger candidate (C-01, C-02)', async () => {
     const legacyPayload = JSON.stringify({
       patches: [

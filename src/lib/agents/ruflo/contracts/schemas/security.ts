@@ -1,11 +1,25 @@
+/**
+ * @fileoverview Contract schema and deterministic markdown parser for the Security stage
+ * (`security_report.md`).
+ *
+ * Enforces explicit status classification (`SECURE`, `SECURE_WITH_WARNINGS`, `VULNERABLE`,
+ * `CRITICAL`), numeric score bounds (0–100), non-empty audit sections, and SHA-256 workspace
+ * hash binding.
+ */
 import { countHeading, extractRequiredSection } from '../markdown-sections';
 
+/**
+ * Allowed top-level security verdict tokens emitted in `### Overall Status`.
+ */
 export type SecurityStatusToken =
   | 'SECURE'
   | 'SECURE_WITH_WARNINGS'
   | 'VULNERABLE'
   | 'CRITICAL';
 
+/**
+ * Parsed structured representation of a validated `security_report.md` artifact.
+ */
 export interface SecurityOutput {
   status: SecurityStatusToken;
   securityScore: number;
@@ -15,6 +29,9 @@ export interface SecurityOutput {
   workspaceHash: string;
 }
 
+/**
+ * Schema metadata and invariants governing `SecurityOutput` (`security_report.md`).
+ */
 export const SECURITY_SCHEMA = {
   contractName: 'SecurityOutput',
   version: '1.2.0',
@@ -34,6 +51,9 @@ export const SECURITY_SCHEMA = {
   ],
 } as const;
 
+/**
+ * Parses and validates a candidate `security_report.md` document against `SECURITY_SCHEMA`.
+ */
 export function parseSecurityOutput(content: string): { output: SecurityOutput | null; errors: string[] } {
   const errors: string[] = [];
 
@@ -50,6 +70,7 @@ export function parseSecurityOutput(content: string): { output: SecurityOutput |
     'Workspace Hash',
   ];
 
+  // Validate section presence and uniqueness prior to extracting section contents.
   for (const s of requiredSections) {
     const count = countHeading(content, `### ${s}`);
     if (count === 0) {
@@ -63,7 +84,7 @@ export function parseSecurityOutput(content: string): { output: SecurityOutput |
     return { output: null, errors };
   }
 
-  // 1. Overall Status
+  // 1. Overall Status (check SECURE_WITH_WARNINGS before SECURE so prefix matching does not truncate it)
   const statusText = (extractRequiredSection(content, 'Overall Status') || '').trim();
   const cleanedStatus = statusText.replace(/^[\s\-*:—`]+/, '').trim().toUpperCase();
   let statusToken: SecurityStatusToken | null = null;
@@ -80,7 +101,7 @@ export function parseSecurityOutput(content: string): { output: SecurityOutput |
     errors.push(`Security Contract Error: Invalid Security Status token "${statusText}". Must be SECURE, SECURE_WITH_WARNINGS, VULNERABLE, or CRITICAL.`);
   }
 
-  // 2. Security Score
+  // 2. Security Score (inclusive integer range [0, 100])
   const scoreText = (extractRequiredSection(content, 'Security Score') || '').trim();
   const scoreMatch = scoreText.match(/(-?\d+)/);
   let securityScore = -1;
@@ -111,7 +132,7 @@ export function parseSecurityOutput(content: string): { output: SecurityOutput |
     errors.push('Security Contract Error: Section "### Recommendations" cannot be empty.');
   }
 
-  // 6. Workspace Hash
+  // 6. Workspace Hash (64-hex SHA-256 fingerprint tying audit to exact VFS state)
   const hashText = (extractRequiredSection(content, 'Workspace Hash') || '').trim();
   const hashMatch = hashText.match(/([a-f0-9]{64})/i);
   if (!hashMatch) {

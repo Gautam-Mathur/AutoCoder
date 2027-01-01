@@ -1,3 +1,9 @@
+/**
+ * @fileoverview Workspace authorization and contract validation policy for Ruflo.
+ * Classifies control-plane artifacts vs. project files, parses `blueprint.md` contracts,
+ * enforces architecture-to-blueprint alignment, validates `workspace.manifest.json`,
+ * and manages two-tier intra-module scope expansion grants.
+ */
 import { createHash } from 'crypto';
 import * as path from 'path';
 import {
@@ -12,8 +18,16 @@ import { WorkspaceManifest } from './contracts/schemas/coder';
 import { resolveModule } from './module-resolver';
 import { registerProjectPurgeListener } from './project-cleanup-hooks';
 
+/**
+ * Distinguishes generated application code files (`'project'`) from orchestration
+ * and specification documents (`'pipeline-artifact'`).
+ */
 export type WorkspaceFileClass = 'project' | 'pipeline-artifact';
 
+/**
+ * Canonical list of control-plane artifact filenames that belong to the pipeline
+ * orchestration layer and are protected from direct code-generation mutations.
+ */
 export const CONTROL_PLANE_ARTIFACTS = [
   'plan.md',
   'requirements.md',
@@ -29,10 +43,15 @@ export const CONTROL_PLANE_ARTIFACTS = [
   'architecture_drift_report.md',
 ] as const;
 
+/** Lowercased lookup set for fast case-insensitive control-plane artifact checks. */
 const CONTROL_PLANE_SET = new Set<string>(
   CONTROL_PLANE_ARTIFACTS.map((f) => f.toLowerCase())
 );
 
+/**
+ * Normalizes a workspace file path into a canonical POSIX-relative format by
+ * replacing backslashes, stripping leading `./` and `/`, collapsing duplicate slashes, and trimming.
+ */
 export function normalizeProjectPath(filePath: string): string {
   return filePath
     .replace(/\\/g, '/')
@@ -42,15 +61,24 @@ export function normalizeProjectPath(filePath: string): string {
     .trim();
 }
 
+/**
+ * Returns true if the given path (or its basename) matches a reserved control-plane artifact.
+ */
 export function isControlPlaneArtifact(filePath: string): boolean {
   const norm = normalizeProjectPath(filePath).toLowerCase();
   return CONTROL_PLANE_SET.has(norm) || CONTROL_PLANE_SET.has(norm.split('/').pop() || '');
 }
 
+/**
+ * Classifies a workspace path as either a `'pipeline-artifact'` or `'project'` file.
+ */
 export function classifyWorkspaceFile(filePath: string): WorkspaceFileClass {
   return isControlPlaneArtifact(filePath) ? 'pipeline-artifact' : 'project';
 }
 
+/**
+ * Computes a deterministic SHA-256 hash over a deduplicated, sorted set of normalized file paths.
+ */
 export function computeFileSetHash(files: string[] | Iterable<string>): string {
   const sorted = Array.from(files)
     .map(normalizeProjectPath)
@@ -60,18 +88,29 @@ export function computeFileSetHash(files: string[] | Iterable<string>): string {
   return createHash('sha256').update(JSON.stringify(unique)).digest('hex');
 }
 
+/**
+ * Represents a single file entry extracted from a `blueprint.md` contract section.
+ */
 export interface ParsedBlueprintFile {
   path: string;
   ownerModule: string;
   dependencies: string[];
 }
 
+/**
+ * Structured representation of a parsed `blueprint.md` document, including raw per-file
+ * sections and any syntactic or structural parser diagnostics.
+ */
 export interface ParsedBlueprint {
   files: ParsedBlueprintFile[];
   rawSections: Map<string, string>;
   parserErrors: string[];
 }
 
+/**
+ * Parses `blueprint.md` markdown content into structured {@link ParsedBlueprintFile} records.
+ * Extracts `### File: <path>` headings along with `Owner Module` and single/multi-line `Dependencies` metadata.
+ */
 export function parseBlueprintContract(blueprintContent: string): ParsedBlueprint {
   const parserErrors: string[] = [];
   const files: ParsedBlueprintFile[] = [];
@@ -89,6 +128,7 @@ export function parseBlueprintContract(blueprintContent: string): ParsedBlueprin
     const line = lines[i].trim();
     const headerMatch = line.match(/^###\s*File:\s*(.*)$/i);
     if (headerMatch) {
+      // Strip markdown formatting and trailing parenthetical annotations from the heading path
       const pathPart = headerMatch[1]
         .trim()
         .replace(/[*`'"]/g, '')
@@ -197,6 +237,11 @@ export function parseBlueprintContract(blueprintContent: string): ParsedBlueprin
   return { files, rawSections, parserErrors };
 }
 
+/**
+ * Validates a parsed `blueprint.md` contract against a {@link CanonicalArchitecture}.
+ * Verifies no duplicate or unauthorized files, module ownership parity, local dependency
+ * existence within architecture files, and coverage of mandatory files and entry points.
+ */
 export function validateBlueprintAgainstArchitecture(
   architecture: CanonicalArchitecture,
   blueprint: ParsedBlueprint
@@ -250,6 +295,7 @@ export function validateBlueprintAgainstArchitecture(
     for (const dep of bf.dependencies) {
       const cleanedDep = dep.replace(/\s*\(.*?\)\s*/g, '').trim();
       const normDep = normalizeProjectPath(cleanedDep).toLowerCase();
+      // Distinguish scoped npm packages (@org/pkg) from project alias imports (@/...)
       const isScopedNpmPackage =
         /^@[a-z0-9_.-]+\/[a-z0-9_.-]+/i.test(cleanedDep) &&
         !cleanedDep.startsWith('@/');
@@ -297,6 +343,11 @@ export function validateBlueprintAgainstArchitecture(
   return { valid: errors.length === 0, errors };
 }
 
+/**
+ * Canonical authorization envelope computed from accepted `architecture.md` and `blueprint.md`.
+ * Separates setup-managed files (static assets, lockfiles) from coder-writable files and stores
+ * SHA-256 fileset hashes for manifest integrity verification.
+ */
 export interface AuthorizedFileSet {
   architectureImplementationFiles: string[];
   architectureAllFiles: string[];
@@ -312,6 +363,10 @@ export interface AuthorizedFileSet {
   authorizedFileSetHash: string;
 }
 
+/**
+ * Parses and cross-validates `architecture.md` and `blueprint.md` to derive an {@link AuthorizedFileSet}.
+ * Returns `{ authorizedFileSet: null, errors }` if either contract fails parsing or validation.
+ */
 export function computeAuthorizedFileSet(
   architectureContent: string,
   blueprintContent: string
@@ -337,6 +392,7 @@ export function computeAuthorizedFileSet(
     .map((f) => normalizeProjectPath(f.path));
   const authorizedFiles = Array.from(new Set([...blueprintFiles, ...unownedArchFiles])).sort();
 
+  // Static assets and lockfiles are managed by setup/system stages rather than Coder
   const setupManagedFiles = architectureAllFiles.filter((f) => {
     const cls = classifyArchitectureFile(f);
     return (
@@ -389,6 +445,11 @@ export function computeAuthorizedFileSet(
   };
 }
 
+/**
+ * Validates a generated {@link WorkspaceManifest} against live VFS contents and the {@link AuthorizedFileSet}.
+ * Enforces absence of control-plane artifacts, exact file set equality, SHA-256 content hashes,
+ * derived parent directories, entry point coverage, stage execution ID freshness, and fileset hashes.
+ */
 export function validateWorkspaceManifest(params: {
   manifest: WorkspaceManifest;
   workspaceFiles: Map<string, string> | Record<string, string>;
@@ -513,6 +574,9 @@ export function validateWorkspaceManifest(params: {
   return { valid: errors.length === 0, errors };
 }
 
+/**
+ * Extracts a 64-character SHA-256 hex digest from a `### Workspace Hash` markdown section.
+ */
 export function extractEmbeddedWorkspaceHash(stageName: string, content: string): string | null {
   if (!content) return null;
 
@@ -522,8 +586,12 @@ export function extractEmbeddedWorkspaceHash(stageName: string, content: string)
   return null;
 }
 
+/** Maximum number of Tier A intra-module helper files that may be auto-granted per pipeline run. */
 export const MAX_TIER_A_GRANTS_PER_RUN = 5;
 
+/**
+ * Audit record capturing each Tier A scope-grant decision or Tier B escalation denial.
+ */
 export interface ScopeGrantAuditEntry {
   tier: 'TIER_A_INTRA_MODULE_HELPER' | 'TIER_B_ESCALATION_REQUIRED';
   conversationId: string;
@@ -543,6 +611,9 @@ export interface ScopeGrantAuditEntry {
   timestamp: string;
 }
 
+/**
+ * Generic top-level directories that cannot claim single-module ownership for Tier A auto-grants.
+ */
 const GENERIC_ROOT_DIRS = new Set([
   '.',
   '',
@@ -556,15 +627,22 @@ const GENERIC_ROOT_DIRS = new Set([
   'client',
 ]);
 
+/** Path prefixes reserved for API routes, persistence schemas, authentication, or middleware (Tier B only). */
 const PROTECTED_PATH_REGEX =
   /^(?:src\/)?(?:app\/api|pages\/api|api|routes?|prisma|db|schema|auth|middleware)\//i;
+/** Filenames reserved for route handlers, middleware, or schemas that require Tier B escalation. */
 const PROTECTED_FILE_REGEX = /(?:^|\/)(?:route|middleware|schema)\.[a-z0-9]+$/i;
 
+/** Global singleton store holding per-run scope grant audit logs across module reloads. */
 const globalScopeGrantStore = global as unknown as {
   __autocoderScopeGrants?: Map<string, ScopeGrantAuditEntry[]>;
   __autocoderScopeGrantPurgeHook?: boolean;
 };
 
+/**
+ * Lazily initializes the global scope-grant audit map and registers a project purge hook
+ * so entries are cleaned up when a conversation workspace is deleted.
+ */
 function getGrantStore(): Map<string, ScopeGrantAuditEntry[]> {
   if (!globalScopeGrantStore.__autocoderScopeGrants) {
     globalScopeGrantStore.__autocoderScopeGrants = new Map();
@@ -584,6 +662,9 @@ function getGrantStore(): Map<string, ScopeGrantAuditEntry[]> {
   return globalScopeGrantStore.__autocoderScopeGrants;
 }
 
+/**
+ * Returns a shallow copy of the Tier A/B scope-grant audit log for a conversation and pipeline run.
+ */
 export function getTierAGrantAuditLog(
   conversationId: string,
   pipelineRunId: string
@@ -591,10 +672,17 @@ export function getTierAGrantAuditLog(
   return [...(getGrantStore().get(`${conversationId}::${pipelineRunId}`) || [])];
 }
 
+/**
+ * Clears all in-memory Tier A scope-grant audit entries (primarily used in tests).
+ */
 export function clearTierAGrantAuditLog(): void {
   getGrantStore().clear();
 }
 
+/**
+ * Merges any previously granted Tier A helper paths for the active run into a freshly
+ * computed {@link AuthorizedFileSet} so authorization persists across stage re-loads.
+ */
 function applyGrantedHelpersToFileSet(
   authorizedFileSet: AuthorizedFileSet,
   conversationId: string,
@@ -680,6 +768,7 @@ export function tryAutoGrantIntraModuleHelper(params: {
     };
   };
 
+  // Deny control-plane artifacts unconditionally (Tier B escalation)
   if (isControlPlaneArtifact(normPath)) {
     return recordOutcome({
       tier: 'TIER_B_ESCALATION_REQUIRED',
@@ -690,6 +779,7 @@ export function tryAutoGrantIntraModuleHelper(params: {
     });
   }
 
+  // Deny protected API routes, auth boundaries, middleware, and DB schema files
   const fileClass = classifyArchitectureFile(normPath);
   if (
     fileClass === 'schema' ||
@@ -705,6 +795,7 @@ export function tryAutoGrantIntraModuleHelper(params: {
     });
   }
 
+  // Only regular implementation files qualify; config/dependency/static-asset files fail closed
   if (fileClass !== 'implementation') {
     return recordOutcome({
       tier: 'TIER_B_ESCALATION_REQUIRED',
@@ -715,6 +806,7 @@ export function tryAutoGrantIntraModuleHelper(params: {
     });
   }
 
+  // Reject helpers placed directly in shared root folders without module isolation
   const parentDir = path.posix.dirname(normPath);
   if (GENERIC_ROOT_DIRS.has(parentDir.toLowerCase())) {
     return recordOutcome({
@@ -726,6 +818,7 @@ export function tryAutoGrantIntraModuleHelper(params: {
     });
   }
 
+  // Collect distinct owning modules among blueprint-authorized sibling files in the same directory
   const prefix = `${parentDir.toLowerCase()}/`;
   const matchingOwners = new Set<string>();
   for (const [ownedPath, ownerModule] of Object.entries(params.authorizedFileSet.ownerByFile || {})) {
@@ -745,6 +838,7 @@ export function tryAutoGrantIntraModuleHelper(params: {
     });
   }
 
+  // Ambiguous directories spanning multiple modules must escalate to architecture revision
   if (matchingOwners.size > 1) {
     return recordOutcome({
       tier: 'TIER_B_ESCALATION_REQUIRED',
@@ -756,6 +850,7 @@ export function tryAutoGrantIntraModuleHelper(params: {
   }
 
   const soleOwner = Array.from(matchingOwners)[0];
+  // Enforce active-module affinity when a stage is scoped to a specific owner module
   if (
     params.activeOwnerModule &&
     params.activeOwnerModule.trim().toLowerCase() !== soleOwner.toLowerCase()
@@ -769,6 +864,7 @@ export function tryAutoGrantIntraModuleHelper(params: {
     });
   }
 
+  // Idempotent return when the requested helper was already granted earlier in this run
   const alreadyGranted = grantedEntries.find((e) => e.requestedPath === normPath);
   if (alreadyGranted) {
     return {
@@ -810,6 +906,11 @@ export function tryAutoGrantIntraModuleHelper(params: {
   });
 }
 
+/**
+ * Loads the latest ACCEPTED `architecture.md` and `blueprint.md` artifacts for a specific
+ * pipeline run and computes its {@link AuthorizedFileSet} (augmented with granted Tier A helpers).
+ * Fails closed if `pipelineRunId` is missing or if either contract artifact is not accepted.
+ */
 export async function loadAuthorizedFileSet(
   conversationId: string,
   pipelineRunId: string

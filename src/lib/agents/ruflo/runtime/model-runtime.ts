@@ -1,3 +1,9 @@
+/**
+ * @fileoverview Shared local LLM runtime controller for Ollama model scheduling,
+ * residency tracking (`/api/ps`), RAM-budgeted co-resident eviction, single-flight
+ * auto-pull (`/api/pull`), prewarming, and graceful teardown unloading.
+ */
+
 import {
   computeHardwareInferenceEnvelope,
   estimateKvCacheMb,
@@ -12,6 +18,9 @@ import {
 
 import { ModelRoutingError } from './model-router';
 
+/**
+ * Residency and execution lifecycle states of the local model runtime.
+ */
 export type ModelLifecycleState =
   | 'UNLOADED'
   | 'LOADING'
@@ -20,8 +29,14 @@ export type ModelLifecycleState =
   | 'EVICTION_PENDING'
   | 'ERROR';
 
+/**
+ * Priority tiers governing queue ordering when multiple agents contend for generation slots.
+ */
 export type TaskPriority = 'CRITICAL' | 'HIGH' | 'NORMAL';
 
+/**
+ * Pending waiter entry queued while `activeGenerations >= maxConcurrentGenerations`.
+ */
 interface QueuedWaiter {
   id: string;
   agentName: string;
@@ -33,12 +48,18 @@ interface QueuedWaiter {
   reject: (err: Error) => void;
 }
 
+/**
+ * Numeric priority weights used by `drainQueue` to select the next waiter.
+ */
 const PRIORITY_WEIGHT: Record<TaskPriority, number> = {
   CRITICAL: 3,
   HIGH: 2,
   NORMAL: 1,
 };
 
+/**
+ * Diagnostic snapshot of active models, queue depth, prewarm counters, and errors.
+ */
 export interface ModelRuntimeSnapshot {
   activeModel: string | null;
   loadedModels: string[];
@@ -59,6 +80,9 @@ export interface ModelRuntimeSnapshot {
   lastActivityAt: string | null;
 }
 
+/**
+ * Event payload emitted during model loading, ingestion, and eviction transitions.
+ */
 export interface ModelResidencyLifecycleEvent {
   phase: 'unloading' | 'unloaded' | 'evict_failed' | 'loading' | 'loaded' | 'ingesting';
   model: string;
@@ -73,6 +97,9 @@ export interface ModelResidencyLifecycleEvent {
   timestamp: string;
 }
 
+/**
+ * Process-wide singleton holder for model runtime state and lifecycle subscribers.
+ */
 const globalRuntime = global as unknown as {
   __autocoderModelRuntime?: {
     activeModel: string | null;
@@ -94,6 +121,9 @@ const globalRuntime = global as unknown as {
   __autocoderModelLifecycleListeners?: Set<(evt: ModelResidencyLifecycleEvent) => void>;
 };
 
+/**
+ * Registers a listener for model residency lifecycle events and returns an unsubscribe handle.
+ */
 export function subscribeModelResidencyEvents(
   listener: (evt: ModelResidencyLifecycleEvent) => void
 ): () => void {
@@ -106,6 +136,9 @@ export function subscribeModelResidencyEvents(
   };
 }
 
+/**
+ * Broadcasts a timestamped model residency event to all active subscribers without throwing.
+ */
 export function emitModelResidencyEvent(evt: Omit<ModelResidencyLifecycleEvent, 'timestamp'>): void {
   const listeners = globalRuntime.__autocoderModelLifecycleListeners;
   if (!listeners || listeners.size === 0) return;
@@ -122,6 +155,9 @@ export function emitModelResidencyEvent(evt: Omit<ModelResidencyLifecycleEvent, 
   }
 }
 
+/**
+ * Lazily initializes and normalizes the shared in-memory model runtime state.
+ */
 function getState() {
   if (!globalRuntime.__autocoderModelRuntime) {
     globalRuntime.__autocoderModelRuntime = {
@@ -149,6 +185,10 @@ function getState() {
   return st;
 }
 
+/**
+ * Dispatches queued waiters up to `maxConcurrentGenerations` in priority order,
+ * rejecting any waiters whose `AbortSignal` fired while queued.
+ */
 function drainQueue() {
   const s = getState();
   const cfg = getPerformanceConfig();
@@ -299,6 +339,9 @@ export async function scheduleModelExecution<T>(
   }
 }
 
+/**
+ * Minimal subset of Fetch `Response` required by runtime HTTP helpers and test mocks.
+ */
 export interface FetchResponseLike {
   ok?: boolean;
   status?: number;
@@ -307,8 +350,14 @@ export interface FetchResponseLike {
   text?: () => Promise<string>;
 }
 
+/**
+ * Dependency-injectable `fetch` signature for Ollama control and testing.
+ */
 export type FetchLike = (input: string, init?: RequestInit) => Promise<FetchResponseLike>;
 
+/**
+ * Live model residency record parsed from Ollama's `/api/ps` endpoint.
+ */
 export interface ResidentOllamaModel {
   name: string;
   sizeBytes?: number;
@@ -347,6 +396,10 @@ export async function inspectOllamaResidency(
   }
 }
 
+/**
+ * Checks whether `modelName` matches an installed Ollama tag exactly or by base name
+ * when no explicit `:tag` suffix was provided.
+ */
 export function isOllamaModelInstalled(modelName: string, installedModels?: string[]): boolean {
   if (!installedModels || installedModels.length === 0) return false;
   return installedModels.some(
@@ -982,6 +1035,9 @@ export async function unloadAllResidentModels(params: {
   return unloaded;
 }
 
+/**
+ * Returns the current live snapshot of model residency, queue depth, and lifecycle state.
+ */
 export function getModelRuntimeSnapshot(): ModelRuntimeSnapshot {
   const s = getState();
   const cfg = getPerformanceConfig();
@@ -1006,6 +1062,9 @@ export function getModelRuntimeSnapshot(): ModelRuntimeSnapshot {
   };
 }
 
+/**
+ * Resets global model runtime state and active queue depth gauge for unit tests.
+ */
 export function resetModelRuntimeForTests(): void {
   globalRuntime.__autocoderModelRuntime = undefined;
   setActiveQueueDepth(0);

@@ -1,21 +1,43 @@
+/**
+ * @fileoverview Framework execution-context and client/server boundary validator.
+ * Checks Next.js App/Pages router consistency, dynamic route segment naming,
+ * `'use client'` directives, server-only import isolation, Stripe secret exposure,
+ * and Vite / React-Webpack HTML bootstrap wiring.
+ */
+
 import { ProjectContract } from './contracts';
 
+/** Diagnostic finding produced by framework boundary checks. */
 export interface FrameworkValidationError {
+  /** Workspace-relative file path where the violation occurs. */
   file: string;
+  /** 1-based line number of the violation. */
   line: number;
+  /** Human-readable explanation and remediation guidance. */
   message: string;
+  /** Diagnostic severity level. */
   severity: 'ERROR' | 'WARNING';
 }
 
+/** Aggregate result returned by `validateFrameworkBoundaries`. */
 export interface FrameworkValidationResult {
+  /** True when zero `ERROR`-severity violations were found. */
   valid: boolean;
+  /** Framework target that was validated. */
   routingStyle: 'NEXT_APP_ROUTER' | 'NEXT_PAGES_ROUTER' | 'VITE_SPA' | 'REACT_WEBPACK_SPA' | 'STATIC_HTML';
+  /** Blocking framework boundary errors. */
   errors: FrameworkValidationError[];
+  /** Non-blocking framework warnings. */
   warnings: FrameworkValidationError[];
 }
 
 /**
  * Comprehensive Next.js / Framework Execution Context and Client-Server Boundary Validator.
+ *
+ * @param vfsFiles - Map of workspace file paths to contents.
+ * @param targetFramework - Target routing/bundler architecture to validate against.
+ * @param contract - Optional extracted project contract supplying canonical entry points.
+ * @returns Validation result containing errors, warnings, and evaluated routing style.
  */
 export function validateFrameworkBoundaries(
   vfsFiles: Record<string, string>,
@@ -154,6 +176,13 @@ export function validateFrameworkBoundaries(
   };
 }
 
+/**
+ * Validates Vite SPA entry configuration, HTML module script tags, and React mount target IDs.
+ *
+ * @param vfsFiles - Map of workspace file paths to contents.
+ * @param errors - Mutable array collecting discovered framework errors.
+ * @param contract - Optional project contract providing canonical entry points.
+ */
 function validateViteBootstrap(
   vfsFiles: Record<string, string>,
   errors: FrameworkValidationError[],
@@ -170,6 +199,7 @@ function validateViteBootstrap(
     });
   }
 
+  // Prefer canonical contract entry points first, then fall back to scanning all JS/TS files
   let mountIdInCode: string | null = null;
   const canonicalEntries = contract?.entryPoints || [];
   for (const entry of canonicalEntries) {
@@ -263,6 +293,12 @@ function validateViteBootstrap(
   }
 }
 
+/**
+ * Validates React/Webpack SPA configuration, duplicate or direct-TS script tags, and `#root` mount container.
+ *
+ * @param vfsFiles - Map of workspace file paths to contents.
+ * @param errors - Mutable array collecting discovered framework errors.
+ */
 function validateReactWebpackBootstrap(vfsFiles: Record<string, string>, errors: FrameworkValidationError[]): void {
   const webpackConfig = Object.keys(vfsFiles).find((f) => /(^|\/)webpack\.config\.(js|cjs|mjs|ts)$/i.test(f));
 

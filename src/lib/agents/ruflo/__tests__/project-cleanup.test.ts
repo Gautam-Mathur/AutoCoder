@@ -1,3 +1,8 @@
+/**
+ * @fileoverview Integration tests for immediate project cleanup, cache purging, and orphan reconciliation.
+ * Verifies `purgeConversationArtifactsAndCaches`, `ensureProjectsDeletionWatcher`, and
+ * `reconcileOrphanedProjectsAndCaches` across Prisma DB rows, SSD caches, RAM caches, and disk folders.
+ */
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert';
 import fs from 'node:fs';
@@ -18,6 +23,7 @@ import {
   setCachedContextPack,
 } from '../context/context-cache';
 
+// Suite verifying cascading deletion across DB, SSD memory/cache, L1 RAM cache, and disk
 describe('Immediate Cache & DB Purge on Code Deletion', () => {
   const tempDirs: string[] = [];
   const createdConvIds: string[] = [];
@@ -33,6 +39,7 @@ describe('Immediate Cache & DB Purge on Code Deletion', () => {
     }
   });
 
+  // Verifies explicit purge removes Conversation, VirtualFile, RequirementTraceItem, SSD cache, L1 pack, and disk dirs
   it('1. purgeConversationArtifactsAndCaches removes non-FK DB rows, SSD memory/cache, RAM caches, and projects/<id>', async () => {
     const convId = `cleanup-purge-${Date.now()}`;
     createdConvIds.push(convId);
@@ -81,8 +88,6 @@ describe('Immediate Cache & DB Purge on Code Deletion', () => {
       contextHash: 'hash',
       estimatedInputTokens: 10,
       dependsOnPaths: new Set(['index.js']),
-      decisionStateVersion: 'v1',
-      threadVersion: 't1',
       systemPromptVersion: 'p1',
       maxInputTokens: 4096,
       toolResultVersion: 'tr1',
@@ -114,6 +119,7 @@ describe('Immediate Cache & DB Purge on Code Deletion', () => {
     assert.strictEqual(getContextCacheMetrics().packCacheSize, 0);
   });
 
+  // Verifies filesystem watcher detects manual projects/<id> deletion and triggers full purge
   it('2. ensureProjectsDeletionWatcher immediately clears DB, SSD memory/cache, and RAM caches when code dir is deleted', async () => {
     const convId = `cleanup-watch-${Date.now()}`;
     createdConvIds.push(convId);
@@ -170,6 +176,7 @@ describe('Immediate Cache & DB Purge on Code Deletion', () => {
     assert.strictEqual(await prisma.conversation.findUnique({ where: { id: convId } }), null);
   });
 
+  // Verifies orphan reconciliation sweeps leftover DB rows and directories lacking a Conversation record
   it('3. reconcileOrphanedProjectsAndCaches sweeps orphaned DB rows, agent-memory dirs, and projects dirs', async () => {
     const orphanId = `cleanup-orphan-${Date.now()}`;
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'autocoder-orphan-'));

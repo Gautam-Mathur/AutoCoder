@@ -1,3 +1,9 @@
+/**
+ * @fileoverview Stage candidate acceptance engine validating structural Markdown/JSON
+ * contracts, cross-stage specification consistency, authorized blueprint/manifest scope,
+ * deterministic SecurityGate parity, and semi-structured semantic acceptance criteria.
+ */
+
 import {
   validateArchitectureArtifact,
   extractProjectContract,
@@ -33,6 +39,9 @@ import * as parse5 from 'parse5';
 export { extractRequiredSection };
 export type { SemanticAcceptanceResult };
 
+/**
+ * Generated candidate artifact submitted to `validateStageCandidate` for acceptance checking.
+ */
 export interface StageCandidate {
   stage: string;
   executionId: string;
@@ -42,6 +51,9 @@ export interface StageCandidate {
   generatedAt: Date;
 }
 
+/**
+ * Structured acceptance verdict including errors, non-blocking warnings, and semantic evaluation.
+ */
 export interface AcceptanceResult<T = unknown> {
   accepted: boolean;
   artifact?: T;
@@ -50,6 +62,9 @@ export interface AcceptanceResult<T = unknown> {
   semantic?: SemanticAcceptanceResult;
 }
 
+/**
+ * Full validation context containing the candidate, upstream specs, and live workspace evidence.
+ */
 export interface StageAcceptanceContext {
   conversationId: string;
   pipelineRunId: string;
@@ -63,6 +78,9 @@ export interface StageAcceptanceContext {
   };
 }
 
+/**
+ * Validates Queen's `plan.md` sections, scope heading, and optional FR/assumptions/out-of-scope blocks.
+ */
 function validateQueen(content: string): AcceptanceResult {
   const errors: string[] = [];
   const warnings: string[] = [];
@@ -134,6 +152,9 @@ function validateQueen(content: string): AcceptanceResult {
   return { accepted: errors.length === 0, errors, warnings };
 }
 
+/**
+ * Validates Planner's `requirements.md` required sections (`Features`, `Functional Requirements`, `Acceptance Criteria`).
+ */
 function validatePlanner(content: string): AcceptanceResult {
   const errors: string[] = [];
   const warnings: string[] = [];
@@ -168,6 +189,10 @@ function validatePlanner(content: string): AcceptanceResult {
 }
 
 
+/**
+ * Validates Architect's `architecture.md` structure, tech stack fields, and compatibility
+ * with upstream `plan.md` and `requirements.md`.
+ */
 function validateArchitect(content: string, ctx?: StageAcceptanceContext): AcceptanceResult {
   const errors: string[] = [];
   const warnings: string[] = [];
@@ -207,6 +232,10 @@ function validateArchitect(content: string, ctx?: StageAcceptanceContext): Accep
   return { accepted: errors.length === 0, errors, warnings };
 }
 
+/**
+ * Validates System's `backend_spec.md`, checking either `"### No Backend Required"` or
+ * Database/Seed/Endpoint sections plus endpoint path alignment and cross-spec consistency.
+ */
 function validateSystem(content: string, ctx?: StageAcceptanceContext): AcceptanceResult {
   const errors: string[] = [];
   const warnings: string[] = [];
@@ -284,6 +313,10 @@ function validateSystem(content: string, ctx?: StageAcceptanceContext): Acceptan
   return { accepted: errors.length === 0, errors, warnings };
 }
 
+/**
+ * Validates Designer's `ui_spec.md` sections and verifies traceability of Planner
+ * Feature/FR IDs (exempting pure backend requirements).
+ */
 function validateDesigner(content: string, ctx?: StageAcceptanceContext): AcceptanceResult {
   const errors: string[] = [];
   const warnings: string[] = [];
@@ -364,6 +397,10 @@ function validateDesigner(content: string, ctx?: StageAcceptanceContext): Accept
   return { accepted: errors.length === 0, errors, warnings };
 }
 
+/**
+ * Validates Blueprinter's `blueprint.md` against upstream `architecture.md` authorized
+ * files and dependency graph acyclicity/completeness.
+ */
 function validateBlueprinter(content: string, ctx?: StageAcceptanceContext): AcceptanceResult {
   const errors: string[] = [];
   const warnings: string[] = [];
@@ -402,6 +439,9 @@ function validateBlueprinter(content: string, ctx?: StageAcceptanceContext): Acc
   return { accepted: true, errors: [], warnings };
 }
 
+/**
+ * Validates Coder's JSON `WorkspaceManifest` output and enforces workspace policy against authorized files.
+ */
 function validateCoder(content: string, ctx?: StageAcceptanceContext): AcceptanceResult {
   const errors: string[] = [];
   const warnings: string[] = [];
@@ -432,6 +472,10 @@ function validateCoder(content: string, ctx?: StageAcceptanceContext): Acceptanc
   return { accepted: errors.length === 0, errors, warnings };
 }
 
+/**
+ * Validates Tester's structured report format and workspace hash freshness (accepting
+ * FAIL/INCOMPLETE reports with warnings so repair routing can proceed).
+ */
 function validateTester(content: string, ctx?: StageAcceptanceContext): AcceptanceResult {
   const { output, errors } = parseTesterOutput(content);
   if (!output || errors.length > 0) {
@@ -462,6 +506,9 @@ function validateTester(content: string, ctx?: StageAcceptanceContext): Acceptan
   return { accepted: extraErrors.length === 0, errors: extraErrors, warnings };
 }
 
+/**
+ * Validates Debugger's repair report schema and blocks patches targeting control-plane artifacts.
+ */
 function validateDebugger(content: string, ctx?: StageAcceptanceContext): AcceptanceResult {
   const { output, errors } = parseDebuggerOutput(content);
   if (!output || errors.length > 0) {
@@ -490,6 +537,10 @@ function validateDebugger(content: string, ctx?: StageAcceptanceContext): Accept
   return { accepted: extraErrors.length === 0, errors: extraErrors, warnings };
 }
 
+/**
+ * Parses HTML files in the workspace via `parse5` to collect external non-localhost
+ * `<script src>` and `<link href>` URLs for Security parity verification.
+ */
 function extractExternalResourceUrls(workspaceFiles: Record<string, string>): string[] {
   const urls: string[] = [];
   const isExternal = (u: string) =>
@@ -522,6 +573,10 @@ function extractExternalResourceUrls(workspaceFiles: Record<string, string>): st
   return [...new Set(urls)];
 }
 
+/**
+ * Validates Security's report schema, workspace hash freshness, and parity with
+ * deterministic `validateSecurityGate` findings, external URLs, and cited files.
+ */
 function validateSecurity(content: string, ctx?: StageAcceptanceContext): AcceptanceResult {
   const { output, errors } = parseSecurityOutput(content);
   if (!output || errors.length > 0) {
@@ -608,6 +663,10 @@ function validateSecurity(content: string, ctx?: StageAcceptanceContext): Accept
   return { accepted: extraErrors.length === 0, errors: extraErrors, warnings: [] };
 }
 
+/**
+ * Validates Reviewer's report schema and workspace hash, emitting remediation warnings
+ * when quality score or conformance flags fall below release thresholds.
+ */
 function validateReviewer(content: string, ctx?: StageAcceptanceContext): AcceptanceResult {
   const { output, errors } = parseReviewerOutput(content);
   if (!output || errors.length > 0) {
@@ -642,6 +701,10 @@ function validateReviewer(content: string, ctx?: StageAcceptanceContext): Accept
   return { accepted: extraErrors.length === 0, errors: extraErrors, warnings };
 }
 
+/**
+ * Entry point for stage acceptance validation. Normalizes section aliases, dispatches
+ * to the stage-specific validator, and attaches semi-structured semantic acceptance metadata.
+ */
 export async function validateStageCandidate(
   ctx: StageAcceptanceContext
 ): Promise<AcceptanceResult> {

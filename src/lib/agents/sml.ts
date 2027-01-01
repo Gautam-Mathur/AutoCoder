@@ -1,5 +1,13 @@
+/**
+ * @fileoverview Persistence helper for writing validated stage outputs to the
+ * Shared Memory Layer (`AgentOutput` table) inside a Prisma transaction.
+ */
+
 import { prisma } from '../db';
 
+/**
+ * Parameters required to persist a validated agent stage output record.
+ */
 export interface WriteAgentOutputParams {
   conversationId: string;
   agentName: string;
@@ -12,6 +20,12 @@ export interface WriteAgentOutputParams {
   attempt: number;
 }
 
+/**
+ * Serializes `validatedJson` and stores an `AgentOutput` record inside a database transaction.
+ *
+ * @param params - Stage execution metadata and validated JSON payload.
+ * @returns The created Prisma `AgentOutput` row.
+ */
 export async function writeAgentOutput(params: WriteAgentOutputParams) {
   const {
     conversationId,

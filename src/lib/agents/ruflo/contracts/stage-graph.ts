@@ -1,3 +1,10 @@
+/**
+ * @fileoverview Canonical stage dependency DAG and topological traversal utilities.
+ *
+ * Defines the single source of truth for inter-stage dependencies across the Ruflo
+ * pipeline and provides deterministic topological ordering, upstream ancestor queries,
+ * downstream invalidation queries, and cycle/integrity validation.
+ */
 import type { StageName } from './versions';
 
 /**
@@ -23,6 +30,10 @@ export const CANONICAL_STAGE_GRAPH: Record<StageName, readonly StageName[]> = {
   Reviewer: ['Tester', 'Coder', 'Architect'],
 };
 
+/**
+ * Declaration order of stages in `CANONICAL_STAGE_GRAPH`, used as the deterministic
+ * tie-breaker during topological sorting.
+ */
 const STAGE_DECLARATION_ORDER = Object.keys(CANONICAL_STAGE_GRAPH) as StageName[];
 
 /**
@@ -35,6 +46,7 @@ export function getCanonicalStageOrder(): StageName[] {
   const order: StageName[] = [];
 
   while (remaining.size > 0) {
+    // Select the first remaining stage whose declared dependencies are all already placed.
     const next = STAGE_DECLARATION_ORDER.find(
       (stage) =>
         remaining.has(stage) &&
@@ -63,6 +75,7 @@ export function getStageAncestors(stageName: StageName): StageName[] {
     result.add(current);
     stack.push(...CANONICAL_STAGE_GRAPH[current]);
   }
+  // Return ancestors in canonical topological order rather than DFS traversal order.
   return getCanonicalStageOrder().filter((s) => result.has(s));
 }
 
@@ -82,6 +95,7 @@ export function getDescendantStages(stageName: StageName): StageName[] {
       }
     }
   }
+  // Return descendants in canonical topological order for deterministic invalidation.
   return getCanonicalStageOrder().filter((s) => result.has(s));
 }
 
@@ -100,6 +114,7 @@ export function validateStageGraph(): string[] {
       }
     }
   }
+  // Verify the graph is a DAG by attempting a full topological sort.
   try {
     getCanonicalStageOrder();
   } catch (e: any) {

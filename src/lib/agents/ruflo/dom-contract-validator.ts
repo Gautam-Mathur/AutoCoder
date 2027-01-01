@@ -1,31 +1,57 @@
+/**
+ * @fileoverview Static HTML/JS DOM contract validator.
+ * Uses `parse5` for HTML DOM inventory extraction, `css-what` for CSS selector
+ * token parsing, and the TypeScript AST to cross-check DOM query calls against
+ * the paired HTML documents that load each script.
+ */
+
 import ts from 'typescript';
 import path from 'path';
 import * as parse5 from 'parse5';
 import * as cssWhat from 'css-what';
 import type { VerificationFailure } from './verification-types';
 
+/** Structural summary of IDs, classes, tags, and linked assets extracted from an HTML document. */
 export interface DomDocumentModel {
+  /** Canonical POSIX path of the HTML file. */
   filePath: string;
+  /** Set of all element `id` attribute values declared in the HTML document. */
   ids: Set<string>;
+  /** Set of all CSS class tokens declared in `class` attributes. */
   classes: Set<string>;
+  /** Set of lowercased HTML tag names present in the document. */
   tags: Set<string>;
+  /** Canonical project-relative paths of `<script src="...">` tags. */
   linkedScripts: string[];
+  /** Canonical project-relative paths of `<link rel="stylesheet" href="...">` tags. */
   linkedStylesheets: string[];
 }
 
+/** Aggregate result of validating JS/TS DOM selectors against paired HTML templates. */
 export interface DomContractResult {
+  /** Overall validation outcome (`NOT_APPLICABLE` when no HTML templates exist). */
   status: 'PASS' | 'FAIL' | 'NOT_APPLICABLE' | 'INCOMPLETE';
+  /** Concrete DOM selector mismatch failures. */
   failures: VerificationFailure[];
+  /** Total DOM query calls inspected across paired scripts. */
   inspectedSelectorsCount: number;
+  /** Count of static selectors verified against at least one host HTML document. */
   matchedCount: number;
+  /** Count of static selectors whose target ID/class/tag was missing from paired HTML. */
   unresolvedCount: number;
+  /** Count of non-literal/dynamic selector calls marked incomplete. */
   dynamicCount: number;
+  /** Informational diagnostics for dynamic selectors and unlinked scripts. */
   details: string[];
 }
 
 /**
  * Resolves an HTML asset URL (script or stylesheet) to a canonical project-relative path.
  * Correctly distinguishes root-relative (/assets/app.js) from document-relative (../scripts/app.js).
+ *
+ * @param htmlPath - Canonical path of the host HTML file.
+ * @param assetUrl - Raw `src` or `href` attribute value.
+ * @returns Normalized project-relative path, or `null` for external/data/escaping URLs.
  */
 export function resolveHtmlAssetPath(htmlPath: string, assetUrl: string): string | null {
   // Strip external protocols or inlined data URIs
@@ -61,6 +87,10 @@ export function resolveHtmlAssetPath(htmlPath: string, assetUrl: string): string
 /**
  * Parses an HTML file into a structured document model using the WHATWG parse5 parser.
  * Automatically handles unquoted attributes, uppercase attribute names, HTML entities, and comments.
+ *
+ * @param filePath - Canonical POSIX path of the HTML file.
+ * @param content - Raw HTML source string.
+ * @returns Extracted IDs, classes, tags, and linked script/stylesheet paths.
  */
 export function parseHtmlDocument(filePath: string, content: string): DomDocumentModel {
   const ids = new Set<string>();
@@ -71,6 +101,7 @@ export function parseHtmlDocument(filePath: string, content: string): DomDocumen
 
   const documentAst = parse5.parse(content);
 
+  /** Depth-first AST traversal collecting element tags, IDs, classes, and local asset links. */
   function walk(node: any) {
     if (node.tagName) {
       const tagName = node.tagName.toLowerCase();
@@ -128,6 +159,10 @@ export function parseHtmlDocument(filePath: string, content: string): DomDocumen
 /**
  * Validates a CSS selector string using the css-what AST parser.
  * Correctly distinguishes classes from attribute values (e.g. [data-label=".missing"]).
+ *
+ * @param selector - CSS selector argument passed to `querySelector` / `querySelectorAll`.
+ * @param doc - Parsed `DomDocumentModel` for a paired HTML template.
+ * @returns Lists of IDs, classes, and tag names referenced by the selector that are absent from `doc`.
  */
 export function validateCssSelectorTokens(
   selector: string,
@@ -148,15 +183,18 @@ export function validateCssSelectorTokens(
   for (const tokenSequence of parsedTokens) {
     for (const token of tokenSequence) {
       if (token.type === 'attribute') {
+        // css-what parses `#foo` as attribute `{ name: 'id', action: 'equals', value: 'foo' }`
         if (token.name === 'id' && token.action === 'equals' && typeof token.value === 'string') {
           if (!doc.ids.has(token.value)) missingIds.push(token.value);
         }
+        // css-what parses `.bar` as attribute `{ name: 'class', action: 'element', value: 'bar' }`
         if (token.name === 'class' && token.action === 'element' && typeof token.value === 'string') {
           if (!doc.classes.has(token.value)) missingClasses.push(token.value);
         }
       }
       if (token.type === 'tag') {
         const tagName = token.name.toLowerCase();
+        // Root/wildcard pseudo-tags are implicitly present even if omitted in fragment HTML
         if (!['html', 'body', '*', ':root'].includes(tagName) && !doc.tags.has(tagName)) {
           missingTags.push(tagName);
         }
@@ -173,6 +211,9 @@ export function validateCssSelectorTokens(
 
 /**
  * Validates DOM queries in JavaScript files against paired HTML documents.
+ *
+ * @param files - Map of workspace file paths to file contents.
+ * @returns Aggregate `DomContractResult` with failure diagnostics and selector counts.
  */
 export function validateDomContracts(files: Record<string, string>): DomContractResult {
   const htmlEntries = Object.entries(files).filter(([p]) => p.endsWith('.html'));
@@ -234,6 +275,7 @@ export function validateDomContracts(files: Record<string, string>): DomContract
 
     const sourceFile = ts.createSourceFile(jsPath, content, ts.ScriptTarget.ES2022, true);
 
+    /** Walks JS/TS AST nodes looking for DOM query method calls and checks static string arguments. */
     function visit(node: ts.Node) {
       if (ts.isCallExpression(node)) {
         const expr = node.expression;

@@ -1,9 +1,21 @@
+/**
+ * @fileoverview Self-healing contract failure memory, deterministic document repair,
+ * and cross-stage recovery loop for Ruflo stage executions.
+ *
+ * Persists failure history across retries and resumed runs (`ContractFailureMemory`),
+ * applies safe zero-LLM repairs to markdown specification artifacts (`attemptDeterministicDocumentRepair`),
+ * and wraps stage execution in `executeWithSelfHealingThrowLoop` to recover from
+ * recoverable contract and cross-stage blueprint/architecture mismatches.
+ */
 import crypto from 'crypto';
 import { findFailedStageExecutionErrors } from './pipeline-state-repo';
 import { StageName } from './contracts/registry';
 import { parseArchitecture } from './architecture-parser';
 import { normalizeProjectPath } from './workspace-policy';
 
+/**
+ * Single failure event captured during stage validation or execution.
+ */
 export interface FailureRecord {
   attempt: number;
   source: 'PRIOR_EXECUTION' | 'CANDIDATE' | 'THROWN';
@@ -11,6 +23,9 @@ export interface FailureRecord {
   candidatePreview?: string;
 }
 
+/**
+ * Outcome returned by `attemptDeterministicDocumentRepair` summarizing any fixes applied.
+ */
 export interface DeterministicRepairResult {
   repaired: boolean;
   content: string;
@@ -25,6 +40,9 @@ export class ContractFailureMemory {
   private readonly records: FailureRecord[] = [];
   private readonly uniqueErrors = new Set<string>();
 
+  /**
+   * Appends a new failure record and merges its deduplicated error messages into memory.
+   */
   recordFailure(
     attempt: number,
     source: FailureRecord['source'],
@@ -38,6 +56,7 @@ export class ContractFailureMemory {
       this.uniqueErrors.add(err);
     }
 
+    // Truncate oversized drafts to 12,000 chars so retry feedback stays within prompt budgets.
     const preview =
       candidateContent && candidateContent.trim().length > 0
         ? candidateContent.length > 12000
@@ -53,14 +72,23 @@ export class ContractFailureMemory {
     });
   }
 
+  /**
+   * Returns all distinct validation error messages accumulated across recorded attempts.
+   */
   getAllUniqueErrors(): string[] {
     return Array.from(this.uniqueErrors);
   }
 
+  /**
+   * Returns `true` if at least one contract failure has been recorded.
+   */
   hasFailures(): boolean {
     return this.uniqueErrors.size > 0;
   }
 
+  /**
+   * Returns the most recent non-empty candidate draft preview stored in memory, if any.
+   */
   getLatestCandidatePreview(): string | undefined {
     for (let i = this.records.length - 1; i >= 0; i--) {
       if (this.records[i].candidatePreview) {
@@ -154,6 +182,10 @@ export async function loadPriorStageFailures(
   }
 }
 
+/**
+ * First canonical `###` heading expected per specification stage, used to trim
+ * conversational LLM preambles safely.
+ */
 const EXPECTED_FIRST_HEADING: Partial<Record<string, RegExp>> = {
   Queen: /^###\s+Project Name\b/im,
   Planner: /^###\s+Features\b/im,
@@ -163,6 +195,10 @@ const EXPECTED_FIRST_HEADING: Partial<Record<string, RegExp>> = {
   Blueprinter: /^###\s+File:/im,
 };
 
+/**
+ * Strips an outer wrapping markdown fence and any non-section conversational preamble
+ * preceding the first canonical heading for `stageName`.
+ */
 function stripOuterFenceAndPreamble(stageName: string, content: string): { content: string; fixes: string[] } {
   let out = content.trim();
   const fixes: string[] = [];
@@ -190,6 +226,10 @@ function stripOuterFenceAndPreamble(stageName: string, content: string): { conte
   return { content: out, fixes };
 }
 
+/**
+ * Heuristically selects a unique best-matching owning module for an unclaimed or
+ * contested `filePath`, returning `null` on ties so ambiguous ownership is never guessed.
+ */
 function chooseOwningModuleForFile(
   filePath: string,
   modules: Array<{ name: string; ownedFiles: string[] }>
@@ -263,6 +303,11 @@ function chooseOwningModuleForFile(
   return bestScore > 0 && tieCount === 1 ? bestName : null;
 }
 
+/**
+ * Applies deterministic repairs to `architecture.md` (path normalization, key deduplication,
+ * unsupported module field removal, Project Files sync, exclusive ownership resolution,
+ * unclaimed file assignment, and self/file-path dependency cleanup).
+ */
 function repairArchitectureDocument(content: string, errors: string[]): { content: string; fixes: string[] } {
   const fixes: string[] = [];
   let updated = content;
@@ -639,6 +684,9 @@ function repairArchitectureDocument(content: string, errors: string[]): { conten
   };
 }
 
+/**
+ * Normalizes `### File:` heading casing and strips leading `./` path prefixes in `blueprint.md`.
+ */
 function repairBlueprintDocument(content: string): { content: string; fixes: string[] } {
   const fixes: string[] = [];
   let updated = content;
@@ -659,6 +707,10 @@ function repairBlueprintDocument(content: string): { content: string; fixes: str
   return { content: updated, fixes };
 }
 
+/**
+ * Removes contradictory `"No middleware required"` boilerplate from `backend_spec.md`
+ * when concrete middleware definitions are also declared in the `### Middleware` section.
+ */
 function repairSystemDocument(content: string): { content: string; fixes: string[] } {
   const fixes: string[] = [];
   let updated = content;
@@ -732,6 +784,9 @@ export function attemptDeterministicDocumentRepair(params: {
   };
 }
 
+/**
+ * Configuration parameters for `executeWithSelfHealingThrowLoop`.
+ */
 export interface SelfHealingThrowLoopParams<T> {
   stageName: StageName;
   maxThrowHealRounds?: number;
@@ -741,6 +796,10 @@ export interface SelfHealingThrowLoopParams<T> {
   onStageRevised?: () => Promise<void>;
 }
 
+/**
+ * Determines whether a thrown stage error represents a recoverable contract/preflight
+ * failure rather than an abort, lease conflict, or Tester/Debugger loop error.
+ */
 function isHealAbleContractFailure(stageName: StageName, errMessage: string): boolean {
   if (/aborted|lease|cancelled|unauthorized/i.test(errMessage)) {
     // Note: UNAUTHORIZED_BLUEPRINT_FILE is a blueprint contract code, not a lease/auth abort

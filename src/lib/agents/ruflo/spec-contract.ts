@@ -1,3 +1,8 @@
+/**
+ * @fileoverview Barrel module re-exporting specification contract types, extractors,
+ * architecture validation, and cross-artifact contradiction checks.
+ */
+
 export type {
   ApiEndpointContract,
   ModelContract,

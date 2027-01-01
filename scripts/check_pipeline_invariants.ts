@@ -1,9 +1,21 @@
+/**
+ * @file scripts/check_pipeline_invariants.ts
+ * @description Static code scanner and contract graph verifier for the Ruflo
+ * multi-agent pipeline. Checks `src/lib/agents/ruflo` for forbidden status-check
+ * anti-patterns and validates canonical stage DAG edges, artifact filenames,
+ * input/output producer dependencies, and contract version registrations.
+ */
+
 import fs from 'fs';
 import path from 'path';
 import { STAGE_CONTRACTS } from '../src/lib/agents/ruflo/contracts/registry';
 import { CONTRACT_VERSIONS } from '../src/lib/agents/ruflo/contracts/versions';
 import { validateStageGraph, CANONICAL_STAGE_GRAPH, getCanonicalStageOrder } from '../src/lib/agents/ruflo/contracts/stage-graph';
 
+/**
+ * Static regex rules identifying pipeline anti-patterns (such as bypassing
+ * `StageExecution` state in favor of legacy `status: 'Completed'` checks).
+ */
 const FORBIDDEN_PATTERNS = [
   {
     name: 'Raw status check bypassing StageExecution',
@@ -12,12 +24,20 @@ const FORBIDDEN_PATTERNS = [
   },
 ];
 
+/**
+ * Recursively scans TypeScript source files under `dir` for matches against
+ * `FORBIDDEN_PATTERNS`, skipping build/test directories and comment lines.
+ *
+ * @param dir - Root directory to traverse.
+ * @param results - Accumulator array populated with invariant warning matches.
+ */
 function scanDirectory(dir: string, results: Array<{ file: string; line: number; match: string; description: string }>) {
   const entries = fs.readdirSync(dir, { withFileTypes: true });
 
   for (const entry of entries) {
     const fullPath = path.join(dir, entry.name);
     if (entry.isDirectory()) {
+      // Skip dependency, build output, and test directories during production code scan.
       if (entry.name !== 'node_modules' && entry.name !== '.next' && entry.name !== '__tests__') {
         scanDirectory(fullPath, results);
       }
@@ -26,6 +46,7 @@ function scanDirectory(dir: string, results: Array<{ file: string; line: number;
       const lines = content.split('\n');
 
       lines.forEach((lineText, index) => {
+        // Ignore this scanner script itself and comment-only lines to avoid false positives.
         if (fullPath.includes('check_pipeline_invariants.ts')) return;
         if (lineText.trim().startsWith('//') || lineText.trim().startsWith('*')) return;
 
@@ -44,6 +65,10 @@ function scanDirectory(dir: string, results: Array<{ file: string; line: number;
   }
 }
 
+/**
+ * Runs both the static code scan and structural contract/DAG invariant checks,
+ * exiting with code 1 if any hard graph, filename, dependency, or version invariant fails.
+ */
 async function main() {
   console.log('🔍 Running Pipeline Invariant Static Code Scanner...\n');
   const results: Array<{ file: string; line: number; match: string; description: string }> = [];
@@ -65,6 +90,7 @@ async function main() {
 
   // 2. Verify Filename Invariants
   console.log('\n🔍 Verifying Stage Contract Graph & Filename Invariants...');
+  // Canonical stage-to-output-artifact mapping enforced across all pipeline stages.
   const canonicalFilenames: Record<string, string> = {
     Queen: 'plan.md',
     Planner: 'requirements.md',
@@ -79,6 +105,7 @@ async function main() {
     Reviewer: 'review_report.md',
   };
 
+  // Build reverse index from output filename -> producing stage name.
   const producers = new Map<string, string>();
   for (const [stage, contract] of Object.entries(STAGE_CONTRACTS)) {
     const expectedFile = canonicalFilenames[stage];
@@ -114,6 +141,7 @@ async function main() {
 
   console.log('✅ Stage Contract Graph & Invariants verified successfully!');
 
+  // Report static pattern warnings (non-fatal informational diagnostics).
   if (results.length === 0) {
     console.log('✅ No static code invariant violations found!');
   } else {
@@ -126,6 +154,7 @@ async function main() {
   }
 }
 
+// Execute invariant checks and propagate unexpected errors to exit code 1.
 main().catch((err) => {
   console.error(err);
   process.exit(1);

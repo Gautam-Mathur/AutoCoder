@@ -1,5 +1,10 @@
 'use client';
 
+/**
+ * @fileoverview System Health Monitor page displaying real-time CPU/memory sparklines,
+ * local/cloud LLM provider connection registry, and per-model latency scorecards.
+ */
+
 import React, { useState, useEffect } from 'react';
 import { useApp } from '@/context/AppContext';
 import {
@@ -14,6 +19,9 @@ import {
   Gauge,
 } from 'lucide-react';
 
+/**
+ * Host hardware telemetry snapshot returned by `/api/health/system`.
+ */
 interface SystemStats {
   memory: {
     totalGB: string;
@@ -29,13 +37,24 @@ interface SystemStats {
   };
 }
 
+/**
+ * System Health Monitor page component.
+ * Polls host CPU/memory metrics and LLM provider health every 2 seconds.
+ */
 export default function SystemHealth() {
   const { provider, providerConnected, providerHost } = useApp();
+  /** Latest host CPU and memory metrics. */
   const [stats, setStats] = useState<SystemStats | null>(null);
+  /** Latest provider/model latency payload from `/api/health`. */
   const [healthData, setHealthData] = useState<any>(null);
+  /** Rolling 15-sample CPU utilization percentage history for sparkline rendering. */
   const [cpuHistory, setCpuHistory] = useState<number[]>(Array.from({ length: 15 }, () => 0));
+  /** Rolling 15-sample memory utilization percentage history for sparkline rendering. */
   const [memHistory, setMemHistory] = useState<number[]>(Array.from({ length: 15 }, () => 0));
 
+  /**
+   * Fetches host resource utilization and provider health/latency metrics concurrently.
+   */
   const fetchSystemStats = async () => {
     try {
       const res = await fetch('/api/health/system');
@@ -59,6 +78,7 @@ export default function SystemHealth() {
     }
   };
 
+  // Poll system metrics every 2s and refresh immediately when window regains focus
   useEffect(() => {
     fetchSystemStats();
     const timer = setInterval(fetchSystemStats, 2000);
@@ -77,6 +97,7 @@ export default function SystemHealth() {
     };
   }, []);
 
+  // Derive connection status for both local Ollama and cloud API entries
   const isOllamaActive = Boolean(healthData?.ollamaConnected ?? (provider === 'ollama' && providerConnected));
   const isCloudActive = provider !== 'ollama' && providerConnected;
   const connections = [
@@ -119,6 +140,7 @@ export default function SystemHealth() {
     },
   ];
 
+  // Build latency scorecards for cloud routes and each installed/active Ollama model
   if (healthData && provider === 'ollama' && Array.isArray(healthData.models) && healthData.models.length > 0) {
     healthData.models.forEach((mName: string) => {
       // Find real stats for this specific model

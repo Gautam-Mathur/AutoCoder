@@ -1,8 +1,20 @@
 'use client';
 
+/**
+ * @fileoverview Reusable UI components for displaying per-agent LLM model assignments
+ * and the 11-agent routing matrix with optional Ollama model download triggers.
+ */
+
 import React from 'react';
 import { AgentModelAssignment } from '@/context/AppContext';
 
+/**
+ * Compact badge displaying an agent's assigned model tag, parameter tier (7B/14B/30B),
+ * installation status, or deterministic-only execution mode.
+ *
+ * @param props.assignment - Resolved model assignment metadata for an agent.
+ * @param props.compact - When true, renders smaller padding and font sizing for inline headers.
+ */
 export function AgentModelBadge({
   assignment,
   compact = false,
@@ -12,6 +24,7 @@ export function AgentModelBadge({
 }) {
   if (!assignment) return null;
 
+  // Deterministic stages (e.g., Blueprinter, Tester) do not invoke an LLM
   if (assignment.deterministicOnly) {
     return (
       <span
@@ -25,6 +38,7 @@ export function AgentModelBadge({
     );
   }
 
+  // Color-code badge border and text by parameter tier
   const tierStyle =
     assignment.modelTier === '30B'
       ? 'border-amber-500/40 bg-amber-500/10 text-amber-300'
@@ -52,6 +66,16 @@ export function AgentModelBadge({
   );
 }
 
+/**
+ * Renders a full routing table listing all registered agents, their assigned tier,
+ * provider/model tag, temperature/token limits, and local installation status.
+ *
+ * @param props.agentModels - Map of agent names to their `AgentModelAssignment`.
+ * @param props.title - Optional table heading override.
+ * @param props.onPullModel - Optional callback to trigger downloading a missing Ollama model.
+ * @param props.pullingModel - Tag of the model currently being downloaded, if any.
+ * @param props.pullStatus - Live progress text from the model pull stream.
+ */
 export function AgentModelRoutingTable({
   agentModels,
   title = 'Agent-to-Model Routing Matrix (11 Agents)',

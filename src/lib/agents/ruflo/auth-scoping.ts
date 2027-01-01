@@ -1,5 +1,16 @@
+/**
+ * @file Semantic classifier for authentication clauses across prompts and specifications.
+ * Distinguishes visual auth UI, client-side mock auth, real server-side auth infrastructure,
+ * explicit no-auth declarations, and unspecified auth requirements.
+ */
+/**
+ * Semantic authentication tier resolved from specification or prompt text.
+ */
 export type AuthScope = 'AUTH_UI' | 'CLIENT_MOCK_AUTH' | 'SERVER_AUTH_INFRASTRUCTURE' | 'NONE' | 'UNSPECIFIED';
 
+/**
+ * Classified authentication evidence record annotated with its source document.
+ */
 export interface ScopedAuthEvidence {
   source: string;
   scope: AuthScope;

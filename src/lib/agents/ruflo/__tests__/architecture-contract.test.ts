@@ -1,15 +1,23 @@
+/**
+ * @fileoverview Unit tests for `architecture.md` contract validation and module ownership invariants.
+ * Covers empty/missing/duplicate singleton sections, duplicate ownership and unclaimed tree files,
+ * unowned config exemptions, and module dependency cycle detection.
+ */
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
 import { validateArchitectureArtifact } from '../spec-contract';
 import { parseArchitecture } from '../architecture-parser';
 
+// Suite verifying structural and module-ownership rules enforced by validateArchitectureArtifact
 describe('Architect Contract & Module Ownership Invariants', () => {
+  // Rejects empty architecture documents
   it('rejects empty architecture content', () => {
     const res = validateArchitectureArtifact('');
     assert.strictEqual(res.valid, false);
     assert.ok(res.errors.some((e) => e.includes('architecture.md is empty')));
   });
 
+  // Rejects architectures missing mandatory singleton headings such as ### Modules
   it('rejects missing required singleton sections', () => {
     const missingSections = `### Tech Stack
 - **Frontend**: React
@@ -27,6 +35,7 @@ project-root/
     assert.ok(res.errors.some((e) => e.includes('Missing required "### Modules" section')));
   });
 
+  // Rejects duplicate singleton sections (e.g. two ### Modules headings)
   it('rejects duplicate singleton sections', () => {
     const duplicateSections = `### Tech Stack
 - **Frontend**: React
@@ -58,6 +67,7 @@ project-root/
     assert.ok(res.errors.some((e) => e.includes('Duplicate "### Modules" section')));
   });
 
+  // Reproduces production failure cases: multi-module ownership collisions and unclaimed implementation files
   it('fails on the exact observed production failure (A-001, A-002, A-003, A-004)', () => {
     const failureFixture = `### Tech Stack
 - **Frontend**: Next.js
@@ -112,6 +122,7 @@ project-root/
     assert.strictEqual(res.errors.some((e) => e.includes('public/favicon.ico')), false);
   });
 
+  // Verifies partitioning shared files into single owning modules passes validation
   it('accepts corrected architecture with exact single ownership (Regression Scenario 39)', () => {
     const correctedFixture = `### Tech Stack
 - **Frontend**: Next.js
@@ -158,6 +169,7 @@ project-root/
     assert.strictEqual(res.valid, true, `Corrected architecture failed: ${res.errors.join(', ')}`);
   });
 
+  // Verifies a single module may own files that support multiple features
   it('accepts usage across features when single ownership is maintained (A-010, Regression Scenario 25)', () => {
     const sharedUsageFixture = `### Tech Stack
 - **Frontend**: React
@@ -193,6 +205,7 @@ project-root/
     assert.strictEqual(res.valid, true, `Shared usage fixture failed: ${res.errors.join(', ')}`);
   });
 
+  // Verifies root config manifests (package.json, tsconfig.json) do not require module ownership
   it('allows config files (package.json, tsconfig.json) to remain unowned while requiring public assets', () => {
     const configFixture = `### Tech Stack
 - **Frontend**: React
@@ -228,6 +241,7 @@ project-root/
     assert.strictEqual(res.valid, true, `Config exemption fixture failed: ${res.errors.join(', ')}`);
   });
 
+  // Rejects cyclic module dependency graphs (A -> B -> A)
   it('rejects unknown module dependencies and dependency cycles', () => {
     const cycleFixture = `### Tech Stack
 - **Frontend**: React

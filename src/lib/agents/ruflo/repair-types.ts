@@ -1,10 +1,22 @@
+/**
+ * @fileoverview Core domain types, state definitions, and evidence predicates for
+ * the Ruflo workspace repair subsystem. Defines normalized failures, repair plans,
+ * durable attempt tracking, global repair budgets, and repair context structures.
+ */
+
 import type { AuthorizedFileSet } from './workspace-policy';
 import type { CheckStatus } from './security-gate';
 
+/** Unique identifier assigned to a normalized verification failure. */
 export type FailureId = string;
+/** Content-addressed or revision-based fingerprint representing a workspace state. */
 export type WorkspaceVersion = string;
+/** Unique identifier for a single durable repair attempt. */
 export type RepairAttemptId = string;
 
+/**
+ * Standardized representation of a failure emitted by verification stages.
+ */
 export interface NormalizedFailure {
   id: FailureId;
   source: 'tester' | 'validator' | 'build';
@@ -13,6 +25,9 @@ export interface NormalizedFailure {
   evidence?: string[];
 }
 
+/**
+ * Actionable repair plan produced by the Debugger and validated against workspace policy.
+ */
 export interface RepairPlan {
   basedOnWorkspaceVersion: WorkspaceVersion;
   failureIds: FailureId[];
@@ -23,6 +38,9 @@ export interface RepairPlan {
   rootCauses?: Record<FailureId, string>;
 }
 
+/**
+ * Validation outcome checking repair plan completeness, failure coverage, and file authorization.
+ */
 export interface RepairPlanValidation {
   valid: boolean;
   acceptedFailureIds: string[];
@@ -36,6 +54,9 @@ export interface RepairPlanValidation {
   }>;
 }
 
+/**
+ * Evidence bundle required to prove that a repair cycle resolved all defects safely.
+ */
 export interface RepairEvidence {
   planValid: boolean;
   allChangesAuthorized: boolean;
@@ -48,6 +69,9 @@ export interface RepairEvidence {
   acceptedWorkspaceVersion: string;
 }
 
+/**
+ * Outcome summary of an executed repair attempt across before/after workspace versions.
+ */
 export interface RepairAttemptResult {
   attemptId: RepairAttemptId;
   status: 'repaired' | 'retryable' | 'conflict' | 'failed';
@@ -61,6 +85,8 @@ export interface RepairAttemptResult {
 
 /**
  * Strict 6-condition evidence conjunction governing repair success (Section 18.2).
+ * Verifies plan validity, target authorization, workspace version alignment,
+ * passing required checks, zero unresolved failures, and matching run provenance.
  */
 export function isRepairSuccessful(evidence: RepairEvidence): boolean {
   return (
@@ -74,6 +100,9 @@ export function isRepairSuccessful(evidence: RepairEvidence): boolean {
   );
 }
 
+/**
+ * Lifecycle states for a crash-recoverable durable repair attempt.
+ */
 export type RepairAttemptState =
   | 'PLANNED'
   | 'AUTHORIZED'
@@ -84,6 +113,9 @@ export type RepairAttemptState =
   | 'RECOVERY_REQUIRED'
   | 'FAILED';
 
+/**
+ * Persistent record of a repair attempt including idempotency key, target scope, and commit receipt.
+ */
 export interface DurableRepairAttempt {
   attemptId: RepairAttemptId;
   idempotencyKey: string;
@@ -99,6 +131,9 @@ export interface DurableRepairAttempt {
   recoveryNote?: string;
 }
 
+/**
+ * Authoritative storage receipt confirming a repair mutation was durably committed.
+ */
 export interface CommitReceipt {
   commitReceiptId: string;
   attemptId: RepairAttemptId;
@@ -110,6 +145,8 @@ export interface CommitReceipt {
 
 /**
  * Section 22.2: Global Budget Model
+ * Tracks wall-clock deadline and consumption counters for attempts, conflict retries,
+ * model invocations, and tool invocations across a repair operation.
  */
 export interface RepairBudget {
   pipelineRunId: string;
@@ -126,6 +163,9 @@ export interface RepairBudget {
   state: 'ACTIVE' | 'EXHAUSTED' | 'CANCELLED' | 'COMPLETED';
 }
 
+/**
+ * Input parameters for orchestrating a repair loop via `coordinateRepair`.
+ */
 export interface CoordinateRepairParams {
   conversationId: string;
   pipelineRunId: string;
@@ -152,6 +192,9 @@ export interface CoordinateRepairParams {
   requirePersistedVerification?: boolean;
 }
 
+/**
+ * Summary record of a past repair cycle used to guide subsequent Debugger planning.
+ */
 export interface RepairHistoryRecord {
   cycle: number;
   beforeVersion: string;
@@ -160,6 +203,9 @@ export interface RepairHistoryRecord {
   failureCount: number;
 }
 
+/**
+ * Deterministic source and contract context assembled for repairing a single target file.
+ */
 export interface CanonicalRepairContext {
   targetFile: string;
   inflowFiles: Array<{ path: string; content: string; role: string }>;
@@ -167,6 +213,9 @@ export interface CanonicalRepairContext {
   priorRepairDiff?: string;
 }
 
+/**
+ * Deduplicated diagnostic signature snapshot for detecting oscillation or diminishing returns.
+ */
 export interface DiagnosticFingerprint {
   cycle: number;
   uniqueFailureCount: number;

@@ -1,6 +1,16 @@
+/**
+ * @module project-validator
+ * Whole-project TypeScript AST and compiler validation over the Virtual File
+ * System (VFS). Enforces lexical-scope-aware React hook import checks and
+ * runs `ts.getPreEmitDiagnostics` using an in-memory `CompilerHost`.
+ */
+
 import ts from 'typescript';
 import { readVirtualFile, listVirtualFiles } from './vfs';
 
+/**
+ * Single TypeScript or React hook validation diagnostic for a generated file.
+ */
 export interface ProjectValidationError {
   file: string;
   line: number;
@@ -8,12 +18,18 @@ export interface ProjectValidationError {
   code?: number;
 }
 
+/**
+ * Aggregate validation report produced by `validateGeneratedProject`.
+ */
 export interface ProjectValidationResult {
   success: boolean;
   errors: ProjectValidationError[];
   warnings: ProjectValidationError[];
 }
 
+/**
+ * Canonical set of built-in React hooks checked for explicit imports when invoked.
+ */
 const COMPLETE_REACT_HOOKS = new Set([
   'useState',
   'useEffect',
@@ -36,6 +52,10 @@ const COMPLETE_REACT_HOOKS = new Set([
 /**
  * Ascends the AST parent chain from a call node to check whether an identifier is declared
  * in any enclosing lexical scope (block statement, function declaration, parameters, arrow, etc.).
+ *
+ * @param node - Call expression AST node whose identifier is being checked.
+ * @param name - Identifier text to search for in enclosing scopes.
+ * @returns True if a local declaration shadows the identifier name.
  */
 function isIdentifierDeclaredInLexicalScope(node: ts.Node, name: string): boolean {
   let curr: ts.Node | undefined = node.parent;
@@ -98,6 +118,10 @@ function isIdentifierDeclaredInLexicalScope(node: ts.Node, name: string): boolea
  * Correctly rejects:
  * - Unimported React.useState()
  * - Unimported direct hook calls not shadowed in lexical scope.
+ *
+ * @param file - Relative path of the file being analyzed.
+ * @param content - File source text.
+ * @param errors - Mutable diagnostics array receiving any detected import violations.
  */
 export function validateReactHookImports(
   file: string,
@@ -197,6 +221,13 @@ export function validateReactHookImports(
   visitCalls(sourceFile);
 }
 
+/**
+ * Derives TypeScript `CompilerOptions` by merging sensible defaults with the VFS
+ * project's `tsconfig.json` (if present and valid).
+ *
+ * @param vfsContentMap - Normalized map of VFS file paths to contents.
+ * @returns Merged compiler options with `noEmit: true`.
+ */
 function getProjectCompilerOptions(
   vfsContentMap: Map<string, string>
 ): ts.CompilerOptions {
@@ -269,6 +300,9 @@ function getProjectCompilerOptions(
 
 /**
  * Executes a whole-project TypeScript compilation pass across all files in the Virtual File System.
+ *
+ * @param input - Either a `conversationId` (to load from VFS), a `Map`, or a `Record` of file contents.
+ * @returns Validation result summarizing TypeScript and React hook diagnostics.
  */
 export async function validateGeneratedProject(
   input: string | Map<string, string> | Record<string, string>
@@ -276,6 +310,7 @@ export async function validateGeneratedProject(
   const vfsContentMap = new Map<string, string>();
   let codeFiles: string[] = [];
 
+  // Normalize input source (DB VFS lookup, Map, or plain Record) into a consistent path map
   if (typeof input === 'string') {
     const allVfsFiles = await listVirtualFiles(input);
     codeFiles = allVfsFiles.filter((f: string) => /\.(js|jsx|ts|tsx)$/.test(f));
@@ -300,12 +335,14 @@ export async function validateGeneratedProject(
   const errors: ProjectValidationError[] = [];
   const warnings: ProjectValidationError[] = [];
 
+  // Run AST-based React hook import validation before full TypeScript diagnostics
   for (const [file, content] of vfsContentMap.entries()) {
     if (/\.(tsx?|jsx?)$/.test(file)) {
       validateReactHookImports(file, content, errors);
     }
   }
 
+  // Build an in-memory CompilerHost backed by vfsContentMap, falling back to disk for node_modules/libs
   const compilerOptions = getProjectCompilerOptions(vfsContentMap);
   const host = ts.createCompilerHost(compilerOptions);
   const defaultReadFile = host.readFile;

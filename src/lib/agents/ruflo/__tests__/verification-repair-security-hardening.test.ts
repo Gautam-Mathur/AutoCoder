@@ -1,3 +1,9 @@
+/**
+ * @fileoverview Hardening tests covering output sanitization, headless Chrome CDP diagnostics,
+ * `INCOMPLETE` verification propagation, multi-line failure normalization, canonical repair
+ * context resolution, repair trajectory oscillation/diminishing-returns, and evidence-backed
+ * Security stage acceptance.
+ */
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'fs';
@@ -19,6 +25,7 @@ import {
 import { scanUnguardedDomDereferences, validateSecurityGate } from '../security-gate';
 import { validateStageCandidate } from '../stage-acceptance';
 
+// Top-level suite verifying sanitization, CDP smoke checks, repair context, and security evidence gates
 describe('Verification, Repair Context, Security Evidence & Trajectory Hardening Suite', () => {
   const testPrefix = `hardening-${Date.now()}`;
   const convId = `${testPrefix}-conv`;
@@ -26,6 +33,9 @@ describe('Verification, Repair Context, Security Evidence & Trajectory Hardening
   const execId = `${testPrefix}-exec`;
   const createdConvIds = [convId];
 
+  /**
+   * Renders an ASCII tree string from a list of POSIX file paths for `architecture.md` fixtures.
+   */
   function buildAsciiTree(filePaths: string[]): string {
     interface Node {
       [key: string]: Node | null;
@@ -60,6 +70,10 @@ describe('Verification, Repair Context, Security Evidence & Trajectory Hardening
     return lines.join('\n');
   }
 
+  /**
+   * Seeds Conversation, PipelineRun, Coder/Tester StageExecutions, accepted architecture/blueprint
+   * artifacts, and initial VFS workspace files.
+   */
   async function seedAuthorizedWorkspace(opts: {
     conversationId: string;
     pipelineRunId: string;
@@ -227,7 +241,9 @@ ${filePaths.map((p) => `- ${p}`).join('\n')}
     await prisma.$disconnect();
   });
 
+  // Tests code sanitization and CDP-level static frontend runtime error capture
   describe('Sanitization & Runtime Headless Chrome Diagnostics', () => {
+    // Ensures "Note:" inside code comments or template literals is preserved
     it('preserves valid code containing "Note:" prose tokens during Coder sanitization', () => {
       const code = `// Note: this handler formats user notes\nexport function noteFormatter(note: string) {\n  return \`Note: \${note}\`;\n}`;
       const sanitized = sanitizeCoderOutputForFile(code, 'src/utils/notes.ts');
@@ -235,6 +251,7 @@ ${filePaths.map((p) => `- ${p}`).join('\n')}
       assert.ok(sanitized.includes('export function noteFormatter'));
     });
 
+    // Verifies CDP Fetch interception records the exact blocked external URL
     it('captures exact blocked external resource URL on CDP Fetch AccessDenied', async () => {
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hardening-cdp-blocked-'));
       try {
@@ -256,6 +273,7 @@ ${filePaths.map((p) => `- ${p}`).join('\n')}
       }
     });
 
+    // Verifies HTTP 404 for missing local script bundle fails the static smoke test
     it('fails runtime smoke test on missing local script/asset (HTTP 404)', async () => {
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hardening-cdp-404-'));
       try {
@@ -276,6 +294,7 @@ ${filePaths.map((p) => `- ${p}`).join('\n')}
       }
     });
 
+    // Verifies console.error invocations fail the static runtime smoke test
     it('captures Runtime.consoleAPICalled error calls in static runtime smoke test', async () => {
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hardening-cdp-console-'));
       try {
@@ -297,7 +316,9 @@ ${filePaths.map((p) => `- ${p}`).join('\n')}
     });
   });
 
+  // Tests INCOMPLETE propagation and NOT_APPLICABLE dependency reporting in test_report.md
   describe('Tester INCOMPLETE Propagation & Honest Test Report Status', () => {
+    // Ensures dynamic DOM selectors yield INCOMPLETE and success=false
     it('propagates validateDomContracts INCOMPLETE (dynamic selector / orphan script) to overallStatus INCOMPLETE and NOT_APPLICABLE dependencies', async () => {
       const cidDomIncomplete = `${testPrefix}-dom-inc`;
       const ridDomIncomplete = `${testPrefix}-run-inc`;
@@ -327,6 +348,7 @@ ${filePaths.map((p) => `- ${p}`).join('\n')}
       assert.match(report.content, /- Dependency Validation: NOT_APPLICABLE/);
     });
 
+    // Verifies static HTML project without package.json passes runtime smoke test with Dependency Validation NOT_APPLICABLE
     it('passes static HTML project without package.json via headless browser and marks Dependency Validation NOT_APPLICABLE', async () => {
       const cidStaticPass = `${testPrefix}-static-pass`;
       const ridStaticPass = `${testPrefix}-run-pass`;
@@ -354,7 +376,9 @@ ${filePaths.map((p) => `- ${p}`).join('\n')}
     });
   });
 
+  // Tests repair context resolution, multi-line failure parsing, prior diffs, and trajectory halting
   describe('Repair Context, Multi-line Normalization, Prior Diff & Trajectory', () => {
+    // Preserves multi-line stack traces when parsing Test Report Failures sections
     it('normalizeFailures preserves multi-line failure details and stack traces', () => {
       const report = `# Test Report
 ### Result
@@ -377,6 +401,7 @@ ${'b'.repeat(64)}
       assert.equal(failures[1].message, 'Syntax error near line 10');
     });
 
+    // Verifies directory-scoped HTML/CSS/JS pairing and TS alias import resolution
     it('resolveCanonicalRepairContext pairs scripts/HTML/CSS accurately, isolates same-named scripts, and resolves TS imports', async () => {
       const cidRepair = `${testPrefix}-repair-ctx`;
       const ridRepair = `${testPrefix}-run-ctx`;
@@ -426,6 +451,7 @@ ${'b'.repeat(64)}
       assert.ok(pagePaths.includes('src/components/Card.tsx'));
     });
 
+    // Verifies coordinateRepair feeds host HTML context in cycle 1 and priorRepairDiff in cycle 2
     it('coordinateRepair gives Debugger canonical source context, computes priorRepairDiff across cycles, and avoids repeating stale plans', async () => {
       const cidLoop = `${testPrefix}-loop`;
       const ridLoop = `${testPrefix}-run-loop`;
@@ -521,6 +547,7 @@ ${'b'.repeat(64)}
       assert.match(coderInputs[1], /\+ L1: const el = document\.getElementById\("cake-el"\);/);
     });
 
+    // Verifies DIMINISHING_RETURNS vs OSCILLATION_DETECTED thresholds in analyzeRepairTrajectory
     it('analyzeRepairTrajectory distinguishes consecutive plateau (DIMINISHING_RETURNS) from true oscillation (A -> B -> A)', () => {
       const fA = [{ file: 'app.js', message: 'Error A', code: 'E_A' }];
       const fB = [{ file: 'app.js', message: 'Error B', code: 'E_B' }];
@@ -547,7 +574,9 @@ ${'b'.repeat(64)}
     });
   });
 
+  // Tests TSX/inline-HTML DOM dereference scanning and Security stage evidence validation
   describe('Security AST Coverage (.tsx / Inline HTML) & Evidence-Backed Stage Acceptance', () => {
+    // Catches unguarded DOM dereferences in .tsx and inline <script> while ignoring React event/prop accesses
     it('scans .tsx and inline <script> in .html accurately while ignoring React e.target.value / item.value / props.style', () => {
       const files = {
         'src/Widget.tsx': `import React, { useRef } from 'react';
@@ -584,6 +613,7 @@ statusEl.innerHTML = '<span>Unsafe</span>';
       assert.ok(gateRes.blocking.some((b) => b.ruleId === 'UNGUARDED_DOM_DEREFERENCE' && b.file === 'index.html'));
     });
 
+    // Verifies false SECURE claims and fabricated file citations fail while honest VULNERABLE reports pass acceptance
     it('rejects unsupported SECURE claims, false external dependency denials, and fabricated files when evidence.workspaceFiles is supplied', async () => {
       const hash = 'f'.repeat(64);
       const vfsFiles = {

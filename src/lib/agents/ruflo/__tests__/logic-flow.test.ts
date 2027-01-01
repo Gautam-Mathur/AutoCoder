@@ -1,3 +1,8 @@
+/**
+ * @fileoverview Integration and unit tests for the live Logic Flow graph builder and stream overlay.
+ * Verifies 6-lane node generation (`feature -> module -> ui -> api -> logic -> entity`),
+ * bidirectional import/export edge consolidation, live DB/VFS graph hydration, and planned spec edges.
+ */
 import { after, describe, it } from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
@@ -8,6 +13,7 @@ import { buildLogicFlowFromSnapshot, buildLogicFlowGraph } from '../logic-flow-b
 import { mergeLiveStreamIntoLogicFlow } from '../logic-flow-types';
 import { deleteConversationMemoryDir, writeMemoryRecord } from '../memory-storage';
 
+// Suite validating static/AST logic-flow extraction and live stream node merging
 describe('Live Logic Flowchart Builder & Stream Overlay', () => {
   const createdConvIds: string[] = [];
 
@@ -22,6 +28,7 @@ describe('Live Logic Flowchart Builder & Stream Overlay', () => {
     }
   });
 
+  // Verifies 6-lane node classification, AST import/export/DB edges, and live stream overlay merging
   it('builds a connected feature -> UI -> API -> logic -> DB flow graph from specs and TypeScript source AST', () => {
     const specs: Record<string, string> = {
       'requirements.md': [
@@ -133,14 +140,6 @@ describe('Live Logic Flowchart Builder & Stream Overlay', () => {
       pipelineStatus: 'Active',
       specs,
       sourceFiles,
-      decisions: [
-        {
-          title: 'Use HttpOnly JWT Cookie',
-          decision: 'Store signed JWT inside HttpOnly SameSite=Lax cookie.',
-          status: 'COMMITTED',
-          associatedFiles: ['src/lib/auth.ts'],
-        },
-      ],
       findings: [
         {
           stageName: 'Security',
@@ -178,7 +177,6 @@ describe('Live Logic Flowchart Builder & Stream Overlay', () => {
     assert.ok(authLib.symbols.includes('verifyPassword'));
     assert.ok(authLib.exportDetails?.some((e) => e.name === 'signJwt' && e.signature?.includes('signJwt')));
     assert.ok(authLib.packages?.includes('bcryptjs'));
-    assert.ok(authLib.decisions?.some((d) => d.includes('Use HttpOnly JWT Cookie')));
     assert.ok(loginApi.findings?.some((f) => f.includes('rate limit')));
     assert.ok(loginApi.imports?.some((imp) => imp.path === 'src/lib/auth.ts' && imp.names.includes('verifyPassword')));
 
@@ -251,6 +249,7 @@ describe('Live Logic Flowchart Builder & Stream Overlay', () => {
     );
   });
 
+  // Verifies buildLogicFlowGraph hydrates accepted artifacts, VFS code, and SSD findings from Prisma
   it('loads real conversation specs, VFS files, and SSD findings via buildLogicFlowGraph', async () => {
     const convId = `test-flow-${Date.now()}`;
     createdConvIds.push(convId);
@@ -370,6 +369,7 @@ describe('Live Logic Flowchart Builder & Stream Overlay', () => {
     assert.ok(boardNode.findings?.some((f) => f.includes('Batch reorder index writes')));
   });
 
+  // Verifies mutual imports collapse into one bidirectional edge while CSS links remain directional
   it('consolidates mutual imports/exports and links HTML scripts bidirectionally without duplicate colliding edges', () => {
     const sourceFiles = new Map<string, string>([
       ['index.html', '<!doctype html><html><head><link rel="stylesheet" href="style.css"></head><body><script src="script.js"></script></body></html>'],
@@ -447,6 +447,7 @@ describe('Live Logic Flowchart Builder & Stream Overlay', () => {
     assert.notStrictEqual(htmlToCss.bidirectional, true, 'Plain CSS link stays directional');
   });
 
+  // Verifies Entry Point and blueprint Dependencies wire edges before Coder generates source files
   it('wires planned bidirectional script/export edges from architecture Entry Point and forward blueprint dependencies before Coder runs', () => {
     const graph = buildLogicFlowFromSnapshot({
       conversationId: 'test-planned-bidir',

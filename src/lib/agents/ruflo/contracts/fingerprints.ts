@@ -1,6 +1,13 @@
+/**
+ * @fileoverview Deterministic SHA-256 fingerprinting utilities for stage contracts,
+ * upstream artifact dependency chains, and raw artifact contents.
+ */
 import crypto from 'crypto';
 import { CONTRACT_VERSIONS, StageName } from './versions';
 
+/**
+ * Structured representation of the hashed components that form a contract fingerprint.
+ */
 export type ContractFingerprint = {
   contractName: string;
   contractVersion: string;
@@ -9,6 +16,10 @@ export type ContractFingerprint = {
   validatorHash: string;
 };
 
+/**
+ * Computes a composite SHA-256 fingerprint over contract identity, version, schema,
+ * prompt, and validator inputs.
+ */
 export function computeContractFingerprint(params: {
   contractName: string;
   contractVersion: string;
@@ -62,11 +73,16 @@ export function computeStageContractFingerprint(stageName: StageName): string {
       artifactSchemaVersion: versionInfo.artifactSchemaVersion || versionInfo.version,
       workflowVersion: versionInfo.workflowVersion || versionInfo.version,
     }),
+    // Intentionally blank so prompt/policy phrasing edits never alter the contract fingerprint.
     promptContent: '',
     validatorContent: `${versionInfo.validatorVersion}:${versionInfo.parserId}`,
   });
 }
 
+/**
+ * Computes a deterministic SHA-256 fingerprint over a set of upstream artifact hashes.
+ * Hashes are sorted prior to serialization so input resolution order cannot cause spurious cache misses.
+ */
 export function computeDependencyFingerprint(parentArtifactHashes: string[]): string {
   const sorted = [...parentArtifactHashes].sort();
   return crypto
@@ -75,6 +91,9 @@ export function computeDependencyFingerprint(parentArtifactHashes: string[]): st
     .digest('hex');
 }
 
+/**
+ * Computes the canonical SHA-256 hex digest of an artifact's UTF-8 string content.
+ */
 export function createContentHash(content: string): string {
   return crypto
     .createHash('sha256')

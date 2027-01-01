@@ -1,3 +1,10 @@
+/**
+ * @fileoverview Core LLM inference gateway supporting Ollama (local), OpenAI, and Anthropic.
+ * Manages unproxied loopback HTTP dispatchers, cached config discovery, tier-based agent
+ * model routing with auto-pull, L2 SSD response caching, adaptive hardware context sizing,
+ * streaming idle watchdogs, tool-call normalization, and keep-alive heartbeats.
+ */
+
 import crypto from 'crypto';
 import { prisma } from '../db';
 import {
@@ -29,12 +36,15 @@ const undiciAgent = undici ? undici.Agent : null;
 const undiciFetch = undici ? undici.fetch : fetch;
 
 // Direct unproxied dispatcher specifically for local loopback connections
+/** Undici dispatcher with a 5s connect timeout for fast local health probes. */
 export const directAgent = undiciAgent ? new undiciAgent({
   connect: { timeout: 5000 },
 }) : null;
 
 // Reusable Undici Agent with a 400-hour timeout (1,440,000,000 ms, cached globally)
+/** Global cache slot preserving the long-timeout Undici dispatcher across Next.js HMR reloads. */
 const globalForAgent = global as unknown as { ollamaAgent: any };
+/** Long-lived Undici dispatcher preventing idle socket drops during slow local LLM runs. */
 const longTimeoutDispatcher = globalForAgent.ollamaAgent ?? (undiciAgent ? new undiciAgent({
   connect: { timeout: 1440000000 },
   connectTimeout: 1440000000,   // 400 hours connect timeout
@@ -47,6 +57,9 @@ if (process.env.NODE_ENV !== 'production' && typeof window === 'undefined') {
   globalForAgent.ollamaAgent = longTimeoutDispatcher;
 }
 
+/**
+ * Normalized tool invocation returned by `runInferenceTurn`.
+ */
 export interface ToolCall {
   id: string;
   name: string;
@@ -55,6 +68,9 @@ export interface ToolCall {
   parseError?: string;
 }
 
+/**
+ * Provider-agnostic chat message format accepted by `runInference` and `runInferenceTurn`.
+ */
 export interface Message {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
@@ -70,6 +86,9 @@ export interface Message {
   name?: string;
 }
 
+/**
+ * Resolved LLM provider, endpoint, credential, and tier-routing configuration.
+ */
 export interface LLMConfig {
   provider: string;
   ollamaHost: string;
@@ -77,7 +96,6 @@ export interface LLMConfig {
   ollamaModel7b?: string;
   ollamaModel14b?: string;
   ollamaModel30b?: string;
-  ollamaCollabModel?: string;
   tierRoutingEnabled?: boolean;
   openaiApiKey: string;
   openaiModel: string;
@@ -86,6 +104,10 @@ export interface LLMConfig {
   installedModels?: string[];
 }
 
+/**
+ * Per-call options controlling model overrides, streaming callbacks, timeouts, tools,
+ * scheduling priority, and cache behavior.
+ */
 export interface InferenceOptions {
   model?: string;
   temperature?: number;
@@ -102,13 +124,16 @@ export interface InferenceOptions {
   correlationId?: string;
   conversationId?: string;
   agentName?: string;
-  mode?: 'EXECUTION' | 'COLLABORATION';
+  mode?: 'EXECUTION';
   priority?: TaskPriority;
   skipModelQueue?: boolean;
   autoPull?: boolean;
   bypassCache?: boolean;
 }
 
+/**
+ * Full result of a single inference turn including text, parsed tool calls, and token telemetry.
+ */
 export interface InferenceTurnResult {
   content: string;
   toolCalls: ToolCall[];
@@ -131,17 +156,24 @@ export interface InferenceTurnResult {
 import fs from 'fs';
 import path from 'path';
 
+/** Global cache slots for resolved `LLMConfig` and recent Ollama health probes. */
 const globalInferenceCaches = global as unknown as {
   __cachedLLMConfig?: { config: LLMConfig; cachedAt: number; settingsMtimeMs: number; envSig: string };
   __cachedOllamaHealth?: { host: string; ok: boolean; cachedAt: number };
 };
 
+/**
+ * Clears cached `LLMConfig` and Ollama health entries (e.g., after saving settings or pulling models).
+ */
 export function invalidateLLMConfigCache(): void {
   globalInferenceCaches.__cachedLLMConfig = undefined;
   globalInferenceCaches.__cachedOllamaHealth = undefined;
 }
 
-// Settings helper (cached with settings.json mtime + discoveryCacheTtlMs to eliminate repeated /api/tags HTTP calls)
+/**
+ * Loads LLM configuration from environment defaults and `settings.json`, caching the result
+ * by file mtime, env signature, and `discoveryCacheTtlMs` to avoid redundant `/api/tags` calls.
+ */
 export async function getLLMConfig(forceRefresh: boolean = false): Promise<LLMConfig> {
   const defaults = {
     provider: process.env.LLM_PROVIDER || 'ollama', // 'ollama' | 'openai' | 'anthropic'
@@ -150,7 +182,6 @@ export async function getLLMConfig(forceRefresh: boolean = false): Promise<LLMCo
     ollamaModel7b: process.env.OLLAMA_MODEL_7B || 'qwen2.5:7b',
     ollamaModel14b: process.env.OLLAMA_MODEL_14B || 'qwen2.5-coder:14b',
     ollamaModel30b: process.env.OLLAMA_MODEL_30B || 'qwen3-coder:30b',
-    ollamaCollabModel: process.env.OLLAMA_COLLAB_MODEL?.trim() || '',
     openaiApiKey: process.env.OPENAI_API_KEY || '',
     openaiModel: process.env.OPENAI_MODEL || 'gpt-4o-mini',
     anthropicApiKey: process.env.ANTHROPIC_API_KEY || '',
@@ -165,7 +196,7 @@ export async function getLLMConfig(forceRefresh: boolean = false): Promise<LLMCo
     }
   } catch {}
   const defaultTierRouting = process.env.AUTOCODER_TIER_ROUTING !== 'false';
-  const envSig = `${defaults.provider}|${defaults.ollamaHost}|${defaults.ollamaModel}|${defaults.ollamaModel7b}|${defaults.ollamaModel14b}|${defaults.ollamaModel30b}|${defaults.ollamaCollabModel}|${defaultTierRouting}`;
+  const envSig = `${defaults.provider}|${defaults.ollamaHost}|${defaults.ollamaModel}|${defaults.ollamaModel7b}|${defaults.ollamaModel14b}|${defaults.ollamaModel30b}|${defaultTierRouting}`;
   const cacheTtl = getPerformanceConfig().discoveryCacheTtlMs;
 
   const cached = globalInferenceCaches.__cachedLLMConfig;
@@ -201,7 +232,6 @@ export async function getLLMConfig(forceRefresh: boolean = false): Promise<LLMCo
   if (process.env.OLLAMA_MODEL_7B?.trim()) config.ollamaModel7b = process.env.OLLAMA_MODEL_7B.trim();
   if (process.env.OLLAMA_MODEL_14B?.trim()) config.ollamaModel14b = process.env.OLLAMA_MODEL_14B.trim();
   if (process.env.OLLAMA_MODEL_30B?.trim()) config.ollamaModel30b = process.env.OLLAMA_MODEL_30B.trim();
-  if (process.env.OLLAMA_COLLAB_MODEL?.trim()) config.ollamaCollabModel = process.env.OLLAMA_COLLAB_MODEL.trim();
 
   // Model fallback check: verify if the configured model is installed
   if (config.provider === 'ollama') {
@@ -245,6 +275,10 @@ export async function getLLMConfig(forceRefresh: boolean = false): Promise<LLMCo
   return config;
 }
 
+/**
+ * Probes the configured Ollama host and loopback fallbacks (`/api/tags`), caching positive
+ * results for 15 seconds.
+ */
 export async function checkOllamaConnection(host: string): Promise<boolean> {
   const cachedHealth = globalInferenceCaches.__cachedOllamaHealth;
   if (
@@ -289,12 +323,19 @@ export async function checkOllamaConnection(host: string): Promise<boolean> {
   return false;
 }
 
+/**
+ * Strips leading/trailing Markdown ```json code fences from raw LLM responses.
+ */
 export function cleanJsonResponse(text: string): string {
   let cleaned = text.trim();
   cleaned = cleaned.replace(/^```(?:json)?\n?/i, '').replace(/\n?```$/i, '');
   return cleaned.trim();
 }
 
+/**
+ * Safely parses provider tool-call arguments (object or JSON string), capturing parse errors
+ * rather than throwing so agents can surface structured feedback.
+ */
 function parseToolArguments(raw: unknown): {
   parsed: Record<string, any>;
   rawArguments?: string;
@@ -331,6 +372,9 @@ function parseToolArguments(raw: unknown): {
   };
 }
 
+/**
+ * Normalizes raw tool-call objects from Ollama, OpenAI, or Anthropic into uniform `ToolCall` records.
+ */
 function normalizeProviderToolCalls(
   rawToolCalls: any[],
   startIdx: number = 0
@@ -357,6 +401,9 @@ function normalizeProviderToolCalls(
   return out;
 }
 
+/**
+ * Converts internal `Message` items into Ollama `/api/chat` message payloads.
+ */
 function formatMessagesForOllama(messages: Message[]): any[] {
   return messages.map((m) => {
     if (m.role === 'assistant' && m.tool_calls && m.tool_calls.length > 0) {
@@ -387,6 +434,9 @@ function formatMessagesForOllama(messages: Message[]): any[] {
   });
 }
 
+/**
+ * Converts internal `Message` items into OpenAI Chat Completions message payloads.
+ */
 function formatMessagesForOpenAI(messages: Message[]): any[] {
   return messages.map((m) => {
     if (m.role === 'assistant' && m.tool_calls && m.tool_calls.length > 0) {
@@ -418,6 +468,10 @@ function formatMessagesForOpenAI(messages: Message[]): any[] {
   });
 }
 
+/**
+ * Converts internal `Message` items into Anthropic Messages API blocks (excluding `system`,
+ * which is passed separately via the top-level `system` field).
+ */
 function formatMessagesForAnthropic(messages: Message[]): any[] {
   const formatted: any[] = [];
   const nonSystem = messages.filter((m) => m.role !== 'system');
@@ -464,6 +518,9 @@ function formatMessagesForAnthropic(messages: Message[]): any[] {
   return formatted;
 }
 
+/**
+ * Converts OpenAI-style function tool schemas into Anthropic's `input_schema` tool format.
+ */
 function convertToolsForAnthropic(tools: any[]): any[] {
   return tools.map((t) => {
     if (t?.type === 'function' && t?.function) {
@@ -477,6 +534,9 @@ function convertToolsForAnthropic(tools: any[]): any[] {
   });
 }
 
+/**
+ * Convenience wrapper around `runInferenceTurn` returning only the generated text content.
+ */
 export async function runInference(
   messages: Message[],
   options: InferenceOptions = {}
@@ -485,6 +545,13 @@ export async function runInference(
   return turn.content;
 }
 
+/**
+ * Executes a single LLM inference turn across Ollama, OpenAI, or Anthropic, handling:
+ * - deterministic mock responses when `MOCK_INFERENCE === 'true'`
+ * - tier-based agent model routing and automatic Ollama model pulling
+ * - L2 SSD response cache lookup/storage for low-temperature deterministic turns
+ * - adaptive hardware `num_ctx`/RAM eviction, streaming watchdogs, and retry on transient stalls
+ */
 export async function runInferenceTurn(
   messages: Message[],
   options: InferenceOptions = {}
@@ -861,6 +928,7 @@ export async function runInferenceTurn(
     throw new Error(`UAT Mock Inference: unknown agent prompt matching: ${sysPrompt.slice(0, 100)}`);
   }
 
+/** Combines multiple `AbortSignal` instances so aborting any signal aborts the derived signal. */
 function combineAbortSignals(...signals: AbortSignal[]): AbortSignal {
   const controller = new AbortController();
   for (const sig of signals) {
@@ -933,6 +1001,7 @@ function combineAbortSignals(...signals: AbortSignal[]): AbortSignal {
       }
     : undefined;
 
+  // Route agent to configured 7B/14B/30B model tier and auto-pull missing Ollama weights if enabled
   if (options.agentName || useTierRouting) {
     const rawConfiguredModel =
       config.provider === 'ollama'
@@ -942,12 +1011,6 @@ function combineAbortSignals(...signals: AbortSignal[]): AbortSignal {
         : config.anthropicModel;
 
     const routedAgentName = options.agentName || 'Queen';
-    const routedMode = options.agentName ? options.mode || 'EXECUTION' : options.mode || 'COLLABORATION';
-
-    const explicitCollabOverride =
-      getPerformanceConfig().fastCollabRoutingEnabled && config.ollamaCollabModel?.trim()
-        ? config.ollamaCollabModel.trim()
-        : undefined;
 
     try {
       const preRoute = resolveAgentModelRoute({
@@ -956,8 +1019,6 @@ function combineAbortSignals(...signals: AbortSignal[]): AbortSignal {
         configuredModel: rawConfiguredModel,
         tierModels,
         enableTierRouting: useTierRouting,
-        mode: routedMode,
-        explicitCollabModel: explicitCollabOverride,
       });
 
       if (
@@ -988,8 +1049,6 @@ function combineAbortSignals(...signals: AbortSignal[]): AbortSignal {
         installedModels: !options.fetchImpl ? effectiveInstalledModels : options.configOverride?.installedModels ? effectiveInstalledModels : undefined,
         tierModels,
         enableTierRouting: useTierRouting,
-        mode: routedMode,
-        explicitCollabModel: explicitCollabOverride,
       });
       routedTier = route.modelTier;
       if (route.deterministicOnly) {
@@ -999,7 +1058,7 @@ function combineAbortSignals(...signals: AbortSignal[]): AbortSignal {
         config.ollamaModel = route.modelTag;
         if (options.correlationId || process.env.MOCK_INFERENCE !== 'true') {
           console.log(
-            `[ModelRouter] agent=${options.agentName ? routedAgentName : `${routedAgentName}(unattributed)`} mode=${routedMode} model=${route.modelTag} reason="${route.reason || 'routed'}"`
+            `[ModelRouter] agent=${options.agentName ? routedAgentName : `${routedAgentName}(unattributed)`} model=${route.modelTag} reason="${route.reason || 'routed'}"`
           );
         }
       }
@@ -1144,6 +1203,7 @@ function combineAbortSignals(...signals: AbortSignal[]): AbortSignal {
     }
   }
 
+  // Execute provider HTTP call either directly or through the residency-aware model queue
   const executeProviderTurn = async () => {
     const requestStartTime = Date.now();
     if (config.provider === 'ollama') {
@@ -1159,11 +1219,9 @@ function combineAbortSignals(...signals: AbortSignal[]): AbortSignal {
         ) + (hasTools ? JSON.stringify(options.tools).length : 0);
       const promptTokens = Math.ceil(promptChars / 4);
       const stageOutCap =
-        options.mode === 'COLLABORATION'
-          ? 1024
-          : options.agentName === 'Coder' ||
-            options.agentName === 'Debugger' ||
-            options.agentName === 'Blueprinter'
+        options.agentName === 'Coder' ||
+        options.agentName === 'Debugger' ||
+        options.agentName === 'Blueprinter'
           ? 4096
           : 3072;
       const expectedOutputTokens = Math.min(options.maxTokens || stageOutCap, stageOutCap);
@@ -1651,8 +1709,13 @@ function combineAbortSignals(...signals: AbortSignal[]): AbortSignal {
   };
 }
 
+/** Module-scoped timer handle for the Ollama background keep-alive heartbeat. */
 let ollamaHeartbeatTimer: NodeJS.Timeout | null = null;
 
+/**
+ * Starts a 10-second unref'd interval pinging `/api/version` to keep the Ollama loopback
+ * connection and daemon warm during long builds.
+ */
 export function startOllamaKeepAlive(host: string = 'http://127.0.0.1:11434') {
   if (ollamaHeartbeatTimer) return;
 
@@ -1673,6 +1736,9 @@ export function startOllamaKeepAlive(host: string = 'http://127.0.0.1:11434') {
   }
 }
 
+/**
+ * Stops the active Ollama keep-alive heartbeat interval if running.
+ */
 export function stopOllamaKeepAlive() {
   if (ollamaHeartbeatTimer) {
     clearInterval(ollamaHeartbeatTimer);

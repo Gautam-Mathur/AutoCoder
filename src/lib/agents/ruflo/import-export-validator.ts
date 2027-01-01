@@ -1,6 +1,14 @@
+/**
+ * @fileoverview Deterministic TypeScript AST-based import/export integrity validator.
+ * Resolves local workspace imports and re-export chains, verifies default vs named
+ * exports, enforces `export *` default-exclusion rules, and optionally cross-checks
+ * declared blueprint dependencies against the workspace file map.
+ */
+
 import ts from 'typescript';
 import { normalizeProjectPath } from './workspace-policy';
 
+/** Machine-readable diagnostic codes emitted by `validateImportExportIntegrity`. */
 export type ImportExportIssueCode =
   | 'MODULE_NOT_FOUND'
   | 'EXPORT_NOT_FOUND'
@@ -13,36 +21,65 @@ export type ImportExportIssueCode =
   | 'RUNTIME_BOUNDARY_VIOLATION'
   | 'SOURCE_PARSE_ERROR';
 
+/** Structured import/export validation diagnostic anchored to an importer file and location. */
 export interface ImportExportDiagnostic {
+  /** Machine-readable issue classification code. */
   code: ImportExportIssueCode;
+  /** Severity level (`error` blocks validation; `warning` is advisory). */
   severity: 'error' | 'warning';
+  /** Normalized workspace path of the file containing the import or export. */
   importerPath: string;
+  /** Raw module specifier string when applicable. */
   moduleSpecifier?: string;
+  /** Resolved workspace file path when module resolution succeeded. */
   resolvedPath?: string;
+  /** Imported or exported symbol name involved in the diagnostic. */
   importedName?: string;
+  /** 1-based line number in `importerPath`. */
   line?: number;
+  /** 1-based column number in `importerPath`. */
   column?: number;
+  /** Human-readable diagnostic message. */
   message: string;
+  /** Secondary related path (such as a missing blueprint dependency). */
   relatedPath?: string;
 }
 
+/** Aggregate result returned by `validateImportExportIntegrity`. */
 export interface ImportExportValidationResult {
+  /** True when zero `error`-severity diagnostics exist. */
   valid: boolean;
+  /** Blocking import/export resolution errors. */
   errors: ImportExportDiagnostic[];
+  /** Non-blocking warnings (e.g., missing declared blueprint dependencies). */
   warnings: ImportExportDiagnostic[];
+  /** Combined list of all errors and warnings. */
   diagnostics: ImportExportDiagnostic[];
+  /** Human-readable one-line summary. */
   summary: string;
 }
 
+/** Export surface extracted from a single JS/TS module. */
 interface ModuleExports {
+  /** Exported non-default symbol names (values and types). */
   named: Set<string>;
+  /** Whether the module exposes a default export. */
   hasDefault: boolean;
+  /** Subset of `named` symbols known to be type-only exports. */
   typesOnly: Set<string>;
 }
 
 /**
  * Resolves all exported symbols from a workspace module file using the TypeScript compiler API.
  * Tracks re-exports and strictly respects export * default exclusion semantics.
+ *
+ * @param targetFile - Workspace-relative file path to inspect.
+ * @param fileMap - Map of normalized workspace paths to file contents.
+ * @param compilerOptions - TypeScript compiler options (including `paths` aliases).
+ * @param resolutionHost - Virtual TypeScript module resolution host backed by `fileMap`.
+ * @param visited - Cycle-detection set of already-visited normalized paths.
+ * @param diagnostics - Optional array collecting local export or re-export errors.
+ * @returns Exported named symbols, default presence flag, and type-only export names.
  */
 function resolveModuleExports(
   targetFile: string,
@@ -72,6 +109,7 @@ function resolveModuleExports(
   const typesOnly = new Set<string>();
   let hasDefault = false;
 
+  // Index top-level local declarations so `export { foo }` can verify `foo` is declared
   const localDeclarations = new Set<string>();
   ts.forEachChild(sourceFile, (node) => {
     if (ts.isFunctionDeclaration(node) && node.name) localDeclarations.add(node.name.text);
@@ -215,6 +253,10 @@ function resolveModuleExports(
  * Deterministic Import/Export Validator.
  * Uses the TypeScript compiler API to statically resolve modules, verify exported names,
  * and validate import forms (default vs named vs re-exports).
+ *
+ * @param fileMap - Map of workspace file paths to file contents.
+ * @param options - Optional blueprint-declared dependencies per file for cross-checking.
+ * @returns Structured `ImportExportValidationResult` with errors, warnings, and summary.
  */
 export function validateImportExportIntegrity(
   fileMap: Map<string, string>,
@@ -232,6 +274,7 @@ export function validateImportExportIntegrity(
     noEmit: true,
   };
 
+  // Merge tsconfig.json compilerOptions (such as baseUrl/paths) when present in the workspace
   const tsconfigContent = fileMap.get('tsconfig.json');
   if (tsconfigContent) {
     try {

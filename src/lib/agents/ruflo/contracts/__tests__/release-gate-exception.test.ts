@@ -1,3 +1,10 @@
+/**
+ * @fileoverview Cryptographic release-gate exception and trusted authority tests:
+ * verifies deterministic canonical payload serialization, Ed25519 signature generation
+ * and forgery resistance, approver registry authorization, fail-closed `validateGateException`
+ * checks, `decideRelease` enforcement, and `evaluateFinalPipelineGate` integration.
+ */
+
 import crypto from 'node:crypto';
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert';
@@ -19,16 +26,23 @@ import {
 } from '../../security-gate';
 import { evaluateFinalPipelineGate } from '../../final-gate';
 
+/** Verifies Ed25519-signed release-gate exceptions, trusted approver registry, and final gate integration. */
 describe('Release-Gate Cryptographic Exception & Trusted Authority Suite', () => {
   // Test Ed25519 keypair for Security Officer
+  /** Ephemeral Ed25519 keypair representing the authorized Security Officer. */
   const officerKeypair = crypto.generateKeyPairSync('ed25519');
+  /** SPKI PEM public key registered for `SecLead-Sarah`. */
   const officerPubPem = officerKeypair.publicKey.export({ type: 'spki', format: 'pem' }) as string;
+  /** PKCS8 PEM private key used by `SecLead-Sarah` to sign valid exceptions. */
   const officerPrivPem = officerKeypair.privateKey.export({ type: 'pkcs8', format: 'pem' }) as string;
 
   // Attacker keypair for forgery tests
+  /** Untrusted Ed25519 keypair used in impersonation and forgery tests. */
   const attackerKeypair = crypto.generateKeyPairSync('ed25519');
+  /** Untrusted private key PEM used to produce forged signatures. */
   const attackerPrivPem = attackerKeypair.privateKey.export({ type: 'pkcs8', format: 'pem' }) as string;
 
+  /** Active trusted approver fixture enrolled before tests run. */
   const validOfficer: TrustedApprover = {
     id: 'SecLead-Sarah',
     name: 'Sarah Connor',
@@ -38,17 +52,21 @@ describe('Release-Gate Cryptographic Exception & Trusted Authority Suite', () =>
     allowedChecks: ['UNSAFE_EVAL', 'HARDCODED_SECRET', 'MISSING_REQUIRED_WORKSPACE_FILE'],
   };
 
+  /** Resets and registers `validOfficer` in the trusted authority registry. */
   before(() => {
     clearTrustedApprovers();
     registerTrustedApprover(validOfficer);
   });
 
+  /** Clears registered test approvers after suite completion. */
   after(() => {
     clearTrustedApprovers();
   });
 
   // ─── 1. Canonical Payload & Deterministic Binding ───────────────────────────
+  /** Verifies canonical exception payload formatting is deterministic and sensitive to field edits. */
   describe('1. Canonical Exception Payload Determinism', () => {
+    /** Verifies key insertion order does not affect canonical exception payload output. */
     it('produces identical canonical payload regardless of object property ordering', () => {
       const p1 = createCanonicalExceptionPayload({
         checkName: 'UNSAFE_EVAL',
@@ -78,6 +96,7 @@ describe('Release-Gate Cryptographic Exception & Trusted Authority Suite', () =>
       assert.ok(p1.includes('rationale:Validated sandboxed math parser'));
     });
 
+    /** Verifies mutating rationale, expiry, or workspaceVersion alters the canonical payload. */
     it('modifying any field alters the canonical payload string', () => {
       const base = {
         checkName: 'UNSAFE_EVAL',
@@ -110,7 +129,9 @@ describe('Release-Gate Cryptographic Exception & Trusted Authority Suite', () =>
   });
 
   // ─── 2. Cryptographic Signature Generation and Verification ─────────────────
+  /** Verifies Ed25519 signing, verification, tamper detection, and malformed-signature safety. */
   describe('2. Asymmetric Cryptographic Verification', () => {
+    /** Verifies valid Ed25519 signature passes verifyExceptionSignature against officerPubPem. */
     it('verifies authentic Ed25519 signature successfully', () => {
       const payload = {
         checkName: 'UNSAFE_EVAL',
@@ -130,6 +151,7 @@ describe('Release-Gate Cryptographic Exception & Trusted Authority Suite', () =>
       assert.strictEqual(isVerified, true);
     });
 
+    /** Verifies altering payload rationale invalidates the previously generated signature. */
     it('rejects signature if payload content is altered (forgery attempt)', () => {
       const payload = {
         checkName: 'UNSAFE_EVAL',
@@ -151,6 +173,7 @@ describe('Release-Gate Cryptographic Exception & Trusted Authority Suite', () =>
       assert.strictEqual(isVerified, false);
     });
 
+    /** Verifies signatures produced by an attacker private key fail verification against officerPubPem. */
     it('rejects signature signed by an unauthorized private key (impersonation)', () => {
       const payload = {
         checkName: 'UNSAFE_EVAL',
@@ -169,6 +192,7 @@ describe('Release-Gate Cryptographic Exception & Trusted Authority Suite', () =>
       assert.strictEqual(isVerified, false);
     });
 
+    /** Verifies empty, invalid, truncated, or nullish signature strings return false without throwing. */
     it('rejects corrupted, truncated, or non-base64 signature strings safely without throwing', () => {
       const canonical = 'RELEASE_GATE_EXCEPTION_V1\ncheckName:TEST';
       assert.strictEqual(verifyExceptionSignature(canonical, '', officerPubPem), false);
@@ -180,7 +204,9 @@ describe('Release-Gate Cryptographic Exception & Trusted Authority Suite', () =>
   });
 
   // ─── 3. Trusted Approver Registry & Identity Authorization ───────────────────
+  /** Verifies TrustedAuthorityRegistry rejects agent identities and enforces check-level scopes. */
   describe('3. Approver Identity & Authority Registry', () => {
+    /** Verifies pipeline agents such as Coder and Reviewer cannot be enrolled as trusted approvers. */
     it('prevents registering agents as trusted approvers', () => {
       assert.throws(
         () =>
@@ -207,6 +233,7 @@ describe('Release-Gate Cryptographic Exception & Trusted Authority Suite', () =>
       );
     });
 
+    /** Verifies registration requires non-empty id and publicKey fields. */
     it('requires valid id and public key to register', () => {
       assert.throws(() => registerTrustedApprover({} as any), /must have a valid id/);
       assert.throws(
@@ -222,6 +249,7 @@ describe('Release-Gate Cryptographic Exception & Trusted Authority Suite', () =>
       );
     });
 
+    /** Verifies register/getApprover/unregister lifecycle updates authorization checks. */
     it('correctly tracks and unregisters approvers', () => {
       const reg = new TrustedAuthorityRegistry();
       reg.register({
@@ -239,6 +267,7 @@ describe('Release-Gate Cryptographic Exception & Trusted Authority Suite', () =>
       assert.strictEqual(reg.isApproverAuthorized('Sec-Alice', 'UNSAFE_EVAL'), false);
     });
 
+    /** Verifies allowedChecks restricts which gate rules an approver may waive. */
     it('enforces check-specific authorization scopes', () => {
       const reg = new TrustedAuthorityRegistry();
       reg.register({
@@ -256,7 +285,9 @@ describe('Release-Gate Cryptographic Exception & Trusted Authority Suite', () =>
   });
 
   // ─── 4. validateGateException Fail-Closed Verification ───────────────────────
+  /** Verifies validateGateException rejects malformed, mismatched, expired, revoked, or forged exceptions. */
   describe('4. validateGateException Failure Modes', () => {
+    /** Reusable valid exception payload bound to rev-001 and run-001. */
     const validPayload = {
       checkName: 'UNSAFE_EVAL',
       workspaceVersion: 'rev-001',
@@ -266,6 +297,7 @@ describe('Release-Gate Cryptographic Exception & Trusted Authority Suite', () =>
       rationale: 'Approved sandbox eval for mathematical formula parser',
     };
 
+    /** Verifies an authentic signed exception matching the context passes validation. */
     it('passes for a valid, cryptographically signed exception from registered approver', () => {
       const exception = createSignedGateException(validPayload, officerPrivPem);
       const res = validateGateException(exception, {
@@ -277,6 +309,7 @@ describe('Release-Gate Cryptographic Exception & Trusted Authority Suite', () =>
       assert.strictEqual(res.reason, undefined);
     });
 
+    /** Verifies undefined and null exception inputs are rejected cleanly. */
     it('rejects undefined, null, or non-object exception', () => {
       const res1 = validateGateException(undefined, {
         checkName: 'UNSAFE_EVAL',
@@ -294,6 +327,7 @@ describe('Release-Gate Cryptographic Exception & Trusted Authority Suite', () =>
       assert.strictEqual(res2.valid, false);
     });
 
+    /** Verifies missing checkName, workspaceVersion, or pipelineRunId in validation context fails closed. */
     it('rejects missing or incomplete release validation context (fail-closed)', () => {
       const exception = createSignedGateException(validPayload, officerPrivPem);
 
@@ -322,6 +356,7 @@ describe('Release-Gate Cryptographic Exception & Trusted Authority Suite', () =>
       assert.ok(resMissingRun.reason?.includes('missing required pipelineRunId'));
     });
 
+    /** Verifies empty rationale, invalid/zero expiresAt, and blank signatures are rejected. */
     it('rejects malformed exception fields (missing required fields or invalid types)', () => {
       const base = createSignedGateException(validPayload, officerPrivPem);
 
@@ -362,6 +397,7 @@ describe('Release-Gate Cryptographic Exception & Trusted Authority Suite', () =>
       assert.ok(r4.reason?.includes('signature is missing or empty'));
     });
 
+    /** Verifies checkName, workspaceVersion, and pipelineRunId replay mismatches are rejected. */
     it('rejects context mismatches (checkName, workspaceVersion, pipelineRunId)', () => {
       const exception = createSignedGateException(validPayload, officerPrivPem);
 
@@ -393,6 +429,7 @@ describe('Release-Gate Cryptographic Exception & Trusted Authority Suite', () =>
       assert.ok(rRun.reason?.includes('pipelineRunId does not match active run'));
     });
 
+    /** Verifies all pipeline agent/system identifiers are blocked from self-approving exceptions. */
     it('rejects agent self-approvals strictly', () => {
       const agents = ['Coder', 'Debugger', 'Queen', 'Tester', 'Reviewer', 'Security', 'llm', 'autocoder'];
       for (const agentName of agents) {
@@ -411,6 +448,7 @@ describe('Release-Gate Cryptographic Exception & Trusted Authority Suite', () =>
       }
     });
 
+    /** Verifies exceptions with past expiresAt timestamps are rejected. */
     it('rejects expired exceptions', () => {
       const expiredPayload = {
         ...validPayload,
@@ -427,6 +465,7 @@ describe('Release-Gate Cryptographic Exception & Trusted Authority Suite', () =>
       assert.strictEqual(res.reason, 'Exception has expired.');
     });
 
+    /** Verifies exceptions signed by unenrolled approvers fail closed. */
     it('rejects unknown/unenrolled approver identities (fail-closed)', () => {
       const unknownApproverPayload = {
         ...validPayload,
@@ -443,6 +482,7 @@ describe('Release-Gate Cryptographic Exception & Trusted Authority Suite', () =>
       assert.ok(res.reason?.includes('not enrolled in the trusted authority directory'));
     });
 
+    /** Verifies exceptions from REVOKED approvers are rejected even with a valid signature. */
     it('rejects revoked or suspended approvers', () => {
       const revokedApprover: TrustedApprover = {
         id: 'Sec-Revoked',
@@ -470,6 +510,7 @@ describe('Release-Gate Cryptographic Exception & Trusted Authority Suite', () =>
       }
     });
 
+    /** Verifies approvers cannot grant exceptions outside their allowedChecks list. */
     it('rejects approver not permitted for the specific check', () => {
       const scopedApprover: TrustedApprover = {
         id: 'Sec-Scoped',
@@ -498,6 +539,7 @@ describe('Release-Gate Cryptographic Exception & Trusted Authority Suite', () =>
       }
     });
 
+    /** Verifies tampered payloads, attacker-signed exceptions, and dummy strings fail verification. */
     it('rejects forged cryptographic signatures and tampered payloads', () => {
       const exception = createSignedGateException(validPayload, officerPrivPem);
 
@@ -544,7 +586,9 @@ describe('Release-Gate Cryptographic Exception & Trusted Authority Suite', () =>
   });
 
   // ─── 5. decideRelease Mandatory Boundary Enforcement ─────────────────────────
+  /** Verifies decideRelease blocks unwaived failures, ignores legacy flags, and honors valid exceptions. */
   describe('5. decideRelease Production Release Decision Boundary', () => {
+    /** Signed exception fixture scoped to rev-rel-01 and run-rel-01. */
     const validException = createSignedGateException(
       {
         checkName: 'UNSAFE_EVAL',
@@ -557,6 +601,7 @@ describe('Release-Gate Cryptographic Exception & Trusted Authority Suite', () =>
       officerPrivPem
     );
 
+    /** Verifies release is allowed when all blocking checks pass and only advisory checks fail. */
     it('allows release when all checks are passed or advisory', () => {
       const decision = decideRelease([
         { name: 'SECURITY_GATE', status: 'passed', criticality: 'blocking' },
@@ -567,6 +612,7 @@ describe('Release-Gate Cryptographic Exception & Trusted Authority Suite', () =>
       assert.strictEqual(decision.reasons.length, 0);
     });
 
+    /** Verifies a failed blocking check without an exception blocks release. */
     it('blocks release on failing blocking check without exception', () => {
       const decision = decideRelease(
         [
@@ -579,6 +625,7 @@ describe('Release-Gate Cryptographic Exception & Trusted Authority Suite', () =>
       assert.strictEqual(decision.reasons[0], 'UNSAFE_EVAL: failed');
     });
 
+    /** Verifies legacy boolean `approvedException: true` no longer bypasses blocking checks. */
     it('strictly removes legacy approvedException: true bypass from production release decision', () => {
       // Legacy approvedException: true was previously allowed without enforceTrustedExceptionsOnly.
       // Now it MUST be rejected unconditionally!
@@ -594,6 +641,7 @@ describe('Release-Gate Cryptographic Exception & Trusted Authority Suite', () =>
       assert.strictEqual(decision.reasons[0], 'UNSAFE_EVAL: failed');
     });
 
+    /** Verifies trustedException still fails closed when release context omits version/runId. */
     it('fails closed when release decision context is missing but exception is required', () => {
       const decision = decideRelease([
         {
@@ -607,6 +655,7 @@ describe('Release-Gate Cryptographic Exception & Trusted Authority Suite', () =>
       assert.strictEqual(decision.decision, 'block');
     });
 
+    /** Verifies a valid signed trustedException permits release when context matches. */
     it('allows release when blocking check has a cryptographically valid trusted exception', () => {
       const decision = decideRelease(
         [
@@ -631,6 +680,7 @@ describe('Release-Gate Cryptographic Exception & Trusted Authority Suite', () =>
       assert.strictEqual(decision.reasons.length, 0);
     });
 
+    /** Verifies corrupted or forged trustedException signatures block release. */
     it('blocks release if any blocking check has a forged or invalid exception', () => {
       const forgedException: TrustedGateException = {
         ...validException,
@@ -657,13 +707,18 @@ describe('Release-Gate Cryptographic Exception & Trusted Authority Suite', () =>
   });
 
   // ─── 6. evaluateFinalPipelineGate Integration ────────────────────────────────
+  /** Verifies evaluateFinalPipelineGate enforces signed exceptions and rejects forged or legacy flags. */
   describe('6. evaluateFinalPipelineGate Integration at Release Boundary', () => {
+    /** Unique test prefix isolating DB records for final-gate tests. */
     const testPrefix = `final-gate-sec-${Date.now()}`;
+    /** Conversation ID for final-gate release exception tests. */
     const convId = `${testPrefix}-conv`;
+    /** Active pipeline run ID for final-gate release exception tests. */
     const runId = `${testPrefix}-run`;
 
 
 
+    /** Minimal Architecture fixture authorizing `src/calc.ts`. */
     const testArchMd = `### Tech Stack
 - Frontend: Next.js
 - Frontend Entry Point: src/calc.ts
@@ -694,6 +749,7 @@ project-root/
 - **File Naming**: camelCase
 `;
 
+    /** Minimal Blueprint fixture matching `testArchMd`. */
     const testBlueprintMd = `### File: src/calc.ts
 - **Owner Module**: Core
 - **Purpose**: Calculator logic.
@@ -702,6 +758,7 @@ project-root/
 - **Exports**: export function calc(x: string)
 `;
 
+    /** Mapping of mandatory stage names to their canonical artifact file paths. */
     const STAGE_FILES: Record<string, string> = {
       Queen: 'queen.md',
       Planner: 'plan.md',
@@ -715,6 +772,7 @@ project-root/
       Reviewer: 'review_report.md',
     };
 
+    /** Seeds conversation, leased run, eval()-containing VFS file, accepted stage artifacts, and VerificationRun. */
     before(async () => {
       const { computeWorkspaceFingerprint } = await import('../../verification-loop');
 
@@ -796,6 +854,7 @@ project-root/
       });
     });
 
+    /** Cleans up seeded VFS, VerificationRun, ArtifactVersion, PipelineRun, and Conversation rows. */
     after(async () => {
       await prisma.virtualFile.deleteMany({ where: { conversationId: convId } });
       await prisma.verificationRun.deleteMany({ where: { conversationId: convId } });
@@ -804,6 +863,7 @@ project-root/
       await prisma.conversation.deleteMany({ where: { id: convId } });
     });
 
+    /** Verifies evaluateFinalPipelineGate blocks release when UNSAFE_EVAL lacks an exception. */
     it('fails closed when deterministic security finding is present without exception', async () => {
       const res = await evaluateFinalPipelineGate(convId, runId, 'test-runner');
       assert.strictEqual(res.valid, false);
@@ -811,6 +871,7 @@ project-root/
       assert.strictEqual(hasSecurityBlock, true);
     });
 
+    /** Verifies DB GateDecision rows containing legacy `approvedException: true` do not unblock release. */
     it('rejects release when deterministic security finding has legacy approvedException: true in DB', async () => {
       // Create legacy gate decision with approvedException: true in reason
       const gateDec = await prisma.gateDecision.create({
@@ -835,6 +896,7 @@ project-root/
       }
     });
 
+    /** Verifies evaluateFinalPipelineGate blocks release and surfaces verification failure on forged signatures. */
     it('rejects release when deterministic security finding has a forged exception', async () => {
       const { computeWorkspaceFingerprint } = await import('../../verification-loop');
       const currentWorkspaceHash = await computeWorkspaceFingerprint(convId);
@@ -859,6 +921,7 @@ project-root/
       assert.strictEqual(hasSecurityBlock, true);
     });
 
+    /** Verifies a valid Ed25519-signed exception bound to the active hash and runId allows release. */
     it('allows release when valid signed exception from authorized approver is provided', async () => {
       // Calculate current workspace hash for calc.ts
       const { computeWorkspaceFingerprint } = await import('../../verification-loop');

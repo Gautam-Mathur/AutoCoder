@@ -1,3 +1,8 @@
+/**
+ * @fileoverview Test matrix (Scenarios 25-36) for specification contradiction self-healing.
+ * Verifies auth/backend scoping, collective arbitration and fail-safe fallback, anti-oscillation
+ * guards, transactional reconciliation rollback/idempotency, and concurrent lease locking.
+ */
 import test, { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { extractProjectContract, validateProjectContract } from '../spec-contract';
@@ -17,7 +22,9 @@ import {
 import { validateStageCandidate } from '../stage-acceptance';
 import { prisma } from '../../../db';
 
+// Suite covering specification contradiction detection, arbitration, and coordinator locking
 describe('AutoCoder Specification Contradiction Self-Healing Matrix (Scenarios 25 - 36)', () => {
+  // Verifies client-only localStorage demo login does not trigger a false auth contradiction
   it('Scenario 25: Static HTML app with mock login modal passes without synthetic auth contradiction', () => {
     const specs = {
       'plan.md': '### Project Plan\n- Feature 1: Login modal for switching demo accounts in localStorage',
@@ -31,6 +38,7 @@ describe('AutoCoder Specification Contradiction Self-Healing Matrix (Scenarios 2
     assert.equal(validation.valid, true, `Expected Scenario 25 to pass, but got errors: ${validation.errors.join(', ')}`);
   });
 
+  // Verifies explicit Tech Stack Authentication: None overrides ambiguous feature bullet labels
   it('Scenario 26: architecture.md with Authentication: None and Supports Features: User Authentication does not self-contradict', () => {
     const archContent = `### Architecture
 ### Tech Stack
@@ -55,6 +63,7 @@ Standard HTML`;
     assert.equal(scoped.scope, 'NONE', 'Expected Tech Stack Authentication: None to govern over feature bullet');
   });
 
+  // Verifies System stage rejects "No Backend Required" when upstream demands full-stack JWT/DB
   it('Scenario 27: Candidate backend_spec.md with ### No Backend Required executes validateProjectContract in validateStageCandidate', async () => {
     const result = await validateStageCandidate({
       conversationId: 'test-convo-27',
@@ -78,6 +87,7 @@ Standard HTML`;
     assert.ok(result.errors.some((e) => e.includes('Specification Contradiction')));
   });
 
+  // Verifies arbitrator targets System ALIGN_TO_ARCHITECTURE when backend_spec contradicts static HTML architecture
   it('Scenario 28: True contradiction between System and Architect converges via collective arbitration', async () => {
     const decision = await arbitrateSpecificationContradiction({
       userPromptText: 'BMP - Make a Buisness management portal in .html',
@@ -93,6 +103,7 @@ Standard HTML`;
     assert.equal(decision.selectedApproach, 'ALIGN_TO_ARCHITECTURE');
   });
 
+  // Verifies pre-aborted inference falls back deterministically rather than throwing
   it('Scenario 29: Model timeout or invalid JSON triggers fail-safe deterministic fallback', async () => {
     const controller = new AbortController();
     controller.abort(); // pre-aborted signal to trigger immediate error/fallback
@@ -109,6 +120,7 @@ Standard HTML`;
     assert.equal(decision.targetStage, 'System');
   });
 
+  // Verifies alternating reconciliation proposals on the same fingerprint are flagged as oscillating
   it('Scenario 30: Anti-oscillation guard halts A -> B -> A alternating decisions fail-closed', () => {
     const history = [
       { targetStage: 'System', selectedApproach: 'ALIGN_TO_ARCHITECTURE', fingerprint: 'fp-1' },
@@ -119,6 +131,7 @@ Standard HTML`;
     assert.equal(isOscillating, true, 'Expected anti-oscillation guard to detect decision reversal');
   });
 
+  // Verifies explicit Express/SQLite backend requirements stay REQUIRED even with a static HTML frontend
   it('Scenario 31: Static HTML frontend with legitimate backend API requirements preserves backend', () => {
     const decision = determineBackendTopology(
       'Create an HTML portal connected to an Express REST API with SQLite database',
@@ -130,6 +143,7 @@ Standard HTML`;
     assert.equal(decision.runtime, 'express');
   });
 
+  // Verifies prompt-mandated auth constrains strategies to UPGRADE_ARCHITECTURE targeting Architect
   it('Scenario 32: User prompt requiring secure multi-user login vs Architect None forces UPGRADE_ARCHITECTURE', () => {
     const { permitted } = computePermittedStrategies(
       'Build a secure multi-user portal with bcrypt passwords and JWT session cookies',
@@ -143,6 +157,7 @@ Standard HTML`;
     assert.equal(permitted[0].targetStage, 'Architect');
   });
 
+  // Verifies reconciliation transaction captures snapshot and transitions cleanly to FAILED on abort
   it('Scenario 33: Version preservation and recovery when reconciliation fails after downstream invalidation', async () => {
     // Seed test conversation and pipeline run
     const convoId = 'test-convo-33';
@@ -182,6 +197,7 @@ Standard HTML`;
     assert.equal(rec?.status, 'FAILED');
   });
 
+  // Verifies repeated prepareReconciliationTransaction calls for the same cycle reuse the same record ID
   it('Scenario 34: Idempotent duplicate reconciliation triggers', async () => {
     const convoId = 'test-convo-34';
     const runId = 'test-run-34';
@@ -225,6 +241,7 @@ Standard HTML`;
     assert.equal(tx1.reconciliationId, tx2.reconciliationId);
   });
 
+  // Verifies code-generation stages like Coder are never permitted as reconciliation targets
   it('Scenario 35: Rejection of unpermitted target stage from LLM format hallucination', () => {
     const { permitted } = computePermittedStrategies(
       'Simple static page',
@@ -237,6 +254,7 @@ Standard HTML`;
     assert.equal(isCoderPermitted, false, 'Expected Coder to be rejected as a specification reconciliation stage');
   });
 
+  // Verifies acquireReconciliationLock rejects a competing lease owner while an active lease holds the lock
   it('Scenario 36: Concurrent reconciliation lock rejection', async () => {
     const convoId = 'test-convo-36';
     const runId = 'test-run-36';

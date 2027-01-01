@@ -1,3 +1,10 @@
+/**
+ * @fileoverview Integration security audit suite for the VFS and toolbox file
+ * mutation boundary: enforces mandatory pipelineRunId, cross-run/cross-conversation
+ * isolation, stage execution state/role validation, path traversal prevention,
+ * blueprint file allowlists, control-plane artifact immunity, and setup-managed files.
+ */
+
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert';
 import { prisma } from '../../../../db';
@@ -13,20 +20,33 @@ import {
 } from '../../vfs';
 import { executeTool, TOOL_REGISTRY } from '../../toolbox';
 
+/** Verifies fail-closed VFS and toolbox file mutation authorization boundaries. */
 describe('File Mutation Boundary & Authorization Audit Suite', () => {
+  /** Unique timestamp prefix isolating test database rows. */
   const prefix = `mutation-audit-${Date.now()}`;
+  /** Primary test conversation ID. */
   const convId1 = `${prefix}-conv-1`;
+  /** Secondary conversation ID for cross-conversation isolation checks. */
   const convId2 = `${prefix}-conv-2`;
+  /** Active pipeline run ID for `convId1`. */
   const runId1 = `${prefix}-run-1`;
+  /** Active pipeline run ID for `convId2`. */
   const runId2 = `${prefix}-run-2`;
 
+  /** Running Coder execution ID. */
   const coderStageId = `${prefix}-stage-coder`;
+  /** Running Debugger execution ID. */
   const debuggerStageId = `${prefix}-stage-debugger`;
+  /** Running Tester execution ID (read-only stage). */
   const testerStageId = `${prefix}-stage-tester`;
+  /** Running Planner execution ID (read-only stage). */
   const plannerStageId = `${prefix}-stage-planner`;
+  /** Already-ACCEPTED Coder execution ID (stale). */
   const staleStageId = `${prefix}-stage-stale`;
+  /** Running Setup execution ID. */
   const setupStageId = `${prefix}-stage-setup`;
 
+  /** Minimal valid Architecture fixture defining approved files and static assets. */
   const validArchMd = `### Tech Stack
 - Frontend: Next.js
 - Frontend Entry Point: src/index.ts
@@ -69,6 +89,7 @@ project-root/
 - File Naming: camelCase
 `;
 
+  /** Minimal valid Blueprint fixture matching `validArchMd`. */
   const validBlueprintMd = `### File: src/index.ts
 - Owner Module: Core Module
 - Purpose: Application entry
@@ -84,6 +105,7 @@ project-root/
 - Exports: export function Header()
 `;
 
+  /** Seeds conversations, runs, stage executions, and accepted Architect/Blueprint artifacts. */
   before(async () => {
     // 1. Create conversations
     await prisma.conversation.create({
@@ -216,6 +238,7 @@ project-root/
     });
   });
 
+  /** Removes seeded test records and disconnects Prisma. */
   after(async () => {
     await prisma.artifactVersion.deleteMany({
       where: { conversationId: { in: [convId1, convId2] } },
@@ -235,7 +258,9 @@ project-root/
     await prisma.$disconnect();
   });
 
+  /** Verifies missing or blank pipelineRunId fails closed across VFS and toolbox mutations. */
   describe('1. Missing Pipeline Run IDs (Zero Fallback Policy)', () => {
+    /** Verifies writeVirtualFile rejects calls omitting authorization context. */
     it('fails closed when writeVirtualFile is called without auth', async () => {
       await assert.rejects(
         async () => {
@@ -245,6 +270,7 @@ project-root/
       );
     });
 
+    /** Verifies whitespace-only pipelineRunId is rejected by writeVirtualFile. */
     it('fails closed when writeVirtualFile has empty pipelineRunId', async () => {
       await assert.rejects(
         async () => {
@@ -257,6 +283,7 @@ project-root/
       );
     });
 
+    /** Verifies applyDiff rejects calls omitting authorization context. */
     it('fails closed when applyDiff is called without auth', async () => {
       await assert.rejects(
         async () => {
@@ -266,6 +293,7 @@ project-root/
       );
     });
 
+    /** Verifies deleteVirtualFile rejects calls omitting authorization context. */
     it('fails closed when deleteVirtualFile is called without auth', async () => {
       await assert.rejects(
         async () => {
@@ -275,6 +303,7 @@ project-root/
       );
     });
 
+    /** Verifies executeTool('write_file') returns an error when pipelineRunId is empty. */
     it('fails closed in toolbox write_file when pipelineRunId is missing', async () => {
       const res = await executeTool(
         'write_file',
@@ -285,6 +314,7 @@ project-root/
       assert.ok(res.message.includes('Authorization Exception: active pipelineRunId is mandatory'));
     });
 
+    /** Verifies executeTool('apply_diff') returns an error when pipelineRunId is empty. */
     it('fails closed in toolbox apply_diff when pipelineRunId is missing', async () => {
       const res = await executeTool(
         'apply_diff',
@@ -301,6 +331,7 @@ project-root/
       assert.ok(res.message.includes('Authorization Exception: active pipelineRunId is mandatory'));
     });
 
+    /** Verifies delete_file rejects empty pipelineRunId both via executeTool and TOOL_REGISTRY. */
     it('fails closed in toolbox delete_file when pipelineRunId is missing', async () => {
       const res = await executeTool(
         'delete_file',
@@ -321,7 +352,9 @@ project-root/
     });
   });
 
+  /** Verifies StageExecution ownership must match both pipelineRunId and conversationId. */
   describe('2. Cross-Run and Cross-Conversation Writes', () => {
+    /** Verifies using runId1's stageExecutionId inside runId2 is rejected. */
     it('rejects cross-run file mutation when stage execution belongs to another run', async () => {
       await assert.rejects(
         async () => {
@@ -335,6 +368,7 @@ project-root/
       );
     });
 
+    /** Verifies using convId1's stageExecutionId inside convId2 is rejected. */
     it('rejects cross-conversation mutation when stage execution belongs to another conversation', async () => {
       await assert.rejects(
         async () => {
@@ -348,6 +382,7 @@ project-root/
       );
     });
 
+    /** Verifies executeTool('write_file') enforces the same cross-run rejection. */
     it('rejects cross-run tool execution via executeTool', async () => {
       const res = await executeTool(
         'write_file',
@@ -364,7 +399,9 @@ project-root/
     });
   });
 
+  /** Verifies only writable stage identities with valid StageExecution records can mutate VFS. */
   describe('3. Wrong Stage Execution Identities', () => {
+    /** Verifies unknown stageExecutionId fails closed. */
     it('rejects non-existent stage execution ID', async () => {
       await assert.rejects(
         async () => {
@@ -377,6 +414,7 @@ project-root/
       );
     });
 
+    /** Verifies read-only Tester stage execution cannot mutate workspace files. */
     it('rejects mutation attempts from Tester stage execution', async () => {
       await assert.rejects(
         async () => {
@@ -389,6 +427,7 @@ project-root/
       );
     });
 
+    /** Verifies read-only Planner stage execution cannot mutate workspace files. */
     it('rejects mutation attempts from Planner stage execution', async () => {
       await assert.rejects(
         async () => {
@@ -402,7 +441,9 @@ project-root/
     });
   });
 
+  /** Verifies completed or failed stage executions cannot authorize further file writes. */
   describe('4. Stale Stage Execution Authorization', () => {
+    /** Verifies ACCEPTED stage executions are rejected for mutations. */
     it('rejects mutations using an ACCEPTED (completed) stage execution', async () => {
       await assert.rejects(
         async () => {
@@ -415,6 +456,7 @@ project-root/
       );
     });
 
+    /** Verifies FAILED stage executions are rejected for mutations. */
     it('rejects mutations using a FAILED stage execution', async () => {
       const failedStage = await prisma.stageExecution.create({
         data: {
@@ -439,7 +481,9 @@ project-root/
     });
   });
 
+  /** Verifies relative traversal and absolute OS paths are blocked across all VFS mutators. */
   describe('5. Path Traversal Protection at Mutation Boundary', () => {
+    /** Verifies `../` traversal paths fail in writeVirtualFile. */
     it('rejects directory traversal in writeVirtualFile', async () => {
       await assert.rejects(
         async () => {
@@ -452,6 +496,7 @@ project-root/
       );
     });
 
+    /** Verifies leading-slash absolute paths fail in writeVirtualFile. */
     it('rejects absolute paths in writeVirtualFile', async () => {
       await assert.rejects(
         async () => {
@@ -464,6 +509,7 @@ project-root/
       );
     });
 
+    /** Verifies `../` traversal paths fail in applyDiff. */
     it('rejects directory traversal in applyDiff', async () => {
       await assert.rejects(
         async () => {
@@ -476,6 +522,7 @@ project-root/
       );
     });
 
+    /** Verifies `../` traversal paths fail in deleteVirtualFile. */
     it('rejects directory traversal in deleteVirtualFile', async () => {
       await assert.rejects(
         async () => {
@@ -489,7 +536,9 @@ project-root/
     });
   });
 
+  /** Verifies files outside the blueprint/architecture authorized file set are rejected. */
   describe('6. Unauthorized Files (Blueprint Policy Enforcement)', () => {
+    /** Verifies writeVirtualFile rejects unapproved project file paths. */
     it('rejects unapproved project files not in blueprint or architecture', async () => {
       await assert.rejects(
         async () => {
@@ -502,6 +551,7 @@ project-root/
       );
     });
 
+    /** Verifies applyDiff rejects unapproved project file paths. */
     it('rejects applyDiff on unapproved file', async () => {
       await assert.rejects(
         async () => {
@@ -514,6 +564,7 @@ project-root/
       );
     });
 
+    /** Verifies deleteVirtualFile rejects unapproved project file paths. */
     it('rejects deleteVirtualFile on unapproved file', async () => {
       await assert.rejects(
         async () => {
@@ -527,7 +578,9 @@ project-root/
     });
   });
 
+  /** Verifies control-plane artifacts cannot be mutated by agents and require pipelineRunId for internal projection. */
   describe('7. Control-Plane Artifact Immunity & Internal Projection', () => {
+    /** Verifies Coder cannot overwrite plan.md in VFS. */
     it('rejects direct mutation of plan.md by Coder stage', async () => {
       await assert.rejects(
         async () => {
@@ -540,6 +593,7 @@ project-root/
       );
     });
 
+    /** Verifies Debugger cannot overwrite test_report.md in VFS. */
     it('rejects direct mutation of test_report.md by Debugger stage', async () => {
       await assert.rejects(
         async () => {
@@ -552,6 +606,7 @@ project-root/
       );
     });
 
+    /** Verifies internal projection writes succeed when allowControlPlane and pipelineRunId are provided. */
     it('permits internal pipeline projection when allowControlPlane is true and runId is provided', async () => {
       await writeVirtualFile(convId1, 'plan.md', '# Authoritative Plan', {
         pipelineRunId: runId1,
@@ -562,6 +617,7 @@ project-root/
       assert.strictEqual(readBack, '# Authoritative Plan');
     });
 
+    /** Verifies allowControlPlane writes still fail closed when pipelineRunId is empty. */
     it('fails closed if internal projection omits pipelineRunId', async () => {
       await assert.rejects(
         async () => {
@@ -575,7 +631,9 @@ project-root/
     });
   });
 
+  /** Verifies setup-managed assets require explicit isSetupOperation authorization. */
   describe('8. Setup-Managed Operations', () => {
+    /** Verifies Coder cannot write setup-managed files when isSetupOperation is false. */
     it('rejects modification of setup-managed file (public/favicon.ico) by normal Coder without setup permission', async () => {
       await assert.rejects(
         async () => {
@@ -589,6 +647,7 @@ project-root/
       );
     });
 
+    /** Verifies Setup stage execution can write setup-managed files when isSetupOperation is true. */
     it('allows modification of setup-managed file when isSetupOperation is true with Setup stage execution', async () => {
       await writeVirtualFile(convId1, 'public/favicon.ico', 'valid-favicon-content', {
         pipelineRunId: runId1,
@@ -600,6 +659,7 @@ project-root/
       assert.strictEqual(content, 'valid-favicon-content');
     });
 
+    /** Verifies Coder stage execution can write setup-managed files when isSetupOperation is true. */
     it('allows modification of setup-managed file when isSetupOperation is true with Coder stage execution', async () => {
       await writeVirtualFile(convId1, 'public/favicon.ico', 'updated-favicon-content', {
         pipelineRunId: runId1,
@@ -612,7 +672,9 @@ project-root/
     });
   });
 
+  /** Verifies authorized write, surgical diff, delete, and wrapper helpers succeed end-to-end. */
   describe('9. Authorized File Mutation Lifecycle (Write -> Diff -> Delete)', () => {
+    /** Verifies authorized Coder execution can write an approved project file. */
     it('allows authorized Coder stage to create and overwrite approved project files', async () => {
       const filePath = 'src/components/Header.tsx';
       const initialCode = 'export function Header() { return <header>AutoCoder</header>; }';
@@ -626,6 +688,7 @@ project-root/
       assert.strictEqual(read1, initialCode);
     });
 
+    /** Verifies authorized Debugger execution can apply a line-ranged diff to an approved file. */
     it('allows authorized Debugger stage to apply surgical diff to approved project files', async () => {
       const filePath = 'src/components/Header.tsx';
 
@@ -645,6 +708,7 @@ project-root/
       assert.strictEqual(read2, 'export function Header() { return <header>AutoGod Production</header>; }');
     });
 
+    /** Verifies authorized Coder execution can delete an approved project file. */
     it('allows authorized Coder stage to delete approved project files', async () => {
       const filePath = 'src/components/Header.tsx';
 
@@ -658,6 +722,7 @@ project-root/
       assert.strictEqual(readAfter, null);
     });
 
+    /** Verifies writeAuthorizedProjectFile, applyAuthorizedDiff, and deleteAuthorizedProjectFile delegate safely. */
     it('writeAuthorizedProjectFile and applyAuthorizedDiff delegate directly to VFS boundary', async () => {
       const filePath = 'src/index.ts';
 

@@ -1,7 +1,17 @@
+/**
+ * @fileoverview Deterministic security verification gate and release-exception
+ * authority module. Performs lexical/AST security checks (hardcoded secrets, client
+ * secret leaks, unsafe `eval`/`Function`, SQL concatenation, unguarded DOM dereferences)
+ * and cryptographic Ed25519/asymmetric verification of trusted release exceptions.
+ */
+
 import crypto from 'node:crypto';
 import ts from 'typescript';
 import * as parse5 from 'parse5';
 
+/**
+ * Single security defect or advisory warning produced by `validateSecurityGate`.
+ */
 export interface SecurityFinding {
   file: string;
   line: number;
@@ -10,6 +20,9 @@ export interface SecurityFinding {
   message: string;
 }
 
+/**
+ * Aggregated security scan outcome including blocking/warning findings and file accounting.
+ */
 export interface SecurityGateResult {
   passed: boolean;
   blocking: SecurityFinding[];
@@ -19,6 +32,9 @@ export interface SecurityGateResult {
   failedFiles: string[];
 }
 
+/**
+ * Normalized outcome status for a pipeline gate check.
+ */
 export type CheckStatus =
   | 'passed'
   | 'failed'
@@ -27,13 +43,22 @@ export type CheckStatus =
   | 'timed_out'
   | 'skipped';
 
+/**
+ * Whether a check failure blocks release (`blocking`) or is informational (`advisory`).
+ */
 export type CheckCriticality = 'blocking' | 'advisory';
 
+/**
+ * Final release gate verdict (`allow` or `block`) with human-readable blocker reasons.
+ */
 export interface GateDecisionResult {
   decision: 'allow' | 'block';
   reasons: string[];
 }
 
+/**
+ * Cryptographically signed waiver binding an exception to a specific check, revision, and run.
+ */
 export interface TrustedGateException {
   checkName: string;
   workspaceVersion: string;
@@ -44,6 +69,9 @@ export interface TrustedGateException {
   rationale: string;
 }
 
+/**
+ * Unsigned exception fields serialized deterministically into `RELEASE_GATE_EXCEPTION_V1` for signing.
+ */
 export interface CanonicalExceptionPayload {
   checkName: string;
   workspaceVersion: string;
@@ -53,6 +81,9 @@ export interface CanonicalExceptionPayload {
   rationale: string;
 }
 
+/**
+ * Enrolled human/authority approver record with public key, status, and check scope.
+ */
 export interface TrustedApprover {
   id: string;
   name: string;
@@ -64,11 +95,17 @@ export interface TrustedApprover {
   expiresAt?: number;
 }
 
+/**
+ * Lookup interface for resolving enrolled trusted approvers and check permissions.
+ */
 export interface TrustedExceptionAuthorizationService {
   getApprover(approverId: string): Promise<TrustedApprover | null> | TrustedApprover | null;
   isApproverAuthorized?(approverId: string, checkName: string): Promise<boolean> | boolean;
 }
 
+/**
+ * Denylist of LLM/agent identities barred from approving or registering release exceptions.
+ */
 const FORBIDDEN_AGENT_APPROVERS = new Set([
   'coder',
   'debugger',
@@ -95,6 +132,9 @@ const FORBIDDEN_AGENT_APPROVERS = new Set([
 export class TrustedAuthorityRegistry implements TrustedExceptionAuthorizationService {
   private approvers = new Map<string, TrustedApprover>();
 
+  /**
+   * Registers a non-agent approver with a required public key and default ACTIVE/ed25519 settings.
+   */
   register(approver: TrustedApprover): void {
     if (!approver || !approver.id) {
       throw new Error('Approver must have a valid id.');
@@ -114,19 +154,31 @@ export class TrustedAuthorityRegistry implements TrustedExceptionAuthorizationSe
     });
   }
 
+  /**
+   * Removes an approver by ID from the registry.
+   */
   unregister(approverId: string): boolean {
     return this.approvers.delete(approverId.trim());
   }
 
+  /**
+   * Clears all registered approvers from the registry.
+   */
   clear(): void {
     this.approvers.clear();
   }
 
+  /**
+   * Retrieves an enrolled `TrustedApprover` by ID, or `null` if not registered.
+   */
   getApprover(approverId: string): TrustedApprover | null {
     if (!approverId) return null;
     return this.approvers.get(approverId.trim()) || null;
   }
 
+  /**
+   * Checks whether `approverId` is active, unexpired, non-agent, and permitted to waive `checkName`.
+   */
   isApproverAuthorized(approverId: string, checkName: string): boolean {
     const approver = this.getApprover(approverId);
     if (!approver) return false;
@@ -138,16 +190,28 @@ export class TrustedAuthorityRegistry implements TrustedExceptionAuthorizationSe
   }
 }
 
+/**
+ * Default process-wide `TrustedAuthorityRegistry` instance used when no custom authority service is supplied.
+ */
 export const defaultTrustedApproverRegistry = new TrustedAuthorityRegistry();
 
+/**
+ * Registers an approver on `defaultTrustedApproverRegistry`.
+ */
 export function registerTrustedApprover(approver: TrustedApprover): void {
   defaultTrustedApproverRegistry.register(approver);
 }
 
+/**
+ * Unregisters an approver from `defaultTrustedApproverRegistry`.
+ */
 export function unregisterTrustedApprover(approverId: string): boolean {
   return defaultTrustedApproverRegistry.unregister(approverId);
 }
 
+/**
+ * Clears all approvers from `defaultTrustedApproverRegistry`.
+ */
 export function clearTrustedApprovers(): void {
   defaultTrustedApproverRegistry.clear();
 }
@@ -495,7 +559,9 @@ export const SECURITY_RULES_METADATA = {
   },
 } as const;
 
+/** File extensions eligible for text-based security scanning. */
 const SCANNABLE_FILE_REGEX = /\.(?:js|jsx|ts|tsx|mjs|cjs|json|html|yml|yaml|prisma|sql|sh|py|rb|go|rs|toml|ini|conf)$/i;
+/** Pattern matching `.env` and environment-variant config files. */
 const ENV_FILE_REGEX = /(?:^|\/)\.env(?:\.[a-zA-Z0-9._-]+)?$/i;
 
 /**
@@ -547,6 +613,9 @@ export function stripStringsFromCode(code: string): string {
     .replace(/`(?:[^`\\]|\\.)*`/g, '``');
 }
 
+/**
+ * Describes a detected unguarded DOM property access (e.g., `el.style`, `el.innerHTML`).
+ */
 export interface UnguardedDomAccess {
   file: string;
   line: number;
@@ -659,6 +728,10 @@ export function isNodeGuardedAgainstNull(
   return false;
 }
 
+/**
+ * Collects variable names initialized via DOM queries or `useRef` in JSX/TSX modules
+ * so `.value` dereferences on them are inspected for null safety.
+ */
 function collectDomDerivedIdentifiers(sourceFile: ts.SourceFile): Set<string> {
   const derived = new Set<string>();
   const domInitPattern = /\b(?:getElementById|querySelector|querySelectorAll|getElementsByClassName|getElementsByTagName|useRef)\b/;
@@ -676,6 +749,10 @@ function collectDomDerivedIdentifiers(sourceFile: ts.SourceFile): Set<string> {
   return derived;
 }
 
+/**
+ * Parses an HTML document with `parse5` and extracts executable inline `<script>` blocks
+ * along with their 1-based starting line numbers.
+ */
 function extractInlineHtmlScriptBlocks(htmlContent: string): Array<{ code: string; startLine: number }> {
   const blocks: Array<{ code: string; startLine: number }> = [];
   const docAst = parse5.parse(htmlContent, { sourceCodeLocationInfo: true });
@@ -714,6 +791,10 @@ function extractInlineHtmlScriptBlocks(htmlContent: string): Array<{ code: strin
   return blocks;
 }
 
+/**
+ * Traverses a single JS/TS AST to flag unguarded `.style`, `.innerHTML`, `.textContent`,
+ * or `.value` property dereferences, accounting for optional chaining, `&&`, and `if` branch polarity.
+ */
 function scanScriptSourceForUnguardedDom(
   filePath: string,
   content: string,
@@ -737,6 +818,7 @@ function scanScriptSourceForUnguardedDom(
 
         if (!isSafeBuiltIn) {
           let shouldInspect = true;
+          // In JSX/TSX, skip non-DOM `.value` or theme/props `.style` objects to avoid false positives
           if (isJsxLike && prop === 'value') {
             const rootIdent = targetObj.split('.')[0];
             shouldInspect =

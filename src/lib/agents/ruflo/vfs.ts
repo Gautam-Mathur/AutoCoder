@@ -1,3 +1,9 @@
+/**
+ * @fileoverview Virtual File System (VFS) backing store and disk-synchronization layer for Ruflo.
+ * Persists project and control-plane files in Prisma (`VirtualFile`), enforces strict
+ * path-traversal confinement and per-stage mutation authorization, serializes concurrent
+ * file edits with in-memory locks, and mirrors workspace files to `projects/<conversationId>/`.
+ */
 import { prisma } from '../../db';
 import * as path from 'path';
 import * as fs from 'fs';
@@ -15,6 +21,9 @@ import {
 
 export { loadAuthorizedFileSet };
 
+/**
+ * Authorization context required when mutating VFS files (`write`, `diff`, `delete`).
+ */
 export interface FileMutationAuth {
   pipelineRunId: string;
   stageExecutionId?: string;
@@ -27,6 +36,10 @@ export interface FileMutationAuth {
   activeOwnerModule?: string;
 }
 
+/**
+ * Validates that `conversationId` strictly matches the expected safe identifier pattern
+ * (`[A-Za-z0-9_-]{8,128}`) to prevent path-injection or directory escape.
+ */
 export function assertValidConversationId(conversationId: string): void {
   if (
     typeof conversationId !== 'string' ||
@@ -214,14 +227,15 @@ async function acquireLock(conversationId: string, filePath: string): Promise<()
 }
 
 /**
- * Safely writes a file to physical disk.
- * Guards against directory collisions (EISDIR) and ensures parent directory exists.
+ * Resolves and verifies that the physical project directory under `projects/<conversationId>/`
+ * does not escape the `projects/` root via symlinks or path manipulation.
  */
 function resolveConfinedProjectDir(conversationId: string): string {
   assertValidConversationId(conversationId);
   const projectsRoot = path.resolve(process.cwd(), 'projects');
   const projectDir = path.resolve(projectsRoot, conversationId);
   if (fs.existsSync(projectDir)) {
+    // Resolve symlinks on both root and target directory before enforcing prefix confinement
     const realRoot = fs.realpathSync(projectsRoot);
     const realProject = fs.realpathSync(projectDir);
     if (realProject !== realRoot && !realProject.startsWith(realRoot + path.sep)) {
@@ -231,9 +245,14 @@ function resolveConfinedProjectDir(conversationId: string): string {
   return projectDir;
 }
 
+/**
+ * Mirrors a single VFS file record to its confined physical path under `projects/<conversationId>/`.
+ * Sanitizes corrupted UTF-8 meta charset sequences in HTML files and registers cleanup watchers.
+ */
 function mirrorVirtualFileToDisk(conversationId: string, safePath: string, content: string): void {
   const projectDir = resolveConfinedProjectDir(conversationId);
   const fullPath = path.join(projectDir, safePath);
+  // Repair occasional LLM mojibake in HTML charset declarations before writing to disk
   const normalizedContent = safePath.endsWith('.html')
     ? content.replace(/UTF-[\u4e00-\u9fa5]8/g, 'UTF-8')
     : content;
@@ -251,6 +270,10 @@ function mirrorVirtualFileToDisk(conversationId: string, safePath: string, conte
   }
 }
 
+/**
+ * Safely writes a file to physical disk, creating parent directories and guarding against
+ * directory-path collisions (`EISDIR`) where an existing folder shares the target file path.
+ */
 export function safeWriteFileSync(fullPath: string, content: string): boolean {
   try {
     const cleanFullPath = fullPath.replace(/\\/g, '/').replace(/\/+$/, '');
@@ -269,6 +292,7 @@ export function safeWriteFileSync(fullPath: string, content: string): boolean {
     fs.writeFileSync(cleanFullPath, content, 'utf8');
     return true;
   } catch (err: any) {
+    // Guard 2: Handle OS-level EISDIR race if a directory was created concurrently
     if (err.code === 'EISDIR') {
       console.warn(`[VFS Guard] EISDIR caught on ${fullPath}: target path is a directory.`);
       return false;
@@ -297,14 +321,23 @@ export function sanitizePath(filePath: string): string {
   return cleanPath;
 }
 
+/** Callback invoked whenever a VFS file is created, patched, or deleted. */
 export type VfsMutationListener = (conversationId: string, filePath: string) => void;
+/** Registered in-process listeners notified on VFS mutations (e.g. cache invalidation). */
 const vfsMutationListeners = new Set<VfsMutationListener>();
 
+/**
+ * Subscribes a listener to VFS mutation events and returns an unsubscribe handle.
+ */
 export function onVfsFileMutated(listener: VfsMutationListener): () => void {
   vfsMutationListeners.add(listener);
   return () => vfsMutationListeners.delete(listener);
 }
 
+/**
+ * Broadcasts a VFS mutation event to all registered listeners, swallowing listener errors
+ * so observer failures never interrupt workspace writes.
+ */
 function notifyVfsMutated(conversationId: string, filePath: string): void {
   for (const listener of vfsMutationListeners) {
     try {
@@ -521,6 +554,10 @@ export async function applyDiff(
   }
 }
 
+/**
+ * Report returned by {@link verifyVfsDiskParity} summarizing file-level synchronization
+ * between the authoritative Prisma `VirtualFile` table and disk mirrors.
+ */
 export interface VfsDiskParityReport {
   inSync: boolean;
   checkedCount: number;
@@ -597,6 +634,9 @@ export async function flushVfsToDisk(conversationId: string): Promise<number> {
   return records.length;
 }
 
+/**
+ * Normalizes a workspace path to canonical POSIX relative form (forward slashes, no leading `./`).
+ */
 export function normalizeWorkspacePath(filePath: string): string {
   return filePath
     .replaceAll('\\', '/')
@@ -605,6 +645,10 @@ export function normalizeWorkspacePath(filePath: string): string {
     .trim();
 }
 
+/**
+ * Resolves a requested file path against keys in a workspace file map using normalized comparison.
+ * Throws if zero or multiple distinct keys collide after normalization.
+ */
 export function resolveUniqueWorkspacePath(
   fileMap: Map<string, string>,
   requested: string
@@ -630,6 +674,11 @@ export function resolveUniqueWorkspacePath(
   throw new Error(`Workspace file not found: ${requested}`);
 }
 
+/**
+ * Generates a schema v1.2.0 {@link WorkspaceManifest} from all non-control-plane VFS files
+ * for a conversation, tagging language, role (`entry` | `schema` | `config` | `source`),
+ * per-file SHA-256 content hashes, directories, and contract fileset hashes.
+ */
 export async function generateWorkspaceManifest(
   conversationId: string,
   stageExecutionId: string,
@@ -772,6 +821,10 @@ export async function deleteVirtualFile(
   }
 }
 
+/**
+ * Convenience wrapper around {@link writeVirtualFile} that automatically infers
+ * `isSetupOperation` from {@link AuthorizedFileSet.setupManagedFiles} when omitted.
+ */
 export async function writeAuthorizedProjectFile(params: {
   conversationId: string;
   pipelineRunId: string;
@@ -798,6 +851,10 @@ export async function writeAuthorizedProjectFile(params: {
   });
 }
 
+/**
+ * Convenience wrapper around {@link applyDiff} that automatically infers
+ * `isSetupOperation` from {@link AuthorizedFileSet.setupManagedFiles} when omitted.
+ */
 export async function applyAuthorizedDiff(params: {
   conversationId: string;
   pipelineRunId: string;
@@ -827,6 +884,9 @@ export async function applyAuthorizedDiff(params: {
   }, expectedContentHash);
 }
 
+/**
+ * Convenience wrapper around {@link deleteVirtualFile} for authorized pipeline stage deletions.
+ */
 export async function deleteAuthorizedProjectFile(params: {
   conversationId: string;
   pipelineRunId: string;
@@ -840,6 +900,9 @@ export async function deleteAuthorizedProjectFile(params: {
   });
 }
 
+/**
+ * Returns all `VirtualFile` Prisma records for a conversation sorted alphabetically by `filePath`.
+ */
 export async function listAllVirtualFileRecords(conversationId: string) {
   return prisma.virtualFile.findMany({
     where: { conversationId },
@@ -847,6 +910,9 @@ export async function listAllVirtualFileRecords(conversationId: string) {
   });
 }
 
+/**
+ * Returns all non-control-plane `VirtualFile` records for a conversation (project source/config files only).
+ */
 export async function listProjectVirtualFileRecords(conversationId: string) {
   const records = await listAllVirtualFileRecords(conversationId);
   return records.filter((f) => !isControlPlaneArtifact(normalizeProjectPath(f.filePath)));

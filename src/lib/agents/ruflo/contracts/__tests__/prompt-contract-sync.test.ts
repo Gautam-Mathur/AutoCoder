@@ -1,8 +1,23 @@
+/**
+ * @fileoverview Stage-acceptance test suite verifying prompt-documented output formats
+ * match `validateStageCandidate` across all 11 pipeline stages (Queen through Reviewer).
+ */
+
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
 import { validateStageCandidate } from '../../stage-acceptance';
 
+/** Verifies prompt templates and stage acceptance validators stay synchronized for all 11 stages. */
 describe('Prompt/Contract Synchronization (All 11 Stages)', () => {
+  /**
+   * Builds a minimal stage-acceptance context for prompt/contract validation tests.
+   *
+   * @param stage - Pipeline stage name being evaluated.
+   * @param content - Candidate artifact text.
+   * @param upstreamContext - Optional upstream artifact map.
+   * @param evidence - Optional verification evidence payload.
+   * @returns Context object accepted by `validateStageCandidate`.
+   */
   const dummyCtx = (stage: string, content: string, upstreamContext?: Record<string, string>, evidence?: any) => ({
     conversationId: 'test-conv',
     pipelineRunId: 'test-run',
@@ -18,6 +33,7 @@ describe('Prompt/Contract Synchronization (All 11 Stages)', () => {
     evidence,
   });
 
+  /** Minimal valid Architect fixture used as upstream context for downstream stages. */
   const validArchContent = `### Tech Stack
 - **Frontend**: React
 - **Frontend Entry Point**: src/pages/index.tsx
@@ -48,6 +64,7 @@ project-root/
 ### Conventions
 - **File Naming**: camelCase`;
 
+  /** Verifies Queen prompt headings pass and missing Project Name fails. */
   it('validates Queen stage candidate correctly', async () => {
     const validQueen = `### Project Name
 Kanban Board Application
@@ -75,6 +92,7 @@ Kanban Board`;
     assert.ok(resInvalid.errors.some((e) => e.includes('Project Name')));
   });
 
+  /** Verifies Planner Feature/FR/AC headings pass and malformed plans fail. */
   it('validates Planner stage candidate correctly', async () => {
     const validPlanner = `### Features
 1. **Feature-001**
@@ -97,11 +115,13 @@ Some broad text`;
     assert.strictEqual(resInvalid.accepted, false);
   });
 
+  /** Verifies Architect structural contract accepts the valid baseline architecture fixture. */
   it('validates Architect stage candidate correctly', async () => {
     const resValid = await validateStageCandidate(dummyCtx('Architect', validArchContent));
     assert.strictEqual(resValid.accepted, true, `Architect valid fixture failed: ${resValid.errors.join(', ')}`);
   });
 
+  /** Verifies System accepts both No Backend Required and full Database/API specifications. */
   it('validates System stage candidate correctly', async () => {
     const validNoBackend = `### No Backend Required
 This is a frontend-only project. No backend, database, or API endpoints are needed.`;
@@ -126,6 +146,7 @@ This is a frontend-only project. No backend, database, or API endpoints are need
     assert.strictEqual(resSystem.accepted, true, `System valid fixture failed: ${resSystem.errors.join(', ')}`);
   });
 
+  /** Verifies Designer UI spec with Feature-001 traceability passes against upstream specs. */
   it('validates Designer stage candidate correctly', async () => {
     const validDesigner = `### Design System
 - **Style**: Modern
@@ -157,6 +178,7 @@ This is a frontend-only project. No backend, database, or API endpoints are need
     assert.strictEqual(resValid.accepted, true, `Designer valid fixture failed: ${resValid.errors.join(', ')}`);
   });
 
+  /** Verifies Blueprinter accepts file-mapped specs and rejects documents without ### File sections. */
   it('validates Blueprinter stage candidate correctly', async () => {
     const validBlueprint = `### File: src/pages/index.tsx
 - **Owner Module**: UI Module
@@ -178,6 +200,7 @@ No file sections`;
     assert.strictEqual(resInvalid.accepted, false);
   });
 
+  /** Verifies Coder accepts valid WorkspaceManifest JSON payloads. */
   it('validates Coder stage candidate correctly', async () => {
     const validCoder = JSON.stringify({
       schemaVersion: '1.0.0',
@@ -193,6 +216,7 @@ No file sections`;
     assert.strictEqual(resValid.accepted, true);
   });
 
+  /** Verifies Tester PASS Markdown report with matching workspace hash is accepted. */
   it('validates Tester stage candidate correctly', async () => {
     const testHash = 'a'.repeat(64);
     const validTester = `# Test Report
@@ -218,6 +242,7 @@ ${testHash}`;
     assert.strictEqual(resValid.accepted, true, `Tester valid fixture failed: ${resValid.errors.join(', ')}`);
   });
 
+  /** Verifies Debugger Markdown headings, duplicate/empty section rejection, and JSON rejection. */
   it('validates Debugger stage candidate correctly', async () => {
     // 1. Valid Markdown report -> accepted
     const validDebugger = `# Debug Report
@@ -337,6 +362,7 @@ Passed.`;
     assert.strictEqual(resLegacy.accepted, false, 'Retired JSON patch response must not be accepted as Debugger artifact');
   });
 
+  /** Verifies Security status tokens, heading requirements, and workspace hash checks. */
   it('validates Security stage candidate correctly', async () => {
     const testHash = 'a'.repeat(64);
     const validSecurity = `# Security Audit Report
@@ -403,6 +429,7 @@ ${testHash}`;
     assert.ok(resStale.errors.some((e) => e.includes('Stale workspace hash')));
   });
 
+  /** Verifies Reviewer Markdown sections, threshold warnings, hash checks, and JSON rejection. */
   it('validates Reviewer stage candidate correctly', async () => {
     const testHash = 'a'.repeat(64);
     const validReviewer = `# Review Report

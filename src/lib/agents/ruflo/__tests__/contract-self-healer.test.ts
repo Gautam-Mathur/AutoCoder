@@ -1,3 +1,7 @@
+/**
+ * @fileoverview Tests for deterministic document auto-repair, accumulated failure memory,
+ * DB failure history hydration, and the self-healing throw loop (`contract-self-healer`).
+ */
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert';
 import { prisma } from '../../../db';
@@ -9,6 +13,7 @@ import {
 } from '../contract-self-healer';
 import { validateArchitectureArtifact } from '../spec-contract';
 
+// Suite covering deterministic architecture repair, failure memory, and stage retry loops
 describe('Contract Self-Healer: Deterministic Repair, Failure Memory & Throw Loop', () => {
   const createdConvIds: string[] = [];
 
@@ -21,7 +26,9 @@ describe('Contract Self-Healer: Deterministic Repair, Failure Memory & Throw Loo
     createdConvIds.length = 0;
   });
 
+  // Tests deterministic AST/markdown repair passes on malformed architecture artifacts
   describe('1. Deterministic Document Auto-Repair', () => {
+    // Strips outer code fence and assigns unclaimed CSS file to Frontend Application
     it('claims unclaimed src/styles/globals.css into Frontend Application and passes validation', () => {
       const brokenArch = `Here is the architecture:
 \`\`\`markdown
@@ -107,6 +114,7 @@ project-root/
       assert.ok(repair.content.includes('src/styles/globals.css'));
     });
 
+    // Removes duplicate module file claims and strips invalid self/file-path Depends On entries
     it('deduplicates duplicate file ownership and fixes self-dependency + file-path Depends On', () => {
       const brokenArch = `### Tech Stack
 - **Frontend**: React
@@ -176,6 +184,7 @@ project-root/
       assert.strictEqual(recheck.valid, true, `Expected repaired arch to pass, got: ${recheck.errors.join('; ')}`);
     });
 
+    // Syncs Project Files tree inventory without misassigning backend files to Frontend Application
     it('syncs Project Files inventory while refusing to poison Frontend Application with unclaimed backend files', () => {
       const brokenArch = `### Tech Stack
 - **Frontend**: Plain HTML/CSS/JS
@@ -246,6 +255,7 @@ project-root/
       assert.ok(recheck.errors.some((e) => e.includes('not claimed by any module')));
     });
 
+    // Assigns unclaimed backend routes/models to an existing Backend Application module
     it('cleanly assigns unclaimed backend files when a matching Backend Application module exists', () => {
       const brokenArch = `### Tech Stack
 - **Frontend**: Plain HTML/CSS/JS
@@ -311,6 +321,7 @@ project-root/
       assert.ok(repair.content.includes('models/User.js'));
     });
 
+    // Removes unsupported module fields and deduplicates repeated Tech Stack/Conventions keys
     it('strips unsupported module bullet fields like Additional Routes and deduplicates Tech Stack/Conventions keys', () => {
       const brokenArch = `### Tech Stack
 - **Frontend**: React
@@ -373,6 +384,7 @@ project-root/
       assert.strictEqual(repair.content.match(/-\s*\*\*Database\*\*:\s*PostgreSQL/g)?.length, 1);
     });
 
+    // Guards audit-stage reports (Security, Reviewer) against deterministic mutation
     it('never mutates Security or Reviewer reports', () => {
       const res = attemptDeterministicDocumentRepair({
         stageName: 'Security',
@@ -383,7 +395,9 @@ project-root/
     });
   });
 
+  // Tests in-memory ContractFailureMemory accumulation and Prisma failure loading on resume
   describe('2. Accumulated Failure Memory & Resumed DB History', () => {
+    // Accumulates prior attempt errors and embeds latest draft in surgical retry feedback
     it('remembers all prior attempt errors and includes previous draft for surgical fix', () => {
       const mem = new ContractFailureMemory();
       mem.recordFailure(1, 'CANDIDATE', ['Error A: Missing src/styles/globals.css'], 'draft v1');
@@ -396,6 +410,7 @@ project-root/
       assert.ok(feedback.includes('draft v2'));
     });
 
+    // Loads failed StageExecution validationErrors from Prisma for resumed pipeline runs
     it('loads prior failed StageExecution validationErrors from DB on resume', async () => {
       const cid = `self-heal-db-${Date.now()}`;
       createdConvIds.push(cid);
@@ -423,7 +438,9 @@ project-root/
     });
   });
 
+  // Tests throw-loop retry directives, upstream Architect revision, and fail-closed stagnation halt
   describe('3. Self-Healing Throw Loop', () => {
+    // Retries stage with failure memory directive after a stage validation exception
     it('catches Stage validation throw, remembers failure, and retries to success', async () => {
       let calls = 0;
       const directives: Array<string | undefined> = [];
@@ -452,6 +469,7 @@ project-root/
       assert.ok(events.some((e) => e.message?.includes('Self-Heal Throw Loop')));
     });
 
+    // Escalates ARCHITECTURE_REVISION_REQUIRED to Architect and then re-runs Blueprinter
     it('re-runs Architect when Blueprinter throws ARCHITECTURE_REVISION_REQUIRED', async () => {
       const executedStages: string[] = [];
       let revisedCount = 0;
@@ -487,6 +505,7 @@ project-root/
       assert.deepStrictEqual(result, { content: 'healed-blueprint' });
     });
 
+    // Halts fail-closed when the exact same validation error repeats across attempts
     it('halts fail-closed if identical contract failure repeats', async () => {
       let calls = 0;
       await assert.rejects(

@@ -1,8 +1,16 @@
+/**
+ * @fileoverview Orchestration runner for in-place incremental markdown document patching.
+ *
+ * Determines when an existing markdown baseline draft is eligible for incremental
+ * patching, executes section-scoped agent patch batches with conflict/validation
+ * retries and deterministic auto-repair, and verifies critical directives were applied.
+ */
 import { StageName } from './registry';
 import { createContentHash } from './fingerprints';
 import { validateStageCandidate } from '../stage-acceptance';
 import { runAgent, type RunAgentRuntimeOptions } from '../agent-runner';
 import type { StageLedger } from '../memory';
+import type { PipelineEventCallback } from '../pipeline-event-bus';
 import type { loadAuthorizedFileSet } from '../vfs';
 import { attemptDeterministicDocumentRepair } from '../contract-self-healer';
 import {
@@ -15,6 +23,9 @@ import {
   type PatchConflictCode,
 } from './incremental-patcher';
 
+/**
+ * Specification stages whose markdown artifacts support section-scoped incremental patching.
+ */
 const DOC_PATCHABLE_STAGES = new Set<StageName>([
   'Queen',
   'Planner',
@@ -24,11 +35,18 @@ const DOC_PATCHABLE_STAGES = new Set<StageName>([
   'Blueprinter',
 ]);
 
+/**
+ * Type guard verifying a baseline draft is non-empty and not an in-progress placeholder stub.
+ */
 export function isValidBaselineDraft(content: string | null | undefined): content is string {
   if (!content || !content.trim()) return false;
   return !/^<!--\s*Stage:[\s\S]*?in progress/i.test(content.trim());
 }
 
+/**
+ * Returns `true` when the stage supports incremental markdown patching and a retry,
+ * custom directive, or repair feedback is driving a revision over an existing draft.
+ */
 export function shouldAttemptIncrementalBaselinePatch(params: {
   stageName: StageName;
   artifactName?: string | null;
@@ -63,7 +81,7 @@ export async function runIncrementalDocumentPatch(params: {
   directives: string;
   upstreamInputs: Record<string, string>;
   userPromptText: string;
-  onEvent: (event: Record<string, unknown>) => void;
+  onEvent: PipelineEventCallback;
   ledger: StageLedger;
   signal?: AbortSignal;
   targetFile?: string;

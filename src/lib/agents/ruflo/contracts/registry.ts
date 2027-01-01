@@ -1,16 +1,34 @@
+/**
+ * @fileoverview Stage contract registry and input-policy resolver for the Ruflo pipeline.
+ *
+ * Maps every `StageName` to its expected upstream input artifacts (with compatibility
+ * minimums, trust thresholds, and missing-input policies) and its output artifact contract.
+ */
 import { CONTRACT_VERSIONS, StageName } from './versions';
 export type { StageName };
 
+/**
+ * Minimum provenance trust level required for an upstream artifact or context input.
+ */
 export type ProvenanceMinimumTrust =
   | 'AGENT_ASSUMPTION'
   | 'COMMITTED_DECISION'
   | 'WORKSPACE_EVIDENCE'
   | 'USER_REQUIREMENT';
 
+/**
+ * Policy action taken when a declared input artifact is absent at stage execution time.
+ */
 export type MissingInputBehaviour = 'BLOCK' | 'WARN' | 'USE_FALLBACK';
 
+/**
+ * Classification tier indicating whether an input artifact is mandatory, recommended, or optional.
+ */
 export type InputPolicyTier = 'REQUIRED' | 'RECOMMENDED' | 'OPTIONAL';
 
+/**
+ * Specification for a single upstream artifact consumed by a pipeline stage.
+ */
 export type StageInputArtifact = {
   name: string;
   contract: string;
@@ -21,6 +39,9 @@ export type StageInputArtifact = {
   missingBehaviour?: MissingInputBehaviour;
 };
 
+/**
+ * Normalized input requirement entry exposed by `getStageInputPolicy`.
+ */
 export interface ArtifactRequirementPolicy {
   artifactType: string;
   contract: string;
@@ -30,6 +51,10 @@ export interface ArtifactRequirementPolicy {
   missingBehaviour: MissingInputBehaviour;
 }
 
+/**
+ * Tiered input policy summary for a stage, separating required, recommended,
+ * and optional artifacts alongside permitted fallback context sources.
+ */
 export interface StageInputPolicy {
   required: ArtifactRequirementPolicy[];
   recommended: ArtifactRequirementPolicy[];
@@ -39,6 +64,9 @@ export interface StageInputPolicy {
   >;
 }
 
+/**
+ * Specification for the canonical artifact produced and validated by a pipeline stage.
+ */
 export type StageOutputArtifact = {
   name: string;
   contract: string;
@@ -48,6 +76,9 @@ export type StageOutputArtifact = {
   parserId: string;
 };
 
+/**
+ * Complete input/output contract declaration for a single pipeline stage.
+ */
 export type StageContract = {
   name: StageName;
   version: string;
@@ -55,6 +86,10 @@ export type StageContract = {
   outputArtifact: StageOutputArtifact;
 };
 
+/**
+ * Authoritative mapping from every `StageName` to its `StageContract`.
+ * Input declarations align with `CANONICAL_STAGE_GRAPH` and `CONTRACT_VERSIONS`.
+ */
 export const STAGE_CONTRACTS: Record<StageName, StageContract> = {
   Queen: {
     name: 'Queen',
@@ -349,6 +384,9 @@ export const STAGE_CONTRACTS: Record<StageName, StageContract> = {
   },
 };
 
+/**
+ * Looks up the registered `StageContract` for `stageName`, throwing if unknown.
+ */
 export function getStageContract(stageName: string): StageContract {
   const contract = STAGE_CONTRACTS[stageName as StageName];
   if (!contract) {
@@ -357,6 +395,10 @@ export function getStageContract(stageName: string): StageContract {
   return contract;
 }
 
+/**
+ * Expands a stage's declared `inputArtifacts` into tiered `REQUIRED`, `RECOMMENDED`,
+ * and `OPTIONAL` policy lists with default trust and missing-input behaviours.
+ */
 export function getStageInputPolicy(stageName: string): StageInputPolicy {
   const contract = getStageContract(stageName);
   const required: ArtifactRequirementPolicy[] = [];
@@ -364,6 +406,7 @@ export function getStageInputPolicy(stageName: string): StageInputPolicy {
   const optional: ArtifactRequirementPolicy[] = [];
 
   for (const input of contract.inputArtifacts) {
+    // Default omitted metadata conservatively to WORKSPACE_EVIDENCE trust and BLOCK on missing.
     const policyItem: ArtifactRequirementPolicy = {
       artifactType: input.name,
       contract: input.contract,

@@ -1,10 +1,17 @@
+/**
+ * @file Regression tests verifying Ollama KV prefix cache stability for RAID+ prompts.
+ * Ensures `systemPrompt` and `systemPrefixHash` remain byte-identical across different
+ * target files, actions, retry attempts, and repair modes for the `Coder` stage.
+ */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { AGENT_DEFS } from '../../../agents';
 import { composeRaidPrompt } from '../composer';
 import { selectTaskGuidelines } from '../guidelines';
 
+/** Test suite verifying KV prefix immutability across Coder invocations. */
 describe('RAID+ Ollama KV Prefix Stability', () => {
+  /** Confirms distinct targetFiles/attempts mutate only `userPrompt` while keeping `systemPrompt` identical. */
   it('produces byte-identical systemPrompt across different targetFiles, actions, and retry attempts for Coder (30B)', () => {
     const def = AGENT_DEFS.Coder;
     const p1 = composeRaidPrompt({

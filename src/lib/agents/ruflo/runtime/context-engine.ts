@@ -1,3 +1,9 @@
+/**
+ * @fileoverview Legacy 3-layer context compiler, LRU cache with VFS-mutation
+ * invalidation, and Layer 3 on-demand artifact resolver for Ruflo agents.
+ * Retained for compatibility alongside the newer `../context` compiler.
+ */
+
 import crypto from 'crypto';
 import { prisma } from '../../../db';
 import { onVfsFileMutated, readVirtualFilesBatch } from '../vfs';
@@ -10,8 +16,13 @@ import { registerProjectPurgeListener } from '../project-cleanup-hooks';
 
 export { getPrecompiledSystemPrompt };
 
+/** Version stamp baked into cache keys so format changes automatically bust stale entries. */
 const CONTEXT_COMPILER_VERSION = '2.0.0';
 
+/**
+ * Audit report describing preserved requirements, deduplication, trimming, and cache status
+ * for a compiled agent context package.
+ */
 export interface ContextIntegrityReport {
   preservedRequirements: string[];
   preservedDecisions: string[];
@@ -23,6 +34,9 @@ export interface ContextIntegrityReport {
   cacheKey: string;
 }
 
+/**
+ * Complete compiled prompt context returned by `compileAgentContext`.
+ */
 interface CompiledAgentContext {
   layer1Bootstrap: string;
   layer2Task: string;
@@ -31,6 +45,9 @@ interface CompiledAgentContext {
   integrityReport: ContextIntegrityReport;
 }
 
+/**
+ * L1 in-memory cache record tracking dependencies and LRU access timestamps.
+ */
 interface CacheEntry {
   compiled: CompiledAgentContext;
   dependsOnArtifacts: Set<string>;
@@ -39,11 +56,17 @@ interface CacheEntry {
   lastAccessedAt: number;
 }
 
+/**
+ * Process-wide context cache singleton preserved across Next.js hot reloads.
+ */
 const globalContextCache = global as unknown as {
   __autocoderContextCache?: Map<string, CacheEntry>;
   __autocoderPromptPrefixCache?: Map<string, string>;
 };
 
+/**
+ * Lazily creates the L1 context cache and wires VFS mutation listeners for targeted invalidation.
+ */
 function getCache(): Map<string, CacheEntry> {
   if (!globalContextCache.__autocoderContextCache) {
     globalContextCache.__autocoderContextCache = new Map();
@@ -151,20 +174,13 @@ export async function compileAgentContext(params: {
     requiredArtifacts = [];
   }
 
-  // Single batched DB read for upstream artifacts + parallel authoritative requirements & decisions
-  const [artifactMap, requirements, decisions] = await Promise.all([
+  // Single batched DB read for upstream artifacts + parallel authoritative requirements
+  const [artifactMap, requirements] = await Promise.all([
     readVirtualFilesBatch(conversationId, requiredArtifacts),
     prisma.requirementTraceItem
       .findMany({
         where: { conversationId },
         orderBy: { reqCode: 'asc' },
-      })
-      .catch(() => []),
-    prisma.collaborationIssue
-      .findMany({
-        where: { conversationId, status: { in: ['ACCEPTED', 'OPEN', 'CHALLENGED', 'REVISED'] } },
-        orderBy: { updatedAt: 'desc' },
-        take: 15,
       })
       .catch(() => []),
   ]);
@@ -179,7 +195,6 @@ export async function compileAgentContext(params: {
     })
     .join('|');
   const reqSig = requirements.map((r: any) => `${r.reqCode}@v${r.version || 1}:${r.status}`).join(',');
-  const decSig = decisions.map((d) => `${d.issueCode}:${d.status}`).join(',');
   const promptSig = crypto.createHash('md5').update(userPromptText || '').digest('hex').slice(0, 8);
   const customSig = customDirectives
     ? crypto.createHash('md5').update(customDirectives).digest('hex').slice(0, 8)
@@ -192,7 +207,6 @@ export async function compileAgentContext(params: {
     promptSig,
     artifactVersionSig || 'noart',
     reqSig || 'noreq',
-    decSig || 'nodec',
     customSig,
     CONTEXT_COMPILER_VERSION,
   ].join('::');
@@ -227,26 +241,11 @@ export async function compileAgentContext(params: {
     ['EXPLICIT', 'EXPLICIT_USER', 'DERIVED', 'NECESSARY_TECHNICAL'].includes(String(r.category).toUpperCase()) ||
     r.priority === 'CRITICAL'
   );
-  const acceptedDecisions = decisions.filter((d) => d.status === 'ACCEPTED' && d.decisionSummary);
-  const openIssues = decisions.filter((d) => d.status !== 'ACCEPTED');
-
   const taskParts: string[] = [];
   if (mandatoryReqs.length > 0) {
     taskParts.push(
       `=== AUTHORITATIVE REQUIREMENTS (MANDATORY) ===\n` +
         mandatoryReqs.map((r: any) => `- [${r.reqCode} v${r.version || 1} | ${r.category}] ${r.originalRequirement}`).join('\n')
-    );
-  }
-  if (acceptedDecisions.length > 0) {
-    taskParts.push(
-      `=== QUEEN APPROVED DECISIONS (AUTHORITATIVE) ===\n` +
-        acceptedDecisions.map((d) => `- [${d.issueCode}] ${d.decisionSummary} (Owner: ${d.responsibleOwner || 'Stage'})`).join('\n')
-    );
-  }
-  if (openIssues.length > 0) {
-    taskParts.push(
-      `=== RELEVANT OPEN/CHALLENGED ISSUES ===\n` +
-        openIssues.map((d) => `- [${d.issueCode} | ${d.status}] ${d.problem}`).join('\n')
     );
   }
 
@@ -283,8 +282,7 @@ export async function compileAgentContext(params: {
 
   // Budget enforcement: trim large prose ONLY from trailing artifact sections, NEVER dropping mandatory reqs/decisions
   if (layer2Task.length > cfg.taskContextBudgetChars && taskParts.length > 2) {
-    const preservedHeaderCount =
-      (mandatoryReqs.length > 0 ? 1 : 0) + (acceptedDecisions.length > 0 ? 1 : 0);
+    const preservedHeaderCount = mandatoryReqs.length > 0 ? 1 : 0;
     const preservedHead = taskParts.slice(0, preservedHeaderCount).join('\n\n');
     const remainingBudget = Math.max(2000, cfg.taskContextBudgetChars - preservedHead.length - 120);
     const tail = taskParts.slice(preservedHeaderCount).join('\n\n');
@@ -309,7 +307,7 @@ export async function compileAgentContext(params: {
     dependsOnArtifacts: requiredArtifacts,
     integrityReport: {
       preservedRequirements: mandatoryReqs.map((r: any) => r.reqCode),
-      preservedDecisions: acceptedDecisions.map((d) => d.issueCode),
+      preservedDecisions: [],
       removedDuplicates,
       excludedIrrelevantCount,
       truncatedSections,
@@ -366,6 +364,9 @@ function invalidateContextCacheForArtifact(conversationId: string, artifactPath:
   return evicted;
 }
 
+/**
+ * Evicts all cached compiled contexts, or only those belonging to `conversationId`.
+ */
 export function invalidateAllContextCache(conversationId?: string): number {
   const cache = getCache();
   if (!conversationId) {
@@ -394,7 +395,7 @@ registerProjectPurgeListener('legacy-context-engine', (conversationId) =>
  */
 export async function resolveExtendedContextOnDemand(params: {
   conversationId: string;
-  kind: 'DATABASE_SCHEMA' | 'ARTIFACT_SECTION' | 'FULL_ARTIFACT' | 'MEETING_HISTORY';
+  kind: 'DATABASE_SCHEMA' | 'ARTIFACT_SECTION' | 'FULL_ARTIFACT';
   artifactName?: string;
   sectionName?: string;
 }): Promise<{ content: string; truncated: boolean; source: string }> {
@@ -427,26 +428,6 @@ export async function resolveExtendedContextOnDemand(params: {
     const full = files.get(artifactName) || '';
     const sliced = full.slice(0, cfg.extendedContextLimitChars);
     return { content: sliced, truncated: full.length > sliced.length, source: artifactName };
-  }
-
-  if (kind === 'MEETING_HISTORY') {
-    const room = await prisma.meetingRoom.findFirst({
-      where: { conversationId },
-      orderBy: { createdAt: 'desc' },
-    });
-    if (!room) return { content: '', truncated: false, source: 'meetingRoom:none' };
-    const msgs = await prisma.meetingMessage.findMany({
-      where: { roomId: room.id },
-      orderBy: { createdAt: 'desc' },
-      take: 25,
-      select: { authorName: true, messageType: true, content: true, createdAt: true },
-    });
-    const text = msgs
-      .reverse()
-      .map((m) => `[${m.authorName} | ${m.messageType}]: ${m.content}`)
-      .join('\n')
-      .slice(0, cfg.extendedContextLimitChars);
-    return { content: text, truncated: false, source: `meetingRoom:${room.id}` };
   }
 
   return { content: '', truncated: false, source: 'unknown' };

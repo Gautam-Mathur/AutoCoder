@@ -1,6 +1,13 @@
+/**
+ * @fileoverview Prisma-backed executive memory ledger for Ruflo pipeline stages.
+ * Persists versioned stage outputs (`ACTIVE`, `INVALIDATED`, `SUPERSEDED`) and
+ * reconstructs the consolidated `MemoryState` snapshot consumed by the orchestrator.
+ */
+
 import { prisma } from '../../db';
 import crypto from 'crypto';
 
+/** Consolidated pipeline memory state reconstructed from `ExecutiveMemory` rows. */
 export interface MemoryState {
   originalPrompt?: string;
   // Specification Phase
@@ -28,12 +35,20 @@ export interface MemoryState {
   qualityGateOverride?: boolean; // Override flag for quality gate
 }
 
+/**
+ * Loads all executive memory records for a conversation and projects the latest
+ * active stage artifacts, per-file Coder outputs, content hashes, and invalidations.
+ *
+ * @param conversationId - Target conversation identifier.
+ * @returns Reconstructed `MemoryState` ordered by ascending sequence.
+ */
 export async function loadExecutiveMemory(conversationId: string): Promise<MemoryState> {
   const rows = await prisma.executiveMemory.findMany({
     where: { conversationId },
     orderBy: { sequence: 'asc' },
   });
 
+  /** Returns the most recent `ACTIVE` Markdown artifact for a given stage agent. */
   const latestActive = (agentName: string): string | null => {
     const matches = rows.filter(r => r.agentName === agentName && r.status === 'ACTIVE');
     if (!matches.length) return null;
@@ -46,6 +61,7 @@ export async function loadExecutiveMemory(conversationId: string): Promise<Memor
     coderMap[row.filePath!] = { content: row.contentMd };
   }
 
+  // Track every historical content hash per file alongside the currently active hash
   const hashes: Record<string, string> = {};
   const fileStateHistory: Record<string, string[]> = {};
   const allCoderRows = rows.filter(r => r.agentName === 'Coder' && r.filePath && r.contentHash);
@@ -62,6 +78,7 @@ export async function loadExecutiveMemory(conversationId: string): Promise<Memor
     rows.filter(r => r.status === 'INVALIDATED').map(r => r.agentName)
   );
 
+  /** Wraps raw Markdown content into the `{ content }` shape expected by downstream consumers. */
   const wrap = (md: string | null): any | null =>
     md ? { content: md } : null;
 
@@ -85,6 +102,13 @@ export async function loadExecutiveMemory(conversationId: string): Promise<Memor
   };
 }
 
+/**
+ * Appends a new `ACTIVE` executive memory record for an agent (or Coder file),
+ * superseding any prior `ACTIVE` or `INVALIDATED` rows for the same scope.
+ *
+ * @param params - Conversation, agent name, Markdown payload, optional file path, and telemetry.
+ * @returns Deterministic inference identifier (`<agentName>-<seq>-<hash6>`).
+ */
 export async function writeExecutiveMemoryRecord(params: {
   conversationId: string;
   agentName: string;
@@ -96,6 +120,7 @@ export async function writeExecutiveMemoryRecord(params: {
 }): Promise<string> {
   const contentHash = crypto.createHash('md5').update(params.contentMd).digest('hex');
 
+  // Coder records supersede per filePath so sibling generated files remain ACTIVE
   if (params.agentName === 'Coder' && params.filePath) {
     await prisma.executiveMemory.updateMany({
       where: {
@@ -124,6 +149,7 @@ export async function writeExecutiveMemoryRecord(params: {
   });
   const nextSeq = (lastRow?.sequence ?? 0) + 1;
 
+  // Build a deterministic per-agent sequence ID for lineage tracking
   const raw = `${params.conversationId}:${params.agentName}:${nextSeq}`;
   const shortHash = crypto.createHash('sha256').update(raw).digest('hex').slice(0, 6);
   const inferenceId = `${params.agentName}-${nextSeq}-${shortHash}`;
@@ -147,6 +173,13 @@ export async function writeExecutiveMemoryRecord(params: {
   return inferenceId;
 }
 
+/**
+ * Updates currently `ACTIVE` memory rows for an agent to `INVALIDATED` or `ACTIVE`.
+ *
+ * @param conversationId - Target conversation identifier.
+ * @param agentName - Pipeline agent whose active records are updated.
+ * @param status - Target lifecycle status (`INVALIDATED` or `ACTIVE`).
+ */
 export async function updateExecutiveMemoryStatus(
   conversationId: string,
   agentName: string,

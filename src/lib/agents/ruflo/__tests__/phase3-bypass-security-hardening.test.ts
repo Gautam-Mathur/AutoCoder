@@ -1,3 +1,8 @@
+/**
+ * @fileoverview Security and data-integrity regression tests for Phase 3 bypass closures (Vectors 1-5).
+ * Verifies buffered draft staging without premature VFS commits, execution context authority gates,
+ * fail-closed registry tool wiring, zero-spawn preview flushing, and self-healer/blueprint preflight guards.
+ */
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'fs';
@@ -11,17 +16,12 @@ import { clearStagingDraft, readStagingDraft, writeStagingDraft } from '../draft
 import { loadExecutiveMemory, StageLedger } from '../memory';
 import { deleteConversationMemoryDir } from '../memory-storage';
 import { launchVSCodePreview, previewProcesses } from '../pipeline-preview';
-import {
-  getOrCreateMeetingRoom,
-  getRelevantMeetingContext,
-  postMeetingMessage,
-  proposeDecisionRecord,
-} from '../meeting-room/room-service';
 import { allowedTools as reviewerAllowedTools } from '../registry/Reviewer';
 import { allowedTools as securityAllowedTools } from '../registry/Security';
 import { allowedTools as testerAllowedTools } from '../registry/Tester';
 import { readVirtualFile, writeVirtualFile } from '../vfs';
 
+// Suite verifying five security hardening vectors across staging, context, registry, preview, and healing
 describe('Phase 3 Bypass Closure & Data-Integrity Regression Suite (Vectors 1–5)', () => {
   const prefix = `phase3-sec-${Date.now()}`;
   const convId1 = `${prefix}-v1`;
@@ -51,7 +51,9 @@ describe('Phase 3 Bypass Closure & Data-Integrity Regression Suite (Vectors 1–
     }
   });
 
+  // Vector 1: Ensures unaccepted stage outputs remain in SSD staging without mutating VFS or ledger
   describe('Vector 1: Out-of-Band Draft Staging & Buffered VFS Persistence', () => {
+    // Verifies staging CRUD operations stay isolated from Prisma VirtualFile
     it('writes/reads/clears staging drafts on SSD without polluting VirtualFile and auto-cleans on memory delete', async () => {
       await writeStagingDraft({
         conversationId: convId1,
@@ -75,6 +77,7 @@ describe('Phase 3 Bypass Closure & Data-Integrity Regression Suite (Vectors 1–
       assert.strictEqual(cleared, null);
     });
 
+    // Verifies bufferVfsWrites=true defers VFS, AgentOutput, and StageLedger commits until acceptance
     it('runAgent with bufferVfsWrites=true skips VFS, AgentOutput, and StageLedger commits until acceptance', async () => {
       const savedMock = process.env.MOCK_INFERENCE;
       delete process.env.MOCK_INFERENCE;
@@ -151,56 +154,9 @@ describe('Phase 3 Bypass Closure & Data-Integrity Regression Suite (Vectors 1–
     });
   });
 
-  describe('Vector 2: Post-Gate Meeting Room Context Filtering & Authority Check #13', () => {
-    it('EXECUTION mode excludes uncommitted proposals, raw messages, and non-concluded deliberations', async () => {
-      const room = await getOrCreateMeetingRoom({
-        conversationId: convId2,
-        title: 'Test Room',
-        objective: 'Verify execution mode isolation',
-      });
-      await postMeetingMessage({
-        roomId: room.id,
-        authorName: 'Architect',
-        authorType: 'AGENT',
-        content: 'Unvetted brainstorming chat message about using eval().',
-        messageType: 'DISCUSSION',
-      });
-      await proposeDecisionRecord({
-        roomId: room.id,
-        proposedBy: 'Planner',
-        title: 'Proposed Advisory Idea',
-        context: 'Evaluating libraries',
-        problem: 'Need helper utility',
-        decision: 'Use unvetted library XYZ',
-        status: 'PROPOSED',
-      });
-      await proposeDecisionRecord({
-        roomId: room.id,
-        proposedBy: 'Queen',
-        title: 'Committed Auth Standard',
-        context: 'API boundary protection',
-        problem: 'Unvalidated request payloads',
-        decision: 'Enforce strict Zod validation on all routes',
-        status: 'COMMITTED',
-      });
-
-      const execCtx = await getRelevantMeetingContext({
-        conversationId: convId2,
-        mode: 'EXECUTION',
-      });
-      assert.ok(execCtx.includes('Committed Auth Standard'));
-      assert.strictEqual(execCtx.includes('Proposed Advisory Idea'), false);
-      assert.strictEqual(execCtx.includes('Relevant Recent Discussion:'), false);
-      assert.strictEqual(execCtx.includes('Unvetted brainstorming chat message'), false);
-
-      const collabCtx = await getRelevantMeetingContext({
-        conversationId: convId2,
-        mode: 'COLLABORATION',
-      });
-      assert.ok(collabCtx.includes('Proposed Advisory Idea'));
-      assert.ok(collabCtx.includes('Relevant Recent Discussion:'));
-    });
-
+  // Vector 2: Ensures EXECUTION mode rejects advisory or unverified discussion leaks
+  describe('Vector 2: Context Authority Boundary Check #13', () => {
+    // Verifies evaluateContextIntegrity blocks ADVISORY DISCUSSION ONLY and raw discussion blocks
     it('evaluateContextIntegrity Check #13 blocks advisory proposals and raw discussion in EXECUTION mode', () => {
       const baseInput = {
         conversationId: convId2,
@@ -216,7 +172,6 @@ describe('Phase 3 Bypass Closure & Data-Integrity Regression Suite (Vectors 1–
         mandatoryReqCodes: [],
         requiredArtifactNames: [],
         expectedArtifactHashes: {},
-        committedDecisionTitles: [],
         cacheHit: false,
       };
 
@@ -234,7 +189,9 @@ describe('Phase 3 Bypass Closure & Data-Integrity Regression Suite (Vectors 1–
     });
   });
 
+  // Vector 3: Ensures Tester/Security/Reviewer tool registries cannot be bypassed by overrides
   describe('Vector 3: Fail-Closed Registry Tool Wiring', () => {
+    // Verifies AGENT_DEFS tool lists match registry modules and resolveStageTools rejects forbidden tools
     it('wires Tester, Security, and Reviewer tools directly to *.allowedTools and rejects forbidden overrides', () => {
       assert.deepStrictEqual(AGENT_DEFS.Tester.tools, testerAllowedTools);
       assert.deepStrictEqual(AGENT_DEFS.Security.tools, securityAllowedTools);
@@ -252,7 +209,9 @@ describe('Phase 3 Bypass Closure & Data-Integrity Regression Suite (Vectors 1–
     });
   });
 
+  // Vector 4: Ensures preview launch only flushes VFS to disk and never spawns child processes
   describe('Vector 4: Safe Workspace Preview Flush (Zero Child Spawning)', () => {
+    // Verifies launchVSCodePreview writes index.html to disk without populating previewProcesses
     it('flushes workspace to disk and emits sandboxed preview guidance without spawning OS child processes', async () => {
       await prisma.virtualFile.create({
         data: {
@@ -279,7 +238,9 @@ describe('Phase 3 Bypass Closure & Data-Integrity Regression Suite (Vectors 1–
     });
   });
 
+  // Vector 5: Ensures self-healer and runAgent fail closed on unauthorized blueprint/file requests
   describe('Vector 5: Self-Healer Guardrails & Fail-Closed Blueprint Preflight', () => {
+    // Verifies UNAUTHORIZED_BLUEPRINT_FILE retries Blueprinter directly instead of escalating to Architect
     it('retries Blueprinter directly on UNAUTHORIZED_BLUEPRINT_FILE and never invokes Architect', async () => {
       const stages: string[] = [];
       let attempts = 0;
@@ -306,6 +267,7 @@ describe('Phase 3 Bypass Closure & Data-Integrity Regression Suite (Vectors 1–
       assert.deepStrictEqual(res, { content: 'clean-blueprint' });
     });
 
+    // Verifies ARCHITECTURE_REVISION_REQUIRED aborts immediately when upstream revision is disabled
     it('re-throws ARCHITECTURE_REVISION_REQUIRED immediately when allowUpstreamArchitectureRevision=false', async () => {
       const stages: string[] = [];
 
@@ -329,6 +291,7 @@ describe('Phase 3 Bypass Closure & Data-Integrity Regression Suite (Vectors 1–
       assert.deepStrictEqual(stages, ['Blueprinter']);
     });
 
+    // Verifies runAgent rejects target implementation files absent from blueprint.md
     it('runAgent fails closed when an implementation file is absent from blueprint.md', async () => {
       const run = await prisma.pipelineRun.create({
         data: { conversationId: convId5, state: 'RUNNING', currentStage: 'Coder', attempt: 1 },

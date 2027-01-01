@@ -1,7 +1,34 @@
+/**
+ * @fileoverview Requirement Traceability Matrix extractor and persistence helper.
+ *
+ * Parses explicit user requirements from the prompt and non-duplicative technical items
+ * from `plan.md` / `requirements.md`, assigning ownership and priority while guarding
+ * against requirement invention (such as fabricating authentication when not requested).
+ */
 import { prisma } from '../../../db';
-import { computeTextSimilarity } from './room-service';
-import type { RequirementCategory } from './types';
-import { safeJsonParse } from './solution-mandates';
+
+/**
+ * Provenance classification for a tracked requirement item.
+ */
+export type RequirementCategory =
+  | 'EXPLICIT_USER'
+  | 'DERIVED'
+  | 'NECESSARY_TECHNICAL'
+  | 'ASSUMPTION';
+
+/**
+ * Computes Jaccard token similarity (range `[0, 1]`) over alphanumeric tokens of length >= 2
+ * to deduplicate near-identical clauses across prompt and specification documents.
+ */
+function computeTextSimilarity(a: string, b: string): number {
+  const tokA = new Set(String(a || '').toLowerCase().split(/\W+/).filter((t) => t.length >= 2));
+  const tokB = new Set(String(b || '').toLowerCase().split(/\W+/).filter((t) => t.length >= 2));
+  if (tokA.size === 0 || tokB.size === 0) return 0;
+  let inter = 0;
+  for (const t of tokA) if (tokB.has(t)) inter++;
+  const union = tokA.size + tokB.size - inter;
+  return union > 0 ? inter / union : 0;
+}
 
 /**
  * Section 4 & 4.1: Builds Queen's Requirement Traceability Matrix from the original user prompt.
@@ -34,6 +61,7 @@ export async function extractRequirementTraceabilityMatrix(params: {
   for (const clause of rawSentences) {
     const lower = clause.toLowerCase();
     const isPriorityCrit = /\b(?:must|required|critical|persist|security|auth|database|drag)\b/i.test(lower);
+    // Infer primary responsible stage from domain keywords (later checks override earlier defaults).
     let owner = 'Architect';
     if (/\b(?:ui|layout|drag|drop|card|column|theme|responsive|view)\b/i.test(lower)) owner = 'Designer';
     if (/\b(?:database|sql|prisma|persist|api|endpoint|server|ordering|order|position)\b/i.test(lower)) owner = 'System';
@@ -64,6 +92,7 @@ export async function extractRequirementTraceabilityMatrix(params: {
     if (/\b(?:auth|authentication|login|sign\s*in|jwt|user\s+account)\b/i.test(line) && !userAskedAuth) {
       continue;
     }
+    // Skip near-duplicates (Jaccard >= 0.72) and cap matrix size at 12 items to keep traceability focused.
     if (
       candidateClauses.some((c) => computeTextSimilarity(c.text, line) >= 0.72) ||
       candidateClauses.length >= 12
@@ -107,84 +136,4 @@ export async function extractRequirementTraceabilityMatrix(params: {
   }
 
   return createdOrUpdated;
-}
-
-/**
- * Section 4.2: Queen evaluates whether an artifact or solution actually fulfils mandatory user requirements.
- */
-export async function verifyQueenRequirementCompliance(params: {
-  conversationId: string;
-  deliverableContent: string;
-  artifactName?: string;
-}) {
-  const { conversationId, deliverableContent, artifactName } = params;
-  const reqs = await prisma.requirementTraceItem.findMany({
-    where: { conversationId },
-    orderBy: { reqCode: 'asc' },
-  });
-
-  const lowerContent = (deliverableContent || '').toLowerCase();
-  const missingReqCodes: string[] = [];
-  const satisfiedReqCodes: string[] = [];
-
-  for (const r of reqs) {
-    if (r.category !== 'EXPLICIT_USER' && r.priority !== 'CRITICAL') continue;
-
-    // Key domain signal check: ensure key technical requirement terms aren't omitted or negated
-    const tokens = r.originalRequirement
-      .toLowerCase()
-      .replace(/[^a-z0-9\s]/g, ' ')
-      .split(/\s+/)
-      .filter((w) => w.length >= 4 && !['with', 'that', 'this', 'from', 'build', 'after', 'must', 'have'].includes(w));
-
-    const hitCount = tokens.filter((t) => lowerContent.includes(t)).length;
-    const minNeeded = Math.max(1, Math.ceil(tokens.length * 0.35));
-
-    // Special strict check: persistence / ordering must not rely solely on client-only state without server contract
-    const asksPersistOrder =
-      /\b(?:persist|persistence|database|server)\b/i.test(r.originalRequirement) &&
-      /\b(?:order|ordering|position|drag)\b/i.test(r.originalRequirement);
-    const hasServerPersistenceSignal =
-      /\b(?:position|sortorder|order_index|database|prisma|sql|api|route\.ts|backend|transaction|server)\b/i.test(
-        lowerContent
-      );
-
-    // Special strict check: explicit auth must not declare Authentication: None
-    const asksAuth = /\b(?:auth|authentication|jwt|login)\b/i.test(r.originalRequirement);
-    const declaresNoneAuth = /authentication\*{0,2}\s*:\s*none\b/i.test(lowerContent);
-
-    if (hitCount < minNeeded || (asksPersistOrder && !hasServerPersistenceSignal) || (asksAuth && declaresNoneAuth)) {
-      missingReqCodes.push(r.reqCode);
-      await prisma.requirementTraceItem.update({
-        where: { id: r.id },
-        data: {
-          status: 'FAILED',
-          complianceNotes: `Mandatory requirement ${r.reqCode} not demonstrably fulfilled in ${artifactName || 'deliverable'}.`,
-        },
-      });
-    } else {
-      satisfiedReqCodes.push(r.reqCode);
-      if (artifactName) {
-        const prevArtifacts = safeJsonParse<string[]>(r.relatedArtifactsJson, []);
-        if (!prevArtifacts.includes(artifactName)) prevArtifacts.push(artifactName);
-        await prisma.requirementTraceItem.update({
-          where: { id: r.id },
-          data: {
-            relatedArtifactsJson: JSON.stringify(prevArtifacts),
-            ...(r.status === 'NOT_ANALYSED' ? { status: 'UNDER_DISCUSSION' } : {}),
-          },
-        });
-      }
-    }
-  }
-
-  const compliant = missingReqCodes.length === 0;
-  return {
-    compliant,
-    missingReqCodes,
-    satisfiedReqCodes,
-    complianceSummary: compliant
-      ? `All ${satisfiedReqCodes.length} mandatory explicit requirement(s) addressed.`
-      : `Compliance FAIL: Missing/contradicted requirement(s): ${missingReqCodes.join(', ')}.`,
-  };
 }

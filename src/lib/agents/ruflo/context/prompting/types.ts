@@ -1,24 +1,32 @@
-export type RaidPromptMode = 'EXECUTION' | 'COLLABORATION';
+/**
+ * @file Type definitions for the RAID+ prompt composition framework.
+ * Defines execution modes, model autonomy tiers, provenance authority tiers,
+ * and input/output contracts for `composeRaidPrompt`.
+ */
+/** Supported execution mode for RAID+ prompt composition. */
+export type RaidPromptMode = 'EXECUTION';
 
+/** Model capability/scaffolding tier controlling core mode guideline phrasing. */
 export type AutonomyTier =
   | 'scaffolded_7b'
   | 'balanced_14b'
   | 'autonomous_30b'
   | 'deterministic';
 
+/** Authority rank assigned to contextual sections injected into `userPrompt`. */
 export type ProvenanceTier =
   | 'USER_REQUIREMENT'
   | 'WORKSPACE_EVIDENCE'
-  | 'COMMITTED_DECISION'
-  | 'AGENT_ASSUMPTION'
-  | 'UNRESOLVED_DISCUSSION';
+  | 'AGENT_ASSUMPTION';
 
+/** Labeled data block annotated with its {@link ProvenanceTier}. */
 export interface ProvenanceTaggedSection {
   label: string;
   tier: ProvenanceTier;
   content: string;
 }
 
+/** Input parameters accepted by {@link composeRaidPrompt}. */
 export interface RaidPromptInput {
   agentName: string;
   mode: RaidPromptMode;
@@ -45,6 +53,7 @@ export interface RaidPromptInput {
   provenanceSections?: readonly ProvenanceTaggedSection[];
 }
 
+/** Output bundle returned by {@link composeRaidPrompt} with version and prefix hash metadata. */
 export interface ComposedRaidPrompt {
   systemPrompt: string;
   userPrompt: string;

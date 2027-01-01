@@ -1,3 +1,10 @@
+/**
+ * @fileoverview Repair plan normalization, extraction, validation, and trajectory analysis.
+ * Converts Tester reports into `NormalizedFailure` records, parses Debugger output into
+ * `RepairPlan` objects, validates target authorization against `AuthorizedFileSet`, and
+ * detects oscillation or diminishing returns across repair cycles.
+ */
+
 import { createHash } from 'crypto';
 import type { VerificationFailure } from './verification-types';
 import {
@@ -25,6 +32,7 @@ export function normalizeFailures(
   if (Array.isArray(testerOutput)) {
     for (let idx = 0; idx < testerOutput.length; idx++) {
       const f = testerOutput[idx];
+      // Treat synthetic bucket names (imports, project, tester) as workspace-wide rather than file paths
       const normFile = f.file && f.file !== 'imports' && f.file !== 'project' && f.file !== 'tester'
         ? normalizeProjectPath(f.file)
         : '';
@@ -45,6 +53,7 @@ export function normalizeFailures(
     let failIdx = 1;
     let currentFailure: NormalizedFailure | null = null;
 
+    // Parse only items inside the Markdown "### Failures" section
     for (const rawLine of lines) {
       const line = rawLine.trim();
       if (line.startsWith('### Failures')) {
@@ -90,6 +99,7 @@ export function normalizeFailures(
           }
         }
       } else if (line && currentFailure) {
+        // Append multi-line continuation details onto the active failure item
         currentFailure.message = currentFailure.message
           ? `${currentFailure.message}\n${line}`
           : line;
@@ -322,11 +332,17 @@ export function extractRepairPlanFromDebuggerOutput(
   };
 }
 
+/**
+ * Builds a canonical deduplication signature from a failure's file, code, and whitespace-normalized message prefix.
+ */
 function createNormalizedFailureSignature(failure: VerificationFailure): string {
   const normMsg = failure.message.replace(/\s+/g, ' ').trim().slice(0, 200);
   return `${failure.file}:${failure.code || 'NO_CODE'}:${normMsg}`;
 }
 
+/**
+ * Hashes the sorted unique failure signatures for a repair cycle to support trajectory analysis.
+ */
 export function computeDiagnosticFingerprint(
   cycle: number,
   failures: VerificationFailure[]

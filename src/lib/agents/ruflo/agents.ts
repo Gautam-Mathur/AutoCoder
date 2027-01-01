@@ -1,3 +1,8 @@
+/**
+ * @file Central registry of Ruflo pipeline agent definitions and stage tool policies.
+ * Combines each stage module's base prompt/config with role metadata, autonomy tier,
+ * model tier routing hints, and read-only / deterministic tool enforcement.
+ */
 import * as Queen from './registry/Queen';
 import * as Planner from './registry/Planner';
 import * as Architect from './registry/Architect';
@@ -11,8 +16,14 @@ import * as Security from './registry/Security';
 import * as Reviewer from './registry/Reviewer';
 import type { AutonomyTier } from './context/prompting/types';
 
+/**
+ * Target Ollama parameter tier assigned to an agent stage (`null` for deterministic stages).
+ */
 export type ModelTier = '7B' | '14B' | '30B' | null;
 
+/**
+ * Complete runtime definition for a registered Ruflo pipeline agent.
+ */
 export interface AgentDef {
   name: string;
   role: string;
@@ -27,6 +38,10 @@ export interface AgentDef {
   modelTier?: ModelTier;
 }
 
+/**
+ * Tool names that mutate workspace files or execute package/build/test commands;
+ * forbidden on stages marked `readOnly`.
+ */
 const MUTATING_OR_EXEC_TOOLS = new Set([
   'write_file',
   'apply_diff',
@@ -36,6 +51,15 @@ const MUTATING_OR_EXEC_TOOLS = new Set([
   'run_tests',
 ]);
 
+/**
+ * Validates and clones a stage's declared tool allowlist against registry safety policies.
+ *
+ * @param stageName - Human-readable stage identifier for error diagnostics.
+ * @param declared - Tool names declared by the stage module.
+ * @param opts - Stage capability constraints (`deterministic` disallows all tools; `readOnly` blocks mutating/exec tools).
+ * @returns Defensive copy of the validated tool allowlist.
+ * @throws Error if a deterministic or read-only stage declares prohibited tools.
+ */
 export function resolveStageTools(
   stageName: string,
   declared: readonly string[] = [],
@@ -58,13 +82,16 @@ export function resolveStageTools(
   return cloned;
 }
 
+/**
+ * Canonical map of all Ruflo pipeline stage definitions keyed by stage name.
+ */
 export const AGENT_DEFS: Record<string, AgentDef> = {
   Queen: {
     ...Queen,
     role: 'Technical Program Lead',
     specialization: 'Scope definition, constraints, risk assessment, and objective alignment',
     autonomyTier: 'scaffolded_7b',
-    roleBoundaries: ['Owns plan.md', 'Moderates Meeting Room disputes', 'Does NOT design schemas or write code'],
+    roleBoundaries: ['Owns plan.md', 'Maintains canonical project scope and constraints', 'Does NOT design schemas or write code'],
     tools: resolveStageTools('Queen', (Queen as { allowedTools?: string[] }).allowedTools, { readOnly: true }),
     modelTier: '7B',
   },

@@ -1,9 +1,24 @@
+/**
+ * @module registry/Security
+ * Agent definition for the Security stage, responsible for conducting a
+ * read-only security audit paired with deterministic security-gate findings
+ * to produce `security_report.md`.
+ */
+
+/** Canonical stage/agent name identifier. */
 export const name = "Security";
+
+/** Low sampling temperature for deterministic vulnerability reporting and scoring. */
 export const temperature = 0.2;
+
+/** Maximum output token budget for `security_report.md` generation. */
 export const maxTokens = 8192;
+
+/** Empty tool allowlist; Security operates read-only over injected workspace and gate findings. */
 export const allowedTools: string[] = [];
 
 // RAID+ Stage Charter (7B Scaffold): Evidence-only read-only security audit paired with deterministic security-gate findings.
+/** System prompt defining the Security agent's audit discipline and `security_report.md` scaffold. */
 export const systemPrompt = `You are the Security Agent conducting a read-only security audit of the workspace source files.
 
 Audit Discipline:
