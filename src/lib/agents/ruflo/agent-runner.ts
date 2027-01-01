@@ -14,6 +14,7 @@ import {
 import { createAgentStreamChunkHandler } from './agent-stream-buffer';
 import { emitRaidPromptTelemetry, persistAgentRunOutcome } from './agent-telemetry';
 import { AGENT_DEFS } from './agents';
+import { buildAgentAction } from './context/prompting/actions';
 import { sanitizeCoderOutputForFile, sanitizeStageOutput } from './code-sanitizer';
 import {
   buildArtifactContext,
@@ -240,6 +241,7 @@ export async function runAgent(
         agentName,
         mode: 'EXECUTION',
         role: agentDef.role,
+        identity: agentDef.identity,
         specialization: agentDef.specialization,
         roleBoundaries: agentDef.roleBoundaries,
         autonomyTier: agentDef.autonomyTier,
@@ -247,9 +249,13 @@ export async function runAgent(
         staticConstraints: agentName === 'Coder' ? undefined : constraintsBlock,
         toolsSignature: permittedTools.map((t) => t.name).join(','),
         staticToolsGuidance,
-        action: canonicalTargetFile
-          ? `Execute ${agentName} stage for "${canonicalTargetFile}".`
-          : `Execute ${agentName} stage.`,
+        action: buildAgentAction({
+          agentName,
+          mode: 'EXECUTION',
+          targetFile: canonicalTargetFile,
+          attempt,
+          isRepairMode: Boolean(validationError),
+        }),
         taskGuidelines: selectTaskGuidelines({
           agentName,
           mode: 'EXECUTION',
@@ -326,6 +332,11 @@ export async function runAgent(
     );
     if (ssdMatch?.[1]) {
       userContent = `${userContent}\n\n${ssdMatch[1]}`;
+    }
+    // Coder must receive the same dynamic Action + Task Guidelines block as other LLM agents.
+    // Keep it in userPrompt so target/retry changes do not invalidate the static system prefix.
+    if (raidPrompt?.userPrompt) {
+      userContent = `${raidPrompt.userPrompt}\n\n${userContent}`;
     }
   } else {
     const { budget: earlyBudget } = calculateTokenBudget(agentName, ledger);

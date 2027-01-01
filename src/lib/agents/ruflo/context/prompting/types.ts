@@ -31,6 +31,8 @@ export interface RaidPromptInput {
   agentName: string;
   mode: RaidPromptMode;
   role: string;
+  /** Stable professional identity and decision perspective; never invocation-specific. */
+  identity: string;
   specialization: string;
   roleBoundaries?: readonly string[];
   autonomyTier?: AutonomyTier;

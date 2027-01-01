@@ -10,5 +10,6 @@ export * from './prompt-prefix-cache';
 export * from './prompting/types';
 export * from './prompting/guardrails';
 export * from './prompting/guidelines';
+export * from './prompting/actions';
 export * from './prompting/composer';
 export * from '../continuity/agent-continuity';

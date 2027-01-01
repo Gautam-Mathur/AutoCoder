@@ -15,10 +15,12 @@ describe('RAID+ Composer Architecture', () => {
     const result = composeRaidPrompt({
       agentName: 'Coder',
       mode: 'EXECUTION',
-      role: 'Full-Stack Implementation Engineer',
+      role: 'Senior Software Implementation Engineer',
+      identity: 'Implements one authorized file against verified contracts.',
       specialization: 'Source code synthesis',
       roleBoundaries: ['Implements workspace files'],
       autonomyTier: 'autonomous_30b',
+      baseSystemPrompt: 'Return complete source code for the active target file.',
       action: 'Implement src/utils/math.js',
       taskGuidelines: selectTaskGuidelines({
         agentName: 'Coder',
@@ -32,7 +34,9 @@ describe('RAID+ Composer Architecture', () => {
       ],
     });
 
-    assert.ok(result.systemPrompt.includes('[R — ROLE]\nYou are Coder'));
+    assert.ok(result.systemPrompt.includes('[R — ROLE]\nAgent: Coder'));
+    assert.ok(result.systemPrompt.includes('Identity & Decision Perspective: Implements one authorized file'));
+    assert.ok(result.systemPrompt.includes('[I — STAGE CONTRACT]'));
     assert.ok(result.systemPrompt.includes('[I — MANDATORY GUARDRAILS]'));
     assert.ok(result.systemPrompt.includes('[I — CORE MODE GUIDELINES (EXECUTION)]'));
     assert.strictEqual(result.systemPrompt.includes('src/utils/math.js'), false);

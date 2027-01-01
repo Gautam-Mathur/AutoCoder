@@ -43,7 +43,7 @@ import {
   evaluateContextIntegrity,
   type ContextIntegrityReport,
 } from './context-integrity-gate';
-import { formatProvenanceTag } from './prompting/composer';
+import { buildRaidRoleHeader, buildRaidStageContract, formatProvenanceTag } from './prompting/composer';
 
 /**
  * Input configuration for assembling an agent's execution context via {@link buildAgentContext}.
@@ -177,7 +177,18 @@ export async function buildAgentContext(
   const systemContext = getPrecompiledSystemPrompt({
     agentName,
     mode,
-    basePrompt: def.systemPrompt,
+    basePrompt: [
+      buildRaidRoleHeader({
+        agentName,
+        role: def.role,
+        identity: def.identity,
+        specialization: def.specialization,
+        roleBoundaries: def.roleBoundaries,
+      }),
+      buildRaidStageContract(def.systemPrompt),
+    ]
+      .filter(Boolean)
+      .join('\n\n'),
     constraintsBlock: 'Output strictly matches required stage contract schema.',
     toolsSignature: def.tools.join(','),
   });
