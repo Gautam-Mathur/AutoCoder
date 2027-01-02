@@ -316,16 +316,7 @@ export async function coordinateRepair(params: CoordinateRepairParams): Promise<
       testerResult.content || '',
     ].filter(Boolean).join('\n\n');
 
-    const debugResult = await executeStageFn('Debugger', debugContext);
-    const debugAccepted =
-      debugResult &&
-      (debugResult.status === 'ACCEPTED' || debugResult.stageExecution?.state === 'ACCEPTED');
-
-    if (!debugAccepted) {
-      throw new Error(`Debugger repair planning failed on cycle ${cycle}.`);
-    }
-
-    // 4. Load authorized file set (fail closed on loader failure)
+    // 3. Load and narrow authorized repair mutation paths BEFORE invoking Debugger (pre-authorization boundary)
     let authorized: AuthorizedFileSet;
     try {
       if (params.authorizedFileSet) {
@@ -344,6 +335,35 @@ export async function coordinateRepair(params: CoordinateRepairParams): Promise<
       throw new Error(
         `Repair coordinator authorization loader failed on cycle ${cycle}: ${authErr?.message || authErr}`
       );
+    }
+
+    const coderAuthorizedPool =
+      authorized.coderAuthorizedFiles && authorized.coderAuthorizedFiles.length > 0
+        ? authorized.coderAuthorizedFiles
+        : authorized.authorizedFiles;
+    const coderPoolLowerMap = new Map(
+      coderAuthorizedPool.map((p) => [normalizeProjectPath(p).toLowerCase(), normalizeProjectPath(p)])
+    );
+    const affectedAllowedPaths = Array.from(
+      new Set(
+        normalizedFailures
+          .flatMap((f) => f.affectedFiles)
+          .map((af) => coderPoolLowerMap.get(normalizeProjectPath(af).toLowerCase()))
+          .filter((p): p is string => Boolean(p))
+      )
+    );
+    const preAuthorizedDebugPaths =
+      affectedAllowedPaths.length > 0 ? affectedAllowedPaths : coderAuthorizedPool;
+
+    const debugResult = await executeStageFn('Debugger', debugContext, undefined, {
+      allowedMutationPaths: preAuthorizedDebugPaths,
+    });
+    const debugAccepted =
+      debugResult &&
+      (debugResult.status === 'ACCEPTED' || debugResult.stageExecution?.state === 'ACCEPTED');
+
+    if (!debugAccepted) {
+      throw new Error(`Debugger repair planning failed on cycle ${cycle}.`);
     }
 
     // 5. Extract canonical repair plan from Debugger output and validate against active revision & authorized files
@@ -521,7 +541,12 @@ export async function coordinateRepair(params: CoordinateRepairParams): Promise<
 export async function verifyAndRepairWorkspace(
   conversationId: string,
   pipelineRunId: string,
-  executeStageFn: (stageName: string, customInput?: string, targetFile?: string) => Promise<any>,
+  executeStageFn: (
+    stageName: string,
+    customInput?: string,
+    targetFile?: string,
+    runtimeOverrides?: { allowedMutationPaths?: string[] }
+  ) => Promise<any>,
   emit: (evt: any) => void,
   options?: {
     authorizedFileSet?: any;

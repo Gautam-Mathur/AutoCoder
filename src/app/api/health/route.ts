@@ -56,27 +56,40 @@ export async function GET(request?: NextRequest) {
     timeoutMs: 3000,
   });
 
-  // Calculate real latency stats from AgentOutput table
+  // Calculate real latency stats from ExecutionHistory telemetry logs
   const modelStats: Record<string, { ttft: string; tps: string; avgDurationMs: number; runs: number }> = {};
 
   try {
-    const outputs = await prisma.agentOutput.findMany({
+    const richLogs = await prisma.executionHistory.findMany({
       where: {
-        executionTime: { gt: 0 }, // Only real runs
+        logs: { contains: '"telemetryType":"rich_step_log"' },
       },
+      orderBy: { createdAt: 'desc' },
+      take: 300,
     });
 
     // Group by model
     const groups: Record<string, { totalTime: number; totalTokens: number; count: number }> = {};
-    outputs.forEach((o: { model?: string | null; executionTime: number; tokenUsage: number }) => {
-      // Normalize model name (e.g. remove "ollama/" prefix if any)
-      const modelName = (o.model || 'unknown').replace('ollama/', '');
-      if (!groups[modelName]) {
-        groups[modelName] = { totalTime: 0, totalTokens: 0, count: 0 };
+    richLogs.forEach((h: { logs: string }) => {
+      try {
+        const parsed = JSON.parse(h.logs);
+        const duration = Number(parsed?.orchestration?.durationMs || 0);
+        if (duration <= 0) return;
+        const modelName = String(parsed?.orchestration?.model || parsed?.model || 'unknown').replace('ollama/', '');
+        const chars =
+          Number(parsed?.inflow?.systemInstructions?.length || 0) +
+          Number(parsed?.inflow?.userContent?.length || 0) +
+          Number(parsed?.outflow?.content?.length ?? parsed?.thought?.length ?? 0);
+        const estTokens = Math.max(1, Math.round(chars / 4));
+        if (!groups[modelName]) {
+          groups[modelName] = { totalTime: 0, totalTokens: 0, count: 0 };
+        }
+        groups[modelName].totalTime += duration;
+        groups[modelName].totalTokens += estTokens;
+        groups[modelName].count++;
+      } catch {
+        // Ignore unparseable log rows
       }
-      groups[modelName].totalTime += o.executionTime;
-      groups[modelName].totalTokens += o.tokenUsage;
-      groups[modelName].count++;
     });
 
     // Derive average duration, tokens/sec, and bounded TTFT estimate per model.

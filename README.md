@@ -2,7 +2,7 @@
 
 Multi-agent software engineering platform built on Next.js, React, Prisma (SQLite), and local/cloud LLM routing (Ollama by default, with OpenAI and Anthropic support).
 
-AutoCoder runs an 11-stage contract-enforced pipeline that takes a natural-language prompt through planning, architecture, API/DB design, UI specification, file blueprinting, source code implementation, automated verification, debugging, security auditing, and final review—while streaming live progress into an interactive workspace, meeting room, and code flowchart.
+AutoCoder runs an 11-stage contract-enforced pipeline that takes a natural-language prompt through planning, architecture, API/DB design, UI specification, file blueprinting, source code implementation, automated verification, debugging, security auditing, and final review—while streaming live progress into an interactive workspace and code flowchart.
 
 ---
 
@@ -27,19 +27,14 @@ Stages execute in canonical order defined in [`src/lib/agents/ruflo/contracts/`]
 
 ### Key Capabilities
 - **Memory-Aware Tier Routing & Model Residency** ([`inference.ts`](./src/lib/agents/inference.ts), [`model-router.ts`](./src/lib/agents/ruflo/runtime/model-router.ts), [`model-runtime.ts`](./src/lib/agents/ruflo/runtime/model-runtime.ts)):
-  - Enforces a `7B` minimum floor for tier-routed collaboration turns (`Meeting Room`, `Draft Review`, `CDC`), reserving `OLLAMA_COLLAB_MODEL` strictly for explicit overrides.
+  - Coordinates model loading, unloading, pulls, and inference through a shared lifecycle lease (`withModelLifecycleLease` / `prepareModelForStage`).
   - Tracks live Ollama `/api/ps` residency and host RAM/swap (`AUTOCODER_MAX_RAM_MB`, `AUTOCODER_MAX_CORESIDENT_MODELS`, `AUTOCODER_MEM_PRESSURE_RATIO`) with best-effort pre-eviction before loading larger models.
-- **Grounded Draft Review & Pass-2 Regression Lock** ([`draft-review-grounding.ts`](./src/lib/agents/ruflo/meeting-room/draft-review-grounding.ts), [`deliberation-engine.ts`](./src/lib/agents/ruflo/meeting-room/deliberation-engine.ts)):
-  - Collects structured multi-finding JSON reviews (`hasContribution`, `findings[]`) with section-level coverage across the full artifact.
-  - Validates requirement references against upstream artifacts and security invariants (`SEC-INV-*`), assigns persistent finding IDs (`FND-*`), and blocks finalization if a resolved critical issue is reintroduced during revision (`[REINTRODUCED]`).
 - **Transactional Incremental Patching & Auto-Repair** ([`incremental-patcher.ts`](./src/lib/agents/ruflo/contracts/incremental-patcher.ts), [`contract-executor.ts`](./src/lib/agents/ruflo/contract-executor.ts), [`contract-self-healer.ts`](./src/lib/agents/ruflo/contract-self-healer.ts)):
   - Applies `<<<<<<< SEARCH / ======= / >>>>>>> REPLACE` edits in place with anchor/hash/overlap/drop guards and section-scoped directive batches (coupling `Project Folder Structure` + `Project Files`).
   - Persists accepted intermediate batch deltas immediately to VFS and defers full cross-section validation until multi-batch assembly completes, with deterministic auto-repair for `Project Files` sync, unclaimed module files, and self-dependencies.
 - **Interactive Live Logic Flowchart** ([`logic-flow-builder.ts`](./src/lib/agents/ruflo/logic-flow-builder.ts), [`LogicFlowchartCanvas.tsx`](./src/components/workspace/LogicFlowchartCanvas.tsx)):
   - Builds a 6-lane flow graph (`Features` → `Architecture/Modules` → `UI` → `Backend/APIs` → `Coder Logic & Exports` → `Data & Schema`) from specs, Blueprints, TypeScript/JS AST imports/exports, HTML `<script>`/`<link>` tags, `fetch`/`axios` calls, and Prisma models.
   - Renders **two-way (`⇄`) arrowheads** and consolidated reciprocal edges for `imports`/`exports` and HTML↔script bindings, live coding overlays, and full upstream/downstream chain trace.
-- **Collaborative Meeting Room** ([`docs/MEETING_ROOM.md`](./docs/MEETING_ROOM.md)):
-  - Embedded `/meeting-room` UI and `/api/meeting-room/*` endpoints supporting `@mentions`, challenges, Decision Records, optimistic file locks, and inflow Q&A before stage generation.
 
 ---
 
@@ -85,17 +80,19 @@ Open [http://localhost:3000](http://localhost:3000) in your browser.
 | Variable | Default | Notes |
 |---|---|---|
 | `OLLAMA_HOST` | `http://127.0.0.1:11434` | Ollama API base URL |
-| `OLLAMA_MODEL_7B` | `qwen2.5:7b` | `7B` tier model (`Queen`, `Planner`, `Security`, `Reviewer`, collab floor) |
+| `OLLAMA_MODEL_7B` | `qwen2.5:7b` | `7B` tier model (`Queen`, `Planner`, `Security`, `Reviewer`) |
 | `OLLAMA_MODEL_14B` | `qwen2.5-coder:14b` | `14B` tier model (`Architect`, `System`, `Designer`, `Blueprinter`, `Debugger`) |
 | `OLLAMA_MODEL_30B` | `qwen3-coder:30b` | `30B` tier model (`Coder`) |
-| `OLLAMA_COLLAB_MODEL` | unset | Optional explicit override for collaboration turns |
 | `AUTOCODER_TIER_ROUTING` | `true` | Set `false` to disable automatic tier routing |
-| `AUTOCODER_MAX_RAM_MB` | `20480` | Soft RAM budget (MB) for Ollama model residency checks |
-| `AUTOCODER_MAX_CORESIDENT_MODELS` | `2` | Maximum co-resident models allowed (clamped up to `4`) |
+| `AUTOCODER_MAX_RAM_MB` | `20480` | Soft RAM budget (MB) for Ollama model residency checks (`12288` recommended on 16 GB host) |
+| `AUTOCODER_MAX_CORESIDENT_MODELS` | `2` | Maximum co-resident models allowed (`1` recommended on 16 GB host) |
+| `AUTOCODER_MAX_CONCURRENT_GENERATIONS` | `1` | Maximum parallel generations against local Ollama |
+| `AUTOCODER_PREWARM` | `true` | Set `false` on constrained 16 GB hosts to disable background prewarming |
+| `OLLAMA_DEFAULT_CTX` | `4096` | Conservative initial context window target |
+| `OLLAMA_MAX_CTX` | `16384` | AutoCoder context ceiling (`6144` recommended starting cap on 16 GB host) |
 | `AUTOCODER_MEM_PRESSURE_RATIO` | `0.93` | Memory pressure threshold triggering pre-eviction |
 | `AUTOCODER_SSD_MAX_MB` | `5120` | SSD cache quota (MB) |
 | `AUTOCODER_SSD_CACHE` | `true` | Set `false` to disable SSD AST/summary cache |
-| `AUTOCODER_MEETING_ROOM` | `true` | Set `false` to disable Meeting Room features |
 | `AUTOCODER_REQUIRE_AUTH` | `false` (`true` in prod) | Enforce strict session authentication outside production |
 | `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` | unset | Optional cloud LLM provider keys |
 | `MOCK_INFERENCE` | unset | Set `true` for deterministic offline test runs |
@@ -106,6 +103,5 @@ Open [http://localhost:3000](http://localhost:3000) in your browser.
 
 - [`docs/README.md`](./docs/README.md) — Canonical index & live code sources of truth
 - [`docs/PERSISTENCE_BOUNDARIES.md`](./docs/PERSISTENCE_BOUNDARIES.md) — SQLite / VFS / ArtifactStore / cache source-of-truth matrix
-- [`docs/MEETING_ROOM.md`](./docs/MEETING_ROOM.md) — Meeting Room architecture, grounded review, and authority boundaries
 - [`docs/remediation/contract-prompt-disparities.md`](./docs/remediation/contract-prompt-disparities.md) — Resolved contract-prompt disparity inventory (test-referenced)
 - [`docs/archive/README.md`](./docs/archive/README.md) — Historical session audits and superseded plans

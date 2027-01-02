@@ -5,10 +5,7 @@
  */
 
 import crypto from 'crypto';
-import {
-  updateExecutiveMemoryStatus,
-  type MemoryState,
-} from './executive-memory-store';
+import type { MemoryState } from './memory';
 
 /**
  * Frozen mapping from each Ruflo agent name to the `MemoryState` keys it is allowed to mutate.
@@ -148,8 +145,12 @@ export class StageLedger {
       for (const filepath of Object.keys(value)) {
         const rawVal = value[filepath];
         const contentStr = typeof rawVal === 'string' ? rawVal : (rawVal?.content ?? '');
+        // Strip comments outside string/template literals so https:// URLs and string contents remain intact.
         const normalizedStr = contentStr
-          .replace(/\/\*[\s\S]*?\*\/|\/\/.*/g, '')
+          .replace(
+            /(['"`])(?:\\.|(?!\1)[^\\\r\n])*\1|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g,
+            (match: string, quote?: string) => (quote ? match : '')
+          )
           .replace(/\s+/g, '');
         const hash = crypto.createHash('md5').update(normalizedStr || contentStr).digest('hex');
 
@@ -176,21 +177,17 @@ export class StageLedger {
   }
 
   /**
-   * Marks the specified agent stages as `INVALIDATED` in both local ledger state and persistent executive memory.
+   * Marks the specified agent stages as `INVALIDATED` in local ledger state.
    */
   async invalidate(agentNames: string[]): Promise<void> {
     this.state.invalidated = Array.from(new Set([...this.state.invalidated, ...agentNames]));
-    for (const name of agentNames) {
-      await updateExecutiveMemoryStatus(this.conversationId, name, 'INVALIDATED');
-    }
   }
 
   /**
-   * Clears the invalidated flag for `agentName` and restores its executive memory status to `ACTIVE`.
+   * Clears the invalidated flag for `agentName` in local ledger state.
    */
   async clearInvalidation(agentName: string): Promise<void> {
     this.state.invalidated = this.state.invalidated.filter((name) => name !== agentName);
-    await updateExecutiveMemoryStatus(this.conversationId, agentName, 'ACTIVE');
   }
 
   /**

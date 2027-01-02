@@ -13,27 +13,6 @@ import { listMemoryRecords, readMemoryRecord } from './memory-storage';
 import { assertValidConversationId, listVirtualFiles, readVirtualFilesBatch } from './vfs';
 
 /**
- * Extracts Markdown content from a serialized `AgentOutput.validatedJson` payload,
- * falling back to the raw string when the payload is plain Markdown or unparseable.
- *
- * @param rawJson - Stored `validatedJson` column value.
- * @returns Extracted stage text content.
- */
-function extractStageTextContent(rawJson: string): string {
-  if (!rawJson) return '';
-  try {
-    const parsed = JSON.parse(rawJson) as Record<string, unknown>;
-    if (typeof parsed?.content === 'string') return parsed.content;
-    if (parsed?.outflow && typeof (parsed.outflow as Record<string, unknown>).content === 'string') {
-      return String((parsed.outflow as Record<string, unknown>).content);
-    }
-    return rawJson;
-  } catch {
-    return rawJson;
-  }
-}
-
-/**
  * Reads up to `maxFiles` source files from `projects/<conversationId>` on disk
  * as a fallback/base layer beneath authoritative VFS rows.
  *
@@ -90,10 +69,6 @@ export async function loadLogicFlowSnapshotInput(
       status: true,
       currentStage: true,
       originalPrompt: true,
-      outputs: {
-        select: { agentName: true, stage: true, validatedJson: true },
-        orderBy: { createdAt: 'desc' },
-      },
       artifactVersions: {
         where: { state: 'ACCEPTED' },
         select: { filePath: true, stageName: true, content: true, version: true },
@@ -152,26 +127,13 @@ export async function loadLogicFlowSnapshotInput(
     const vfsVal = sourceFiles.get(key);
     if (vfsVal) specs[key] = vfsVal;
   }
+  const stageAgentsCompleted: string[] = [];
   for (const art of conversation.artifactVersions) {
     if (!specs[art.filePath] && art.content) {
       specs[art.filePath] = art.content;
     }
-  }
-  const stageToSpec: Record<string, string> = {
-    Queen: 'plan.md',
-    Planner: 'requirements.md',
-    Architect: 'architecture.md',
-    System: 'backend_spec.md',
-    Designer: 'ui_spec.md',
-    Blueprinter: 'blueprint.md',
-  };
-  const stageAgentsCompleted: string[] = [];
-  for (const out of conversation.outputs) {
-    if (!stageAgentsCompleted.includes(out.agentName)) stageAgentsCompleted.push(out.agentName);
-    const mapped = stageToSpec[out.agentName];
-    if (mapped && !specs[mapped]) {
-      const text = extractStageTextContent(out.validatedJson);
-      if (text) specs[mapped] = text;
+    if (art.stageName && !stageAgentsCompleted.includes(art.stageName)) {
+      stageAgentsCompleted.push(art.stageName);
     }
   }
 

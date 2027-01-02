@@ -237,6 +237,12 @@ export async function runIncrementalDocumentPatch(params: {
           observedPatchErrors.push(`${c.code}: ${c.message}`);
         }
         const conflictSummary = patchAttempt.conflicts.map((c) => `${c.code}:${c.message}`).join('; ');
+        // If section locking prevented editing the needed section (EMPTY_PATCH / MISSING_TARGET), unlock all sections on retry
+        if (
+          patchAttempt.conflicts.some((c) => c.code === 'EMPTY_PATCH' || c.code === 'MISSING_TARGET')
+        ) {
+          unlockAllSectionsOnRetry = true;
+        }
         onEvent({
           type: 'AGENT_LOG',
           agent: stageName,

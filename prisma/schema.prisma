@@ -30,12 +30,8 @@ model Conversation {
   updatedAt           DateTime               @updatedAt
   // One-to-one active/latest pipeline run metadata and lease tracking.
   pipelineRun         PipelineRun?
-  // Legacy and structured per-agent JSON outputs.
-  outputs             AgentOutput[]
   // Chronological execution history and telemetry log entries.
   history             ExecutionHistory[]
-  // Sanitized markdown inference records for cross-stage provenance.
-  executiveMemory     ExecutiveMemory[]
   // Per-stage execution attempt records.
   stageExecutions     StageExecution[]
   // Versioned artifact snapshots produced during the pipeline.
@@ -48,22 +44,6 @@ model Conversation {
   verificationRuns    VerificationRun[]
   // Specification reconciliation cycles triggered on contract contradictions.
   specificationReconciliations SpecificationReconciliation[]
-}
-
-/// Persisted structured output and performance metrics for a single agent invocation.
-model AgentOutput {
-  id             String       @id @default(uuid())
-  conversationId String
-  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
-  agentName      String
-  stage          String
-  schemaVersion  String
-  model          String
-  validatedJson  String       // Store stringified JSON
-  executionTime  Int          // in ms
-  tokenUsage     Int
-  attempt        Int
-  createdAt      DateTime     @default(now())
 }
 
 /// Sequential execution log entry recording stage status transitions and telemetry payloads.
@@ -103,47 +83,6 @@ model PipelineRun {
   gateDecisions GateDecision[]
   verificationRuns VerificationRun[]
   specificationReconciliations SpecificationReconciliation[]
-}
-
-/// Stores per-inference sanitized markdown outputs, upstream dependency provenance,
-/// and content hashes used for oscillation detection across agent attempts.
-model ExecutiveMemory {
-  id             String       @id @default(cuid())
-  conversationId String
-  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
-
-  // Readable unique inference identity per agent call
-  inferenceId    String       // e.g. "Queen-1-a3f8c2", "Coder-3-f70d9e"
-
-  // Per-agent write identity
-  agentName      String       // "Queen" | "Planner" | "Architect" | "System" | "Designer"
-                              // "Blueprinter" | "Coder" | "Debugger" | "Security" | "Reviewer" | "Tester"
-  sequence       Int          @default(1) // monotonically increasing per (conversation, agentName)
-
-  // Content & Provenance
-  contentMd      String       // raw sanitized markdown output
-  consumedIds    String       @default("[]") // JSON array of upstream inferenceId strings consumed
-
-  // File-level tracking (Coder & Debugger file writes)
-  filePath       String?      // e.g. "src/index.ts" (null for spec agents)
-
-  // Telemetry
-  tokenCount     Int          @default(0)
-  durationMs     Int          @default(0)
-
-  // Lifecycle & Oscillation Detection
-  status         String       @default("ACTIVE")  // "ACTIVE" | "SUPERSEDED" | "INVALIDATED"
-  contentHash    String?      // MD5 of contentMd — used for oscillation detection across runs
-
-  createdAt      DateTime     @default(now())
-  updatedAt      DateTime     @updatedAt
-
-  // Enforce unique inference IDs and monotonic per-agent sequences within a conversation.
-  @@unique([conversationId, inferenceId])
-  @@unique([conversationId, agentName, sequence])
-  @@index([conversationId, agentName, status])
-  @@index([conversationId, filePath])
-  @@index([conversationId, status])
 }
 
 // ====================================================

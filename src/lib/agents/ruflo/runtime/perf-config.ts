@@ -429,3 +429,74 @@ export function sampleHostResources(
     memoryPressure: ramUsedRatio >= threshold,
   };
 }
+
+/**
+ * Hardware-derived context budget shared by context assembly, the integrity gate,
+ * and the Ollama `num_ctx` request payload.
+ */
+export interface StageContextBudget {
+  numCtx: number;
+  maxInputTokens: number;
+  reservedOutputTokens: number;
+  safetyReserveTokens: number;
+  ramBudgetMb: number;
+  estimatedWeightMb: number;
+  estimatedKvMb: number;
+  host: HostResourceSnapshot;
+}
+
+/**
+ * Computes a single hardware-safe stage context budget so AutoCoder's integrity gate
+ * and Ollama's actual `num_ctx` always agree on the available memory window.
+ *
+ * @param params - Target routed model tag, expected output tokens, and optional overrides.
+ * @returns Calculated {@link StageContextBudget}.
+ * @throws Error if the hardware-safe window leaves fewer than `1024` input tokens.
+ */
+export function computeStageContextBudget(params: {
+  modelName: string;
+  expectedOutputTokens: number;
+  config?: PerformanceConfig;
+  host?: HostResourceSnapshot;
+}): StageContextBudget {
+  const base = params.config || getPerformanceConfig();
+  const host = params.host || sampleHostResources(base.memoryPressureThreshold);
+
+  // Starting reserve for OS, Node, SQLite and other processes on a 16 GB host.
+  const hostSafeBudgetMb = Math.max(4096, host.ramTotalMb - 4096);
+  const ramBudgetMb = Math.min(base.maxRamBudgetMb, hostSafeBudgetMb);
+  const config = { ...base, maxRamBudgetMb: ramBudgetMb };
+
+  const envelope = computeHardwareInferenceEnvelope({
+    modelName: params.modelName,
+    neededContextTokens: config.maxContextTokens,
+    config,
+    hostAvailableRamMb: host.ramAvailableMb,
+    hostSwapUsedMb: host.swapUsedMb,
+  });
+
+  const safetyReserveTokens = 512;
+  const reservedOutputTokens = Math.min(
+    params.expectedOutputTokens,
+    Math.floor(envelope.numCtx * 0.4)
+  );
+  const maxInputTokens =
+    envelope.numCtx - reservedOutputTokens - safetyReserveTokens;
+
+  if (maxInputTokens < 1024) {
+    throw new Error(
+      `Insufficient safe context for ${params.modelName}: num_ctx=${envelope.numCtx}, output=${reservedOutputTokens}.`
+    );
+  }
+
+  return {
+    numCtx: envelope.numCtx,
+    maxInputTokens,
+    reservedOutputTokens,
+    safetyReserveTokens,
+    ramBudgetMb,
+    estimatedWeightMb: envelope.estimatedWeightMb,
+    estimatedKvMb: envelope.estimatedKvMb,
+    host,
+  };
+}

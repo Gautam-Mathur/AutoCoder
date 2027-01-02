@@ -31,7 +31,7 @@ import { computeWorkspaceFingerprint } from '../verification-loop';
 import { commitAcceptedArtifact } from '../artifact-store';
 import { getStageContract } from '../contracts/registry';
 import { writeVirtualFile } from '../vfs';
-import { StageLedger, loadExecutiveMemory } from '../memory';
+import { StageLedger, loadStageMemoryState } from '../memory';
 import * as CoderRegistry from '../registry/Coder';
 import * as DebuggerRegistry from '../registry/Debugger';
 
@@ -161,8 +161,6 @@ describe('RCA Remediation: Dependency Graph, Coder Context, AST Package Scanner 
       await prisma.artifactVersion.deleteMany({ where: { conversationId: cid } }).catch(() => {});
       await prisma.stageExecution.deleteMany({ where: { conversationId: cid } }).catch(() => {});
       await prisma.virtualFile.deleteMany({ where: { conversationId: cid } }).catch(() => {});
-      await prisma.executiveMemory.deleteMany({ where: { conversationId: cid } }).catch(() => {});
-      await prisma.agentOutput.deleteMany({ where: { conversationId: cid } }).catch(() => {});
       await prisma.pipelineRun.deleteMany({ where: { conversationId: cid } }).catch(() => {});
       await prisma.conversation.deleteMany({ where: { id: cid } }).catch(() => {});
     }
@@ -425,7 +423,7 @@ project-root/
         allowControlPlane: true,
       });
 
-      const ledger = new StageLedger(convId, await loadExecutiveMemory(convId));
+      const ledger = new StageLedger(convId, await loadStageMemoryState(convId));
 
       // 1. Run Coder for index.html BEFORE style.css and script.js exist -> must NOT fail closed
       let htmlPromptCaptured = '';
@@ -521,7 +519,7 @@ project-root/
         allowControlPlane: true,
       });
 
-      const ledger = new StageLedger(convId, await loadExecutiveMemory(convId));
+      const ledger = new StageLedger(convId, await loadStageMemoryState(convId));
 
       // 1. Missing src/utils.ts in VFS -> must fail closed before inference
       await assert.rejects(

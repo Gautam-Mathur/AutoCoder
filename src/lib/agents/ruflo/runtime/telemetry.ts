@@ -45,6 +45,8 @@ export interface ExecutionLatencyMetrics {
   model?: string;
   modelTier?: string | null;
   contextHash?: string;
+  /** 16-char SHA-256 hash of the static RAID+ system prefix for KV-cache telemetry. */
+  systemPrefixHash?: string;
   modelWasResident?: boolean;
   failureReason?: string;
   status: 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
@@ -294,6 +296,7 @@ export function recordTraceMetrics(
     modelTier?: string | null;
     mode?: 'EXECUTION';
     contextHash?: string;
+    systemPrefixHash?: string;
     modelWasResident?: boolean;
     failureReason?: string;
     status?: ExecutionLatencyMetrics['status'];
@@ -317,6 +320,7 @@ export function recordTraceMetrics(
   if (patch.modelTier !== undefined) trace.modelTier = patch.modelTier;
   if (patch.mode) trace.mode = patch.mode;
   if (patch.contextHash) trace.contextHash = patch.contextHash;
+  if (patch.systemPrefixHash) trace.systemPrefixHash = patch.systemPrefixHash;
   if (typeof patch.modelWasResident === 'boolean') trace.modelWasResident = patch.modelWasResident;
   if (patch.failureReason) trace.failureReason = patch.failureReason;
   if (patch.status) trace.status = patch.status;

@@ -163,6 +163,13 @@ export async function runStageValidationLoop(
       });
       currentWorkspaceHash = auditCtx.workspaceHash;
 
+      const narrowedAuditPaths =
+        runtimeToolOptions?.allowedMutationPaths && auditCtx.allowedMutationPaths
+          ? auditCtx.allowedMutationPaths.filter((p) =>
+              runtimeToolOptions.allowedMutationPaths!.some((r) => r.toLowerCase() === p.toLowerCase())
+            )
+          : runtimeToolOptions?.allowedMutationPaths ?? auditCtx.allowedMutationPaths;
+
       const agentResult = await runAgent(
         conversationId,
         stageName,
@@ -180,9 +187,7 @@ export async function runStageValidationLoop(
           pipelineRunId,
           stageExecutionId,
           bufferVfsWrites: true,
-          ...(auditCtx.allowedMutationPaths
-            ? { allowedMutationPaths: auditCtx.allowedMutationPaths }
-            : {}),
+          ...(narrowedAuditPaths ? { allowedMutationPaths: narrowedAuditPaths } : {}),
         }
       );
       if (

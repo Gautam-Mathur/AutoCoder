@@ -35,6 +35,25 @@ export type ModelLifecycleState =
 export type TaskPriority = 'CRITICAL' | 'HIGH' | 'NORMAL';
 
 /**
+ * Mutating model lifecycle operations coordinated via {@link withModelLifecycleLease}.
+ */
+export type ModelLifecycleOperation =
+  | 'PREWARM'
+  | 'PULL'
+  | 'EVICT'
+  | 'LOAD';
+
+/**
+ * Pending waiter entry for an exclusive model lifecycle mutation lease.
+ */
+interface LifecycleWaiter {
+  operation: ModelLifecycleOperation;
+  signal?: AbortSignal;
+  resolve: () => void;
+  reject: (err: Error) => void;
+}
+
+/**
  * Pending waiter entry queued while `activeGenerations >= maxConcurrentGenerations`.
  */
 interface QueuedWaiter {
@@ -107,6 +126,8 @@ const globalRuntime = global as unknown as {
     state: ModelLifecycleState;
     activeGenerations: number;
     waiters: QueuedWaiter[];
+    activeLifecycleOp: ModelLifecycleOperation | null;
+    lifecycleWaiters: LifecycleWaiter[];
     pullPromises: Map<string, Promise<{ installed: boolean; downloaded: boolean; installedModels?: string[] }>>;
     prewarmPromises: Map<string, Promise<boolean>>;
     prewarmedModels: Set<string>;
@@ -166,6 +187,8 @@ function getState() {
       state: 'UNLOADED',
       activeGenerations: 0,
       waiters: [],
+      activeLifecycleOp: null,
+      lifecycleWaiters: [],
       pullPromises: new Map(),
       prewarmPromises: new Map(),
       prewarmedModels: new Set(),
@@ -182,7 +205,92 @@ function getState() {
   if (!Array.isArray(st.failedEvictions)) st.failedEvictions = [];
   if (typeof st.lastCoResidencySafe !== 'boolean') st.lastCoResidencySafe = true;
   if (st.lastResidencySyncAt === undefined) st.lastResidencySyncAt = null;
+  if (st.activeLifecycleOp === undefined) st.activeLifecycleOp = null;
+  if (!Array.isArray(st.lifecycleWaiters)) st.lifecycleWaiters = [];
   return st;
+}
+
+/**
+ * Grants the next pending lifecycle mutation lease once all active generations drain.
+ */
+function drainLifecycleQueue() {
+  const s = getState();
+  if (s.activeLifecycleOp !== null || s.activeGenerations > 0) return;
+
+  while (s.lifecycleWaiters.length > 0) {
+    const next = s.lifecycleWaiters.shift()!;
+    if (next.signal?.aborted) {
+      next.reject(new Error(`Model lifecycle operation "${next.operation}" aborted while waiting for lease.`));
+      continue;
+    }
+    s.activeLifecycleOp = next.operation;
+    next.resolve();
+    return;
+  }
+}
+
+/**
+ * Acquires a process-wide exclusive lease for mutating Ollama model state
+ * (`PREWARM`, `PULL`, `EVICT`, `LOAD`), coordinated directly with
+ * {@link scheduleModelExecution} so no generation overlaps a lifecycle mutation.
+ */
+export async function withModelLifecycleLease<T>(
+  operation: ModelLifecycleOperation,
+  fn: () => Promise<T>,
+  signal?: AbortSignal
+): Promise<T> {
+  const s = getState();
+  const cfg = getPerformanceConfig();
+
+  if (signal?.aborted) {
+    throw new Error(`Model lifecycle operation "${operation}" aborted before acquiring lease.`);
+  }
+
+  if (s.activeLifecycleOp === null && s.activeGenerations === 0 && s.lifecycleWaiters.length === 0) {
+    s.activeLifecycleOp = operation;
+  } else {
+    if (s.lifecycleWaiters.length >= cfg.maxQueueDepth) {
+      throw new Error(
+        `Model lifecycle queue full (${s.lifecycleWaiters.length}/${cfg.maxQueueDepth}) for "${operation}".`
+      );
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      const waiter: LifecycleWaiter = {
+        operation,
+        signal,
+        resolve: () => {
+          if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+          resolve();
+        },
+        reject: (err) => {
+          if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+          reject(err);
+        },
+      };
+
+      const onAbort = () => {
+        const idx = s.lifecycleWaiters.indexOf(waiter);
+        if (idx !== -1) {
+          s.lifecycleWaiters.splice(idx, 1);
+          reject(new Error(`Model lifecycle operation "${operation}" aborted while waiting for lease.`));
+        }
+      };
+
+      if (signal) {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      s.lifecycleWaiters.push(waiter);
+    });
+  }
+
+  try {
+    return await fn();
+  } finally {
+    s.activeLifecycleOp = null;
+    drainLifecycleQueue();
+    drainQueue();
+  }
 }
 
 /**
@@ -192,6 +300,13 @@ function getState() {
 function drainQueue() {
   const s = getState();
   const cfg = getPerformanceConfig();
+
+  // Do not start new generations while a lifecycle mutation holds the lease or is queued next.
+  if (s.activeLifecycleOp !== null) return;
+  if (s.activeGenerations === 0 && s.lifecycleWaiters.length > 0) {
+    drainLifecycleQueue();
+    if (s.activeLifecycleOp !== null) return;
+  }
 
   while (s.activeGenerations < cfg.maxConcurrentGenerations && s.waiters.length > 0) {
     // Pick highest-priority non-aborted waiter (FIFO within priority)
@@ -263,8 +378,8 @@ export async function scheduleModelExecution<T>(
 
   markTraceTimestamp(params.correlationId, 'modelRequestSubmittedAt');
 
-  // Acquire concurrency permit
-  if (s.activeGenerations < cfg.maxConcurrentGenerations) {
+  // Acquire concurrency permit (blocked while any lifecycle mutation owns the lease)
+  if (s.activeLifecycleOp === null && s.activeGenerations < cfg.maxConcurrentGenerations) {
     s.activeGenerations++;
     s.activeModel = params.modelName;
     s.loadedModels.add(params.modelName);
@@ -335,6 +450,7 @@ export async function scheduleModelExecution<T>(
   } finally {
     s.activeGenerations = Math.max(0, s.activeGenerations - 1);
     s.lastActivityAt = Date.now();
+    drainLifecycleQueue();
     drainQueue();
   }
 }
@@ -1068,4 +1184,87 @@ export function getModelRuntimeSnapshot(): ModelRuntimeSnapshot {
 export function resetModelRuntimeForTests(): void {
   globalRuntime.__autocoderModelRuntime = undefined;
   setActiveQueueDepth(0);
+}
+
+/**
+ * Coordinates pre-stage residency checks, idle-model eviction, fresh `/api/ps`
+ * confirmation, and RAM/swap safety verification under the shared lifecycle lease.
+ *
+ * Refuses to report `ready: true` if an eviction failed or the target model plus KV
+ * budget cannot safely fit within `maxRamBudgetMb`.
+ */
+export async function prepareModelForStage(params: {
+  host: string;
+  targetModel: string;
+  targetContextTokens: number;
+  maxRamBudgetMb: number;
+  signal?: AbortSignal;
+  fetchImpl?: FetchLike;
+}): Promise<{
+  ready: boolean;
+  residentModels: string[];
+  evictedModels: string[];
+  failedEvictions: string[];
+  availableRamMb: number;
+  reason?: string;
+}> {
+  const fetchFn = params.fetchImpl || (fetch as unknown as FetchLike);
+  return withModelLifecycleLease(
+    'LOAD',
+    async () => {
+      const initialResident = await inspectOllamaResidency(params.host, fetchFn);
+      const initialNames = initialResident.map((m) => m.name).filter(Boolean);
+      const hostSnap = sampleHostResources();
+
+      const evictResult = await evictOtherModelsIfLowRam({
+        host: params.host,
+        targetModel: params.targetModel,
+        targetCtxTokens: params.targetContextTokens,
+        maxRamBudgetMb: params.maxRamBudgetMb,
+        hostSwapUsedMb: hostSnap.swapUsedMb,
+        fetchImpl: fetchFn,
+      });
+
+      // Re-inspect live /api/ps to confirm any requested unload actually completed.
+      const afterResident = await inspectOllamaResidency(params.host, fetchFn);
+      const afterNames = afterResident.map((m) => m.name).filter(Boolean);
+      const afterSnap = sampleHostResources();
+
+      const weightMb = estimateModelMemoryMb(params.targetModel);
+      const kvMb = estimateKvCacheMb(params.targetModel, params.targetContextTokens);
+      const requiredMb = weightMb + kvMb;
+
+      if (evictResult.failedEvictions.length > 0) {
+        return {
+          ready: false,
+          residentModels: afterNames,
+          evictedModels: evictResult.evictedModels,
+          failedEvictions: evictResult.failedEvictions,
+          availableRamMb: afterSnap.ramAvailableMb,
+          reason: `Failed to evict resident model(s): ${evictResult.failedEvictions.join(', ')}`,
+        };
+      }
+
+      const alreadyLoaded = afterNames.includes(params.targetModel);
+      if (!alreadyLoaded && requiredMb > params.maxRamBudgetMb) {
+        return {
+          ready: false,
+          residentModels: afterNames,
+          evictedModels: evictResult.evictedModels,
+          failedEvictions: [],
+          availableRamMb: afterSnap.ramAvailableMb,
+          reason: `Target model "${params.targetModel}" requires ~${requiredMb}MB, exceeding budget ${params.maxRamBudgetMb}MB.`,
+        };
+      }
+
+      return {
+        ready: true,
+        residentModels: afterNames.length > 0 ? afterNames : initialNames,
+        evictedModels: evictResult.evictedModels,
+        failedEvictions: [],
+        availableRamMb: afterSnap.ramAvailableMb,
+      };
+    },
+    params.signal
+  );
 }

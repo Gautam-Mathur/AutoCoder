@@ -22,6 +22,36 @@ const FORBIDDEN_PATTERNS = [
     pattern: /status:\s*['"]Completed['"]/,
     description: 'Use StageExecution state instead of Conversation/ExecutionHistory status for completed checks.',
   },
+  {
+    name: 'Residual Meeting Room UI route',
+    pattern: /\/meeting-room\b/,
+    description: 'Meeting Room UI routes have been removed; remove this residual reference.',
+  },
+  {
+    name: 'Residual Meeting Room API endpoint',
+    pattern: /\/api\/meeting-room\b/,
+    description: 'Meeting Room API endpoints have been removed; remove this residual reference.',
+  },
+  {
+    name: 'Residual meeting_room_ tool reference',
+    pattern: /\bmeeting_room_[a-z0-9_]+\b/i,
+    description: 'Meeting Room tools have been removed; remove this residual reference.',
+  },
+  {
+    name: 'Residual Meeting Room env var',
+    pattern: /\b(?:AUTOCODER_MEETING_ROOM|OLLAMA_COLLAB_MODEL)\b/,
+    description: 'Obsolete Meeting Room environment variable reference.',
+  },
+  {
+    name: 'Residual meeting-room module import',
+    pattern: /agents\/ruflo\/meeting-room\//,
+    description: 'The meeting-room module directory has been removed.',
+  },
+  {
+    name: 'Residual removed Meeting Room Prisma model',
+    pattern: /\b(?:MeetingRoom|MeetingParticipant|MeetingThread|MeetingMessage|MeetingDecisionRecord|WorkspaceFileLock)\b/,
+    description: 'Removed Meeting Room Prisma model reference.',
+  },
 ];
 
 /**

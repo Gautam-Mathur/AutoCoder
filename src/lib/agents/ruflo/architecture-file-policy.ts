@@ -90,7 +90,11 @@ export function classifyArchitectureFile(filePath: string): ArchitectureFileClas
   const lower = clean.toLowerCase();
   const fileName = lower.split('/').pop() || '';
 
-  if (EXEMPT_CONFIG_FILES.has(lower) || EXEMPT_CONFIG_FILES.has(fileName)) {
+  if (
+    EXEMPT_CONFIG_FILES.has(lower) ||
+    EXEMPT_CONFIG_FILES.has(fileName) ||
+    /^config\/[^/]+\.(?:json|ya?ml|toml|ini|env.*)$/i.test(clean)
+  ) {
     return 'config';
   }
 

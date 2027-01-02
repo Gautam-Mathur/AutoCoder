@@ -39,7 +39,10 @@ export async function GET(
     const conversation = await prisma.conversation.findFirst({
       where: { id, ownerId: session!.user.id },
       include: {
-        outputs: true,
+        artifactVersions: {
+          where: { state: 'ACCEPTED' },
+          orderBy: { version: 'desc' },
+        },
         pipelineRun: true,
         pipelineEvents: {
           orderBy: { sequence: 'desc' },

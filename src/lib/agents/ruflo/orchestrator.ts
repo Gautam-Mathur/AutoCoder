@@ -20,7 +20,7 @@ import { executeWithSelfHealingThrowLoop } from './contract-self-healer';
 import type { StageName } from './contracts/registry';
 import { getCanonicalStageOrder } from './contracts/stage-graph';
 import { CONTRACT_VERSIONS } from './contracts/versions';
-import { loadExecutiveMemory, StageLedger } from './memory';
+import { loadStageMemoryState, StageLedger } from './memory';
 import { appendPipelineEvent } from './pipeline-events';
 import { finalizePipelineRelease } from './pipeline-finalizer';
 import {
@@ -190,13 +190,14 @@ export async function runOrchestrator(
       return;
     }
 
-    const memoryState = await loadExecutiveMemory(conversationId);
+    const memoryState = await loadStageMemoryState(conversationId);
     const ledger = new StageLedger(conversationId, memoryState);
 
     // Gate fresh pipeline runs on software-intent classification before allocating stage work
     if (!startStage) {
       const classification = await classifyIsSoftwareRequest(userPrompt, executionSignal, conversationId);
       if (!classification.isSoftware) {
+        finalPipelineState = 'PAUSED';
         emit({
           type: 'PIPELINE_ERROR',
           message: classification.reason || 'This request does not appear to be a software development task.',
@@ -328,7 +329,12 @@ export async function runOrchestrator(
         await verifyAndRepairWorkspace(
           conversationId,
           runId,
-          async (targetStage: string, customInput?: string, targetFile?: string) => {
+          async (
+            targetStage: string,
+            customInput?: string,
+            targetFile?: string,
+            runtimeOverrides?: { allowedMutationPaths?: string[] }
+          ) => {
             if (targetStage === 'Debugger') debuggerExecutedInRun = true;
             const res = await executeContractStage({
               conversationId,
@@ -341,6 +347,7 @@ export async function runOrchestrator(
               signal: executionSignal,
               customUserContent: customInput,
               targetFile,
+              ...(runtimeOverrides ? { runtimeToolOptions: runtimeOverrides } : {}),
             });
             if (targetStage === 'Debugger') {
               await refreshCoderWorkspaceManifest(conversationId, runId, res.stageExecution.id);
@@ -517,6 +524,7 @@ export async function runOrchestrator(
 
     // Pause cleanly on transient LLM/network outages so the run can resume later
     if (isInfrastructureError(err)) {
+      finalPipelineState = 'PAUSED';
       await handleInfrastructurePause(conversationId, emit, err.message);
       return;
     }

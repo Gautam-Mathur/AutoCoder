@@ -5,9 +5,8 @@
  */
 
 import { prisma } from '../../db';
-import { writeAgentOutput } from '../sml';
 import { clearStagingDraft } from './draft-staging';
-import { StageLedger, OWNERSHIP, writeExecutiveMemoryRecord } from './memory';
+import { StageLedger, OWNERSHIP } from './memory';
 import { appendPipelineEvent } from './pipeline-events';
 import { commitAcceptedArtifact, invalidateDescendants } from './artifact-store';
 import { syncManifestFromArchitecture, updateManifestFileState } from './contracts/artifact-manifest';
@@ -115,31 +114,9 @@ export async function commitStageOutflow(params: CommitStageOutflowParams) {
     dependencyFingerprint,
   });
 
-  // 4. For spec/report stages (non-Coder), sync AgentOutput, ExecutiveMemory, draft cleanup, and StageLedger
+  // 4. For spec/report stages (non-Coder), clean up draft staging and sync StageLedger
   if (stageName !== 'Coder') {
-    await Promise.all([
-      writeAgentOutput({
-        conversationId,
-        agentName: stageName,
-        stage: stageName,
-        schemaVersion: '2.0.0',
-        model: candidateModelTag,
-        validatedJson: { content: candidateContent },
-        executionTime: candidateDurationMs,
-        tokenUsage: candidateEstimatedTokens || Math.round(candidateContent.length / 4),
-        attempt: candidateAttemptUsed,
-      }).catch(() => {}),
-      writeExecutiveMemoryRecord({
-        conversationId,
-        agentName: stageName,
-        contentMd: candidateContent,
-        filePath: acceptedArtifact.filePath,
-        tokenCount: candidateEstimatedTokens || Math.round(candidateContent.length / 4),
-        durationMs: candidateDurationMs,
-        consumedInferenceIds: [],
-      }).catch(() => {}),
-      clearStagingDraft(conversationId, acceptedArtifact.filePath).catch(() => {}),
-    ]);
+    await clearStagingDraft(conversationId, acceptedArtifact.filePath).catch(() => {});
 
     const fieldName = (OWNERSHIP as Record<string, readonly string[]>)[stageName]?.[0];
     if (fieldName && ledger) {

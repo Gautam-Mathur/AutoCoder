@@ -5,16 +5,17 @@
  * import/export integrity diagnostics.
  */
 
+import { prisma } from '../../../db';
 import { runAgent, type RunAgentRuntimeOptions } from '../agent-runner';
 import { computeCoderExecutionOrder } from '../blueprint-graph';
 import { sanitizeCoderOutputForFile } from '../code-sanitizer';
 import { updateManifestFileState } from '../contracts/artifact-manifest';
+import { createContentHash } from '../contracts/fingerprints';
 import { generateWorkspaceManifest, writeAuthorizedProjectFile, loadAuthorizedFileSet, readVirtualFile, listVirtualFiles } from '../vfs';
 import { validateImportExportIntegrity } from '../import-export-validator';
 import { computeWorkspaceFingerprint } from '../verification-loop';
 import { isControlPlaneArtifact, normalizeProjectPath } from '../workspace-policy';
-import { writeAgentOutput } from '../../sml';
-import { StageLedger, writeExecutiveMemoryRecord } from '../memory';
+import { StageLedger } from '../memory';
 import { clearStagingDraft } from '../draft-staging';
 import type { PipelineEventCallback } from '../pipeline-event-bus';
 
@@ -124,16 +125,29 @@ export async function runCoderStage(params: RunCoderStageParams): Promise<RunCod
       (sf) => sf.toLowerCase() === tf.toLowerCase()
     );
 
-    // During full-workspace runs, skip already-verified VFS files to resume cleanly after partial failures
+    // During full-workspace runs, only skip an existing VFS file when its content hash matches a VERIFIED manifest entry.
     if (!targetFile) {
       const existingContent = await readVirtualFile(conversationId, tf);
       if (existingContent && existingContent.trim().length > 0) {
         const sanitized = sanitizeCoderOutputForFile(existingContent, tf);
-        if (sanitized && sanitized.trim().length > 0) {
+        const existingHash = createContentHash(existingContent);
+        const verifiedEntry = await prisma.canonicalArtifactEntry
+          .findFirst({
+            where: {
+              conversationId,
+              filePath: tf,
+              contentHash: existingHash,
+              creationStatus: 'VERIFIED',
+            },
+            select: { id: true },
+          })
+          .catch(() => null);
+
+        if (sanitized && sanitized.trim().length > 0 && verifiedEntry) {
           onEvent({
             type: 'AGENT_LOG',
             agent: 'Coder',
-            message: `⏩ Target file "${tf}" already generated and verified in VFS (${existingContent.length} bytes). Resuming next target...`,
+            message: `⏩ Target file "${tf}" matches VERIFIED manifest hash (${existingHash.slice(0, 12)}, ${existingContent.length} bytes). Resuming next target...`,
             data: {
               targetFile: tf,
               fileIndex,
@@ -147,7 +161,7 @@ export async function runCoderStage(params: RunCoderStageParams): Promise<RunCod
           onEvent({
             type: 'AGENT_LOG',
             agent: 'Coder',
-            message: `🔧 Target file "${tf}" has prior unverified/partial content (${existingContent.length} bytes) in VFS. Ingesting as inflow context to complete/repair...`,
+            message: `🔧 Target file "${tf}" has prior unverified content (${existingContent.length} bytes) in VFS. Re-validating/regenerating...`,
             data: {
               targetFile: tf,
               fileIndex,
@@ -278,29 +292,7 @@ export async function runCoderStage(params: RunCoderStageParams): Promise<RunCod
       }
     }
 
-    await Promise.all([
-      writeAgentOutput({
-        conversationId,
-        agentName: 'Coder',
-        stage: tf,
-        schemaVersion: '2.0.0',
-        model: fileModelTag,
-        validatedJson: { file: tf, code: committedContent, content: committedContent },
-        executionTime: fileDurationMs,
-        tokenUsage: fileEstimatedTokens,
-        attempt: fileAttemptUsed,
-      }).catch(() => {}),
-      writeExecutiveMemoryRecord({
-        conversationId,
-        agentName: 'Coder',
-        contentMd: committedContent,
-        filePath: tf,
-        tokenCount: fileEstimatedTokens,
-        durationMs: fileDurationMs,
-        consumedInferenceIds: [],
-      }).catch(() => {}),
-      clearStagingDraft(conversationId, tf).catch(() => {}),
-    ]);
+    await clearStagingDraft(conversationId, tf).catch(() => {});
 
     if (ledger) {
       const currentCoder = ledger.read('coder') || {};

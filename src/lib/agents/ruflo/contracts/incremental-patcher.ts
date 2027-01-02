@@ -174,6 +174,14 @@ export function planSectionScopedDirectives(
 
   const matchSectionForItem = (item: string): SnapshotSection | undefined => {
     const lower = item.toLowerCase();
+    // 0. Route module ownership / unclaimed-file directives directly to ### Modules before heading-title substring match
+    if (
+      /\b(?:not claimed by any module|claimed by modules|owned files|exclusive module ownership)\b/i.test(lower)
+    ) {
+      const modSection = snapshot.sections.find((s) => /^modules$/i.test(normalizeHeadingKey(s.headingTitle)));
+      if (modSection) return modSection;
+    }
+
     // 1. Exact bracketed section tag or heading title match
     const exact = snapshot.sections.find((s) => {
       const titleNorm = normalizeHeadingKey(s.headingTitle);
@@ -219,19 +227,30 @@ export function planSectionScopedDirectives(
   const header = preambleLines.length > 0 ? `${preambleLines.join('\n')}\n` : '';
   const treeSection = snapshot.sections.find((s) => /^project folder structure$/i.test(normalizeHeadingKey(s.headingTitle)));
   const filesSection = snapshot.sections.find((s) => /^project files$/i.test(normalizeHeadingKey(s.headingTitle)));
+  const modulesSection = snapshot.sections.find((s) => /^modules$/i.test(normalizeHeadingKey(s.headingTitle)));
   if (treeSection && filesSection) {
     const treeItems = sectionBuckets.get(treeSection.headingTitle);
     const filesItems = sectionBuckets.get(filesSection.headingTitle);
+    const modulesItems = modulesSection ? sectionBuckets.get(modulesSection.headingTitle) : undefined;
     if (treeItems || filesItems) {
-      const mergedItems = [...(treeItems || []), ...(filesItems || [])];
+      const mergedItems = [...(treeItems || []), ...(filesItems || []), ...(modulesItems || [])];
+      const coupledTitles = [
+        treeSection.headingTitle,
+        filesSection.headingTitle,
+        ...(modulesSection ? [modulesSection.headingTitle] : []),
+      ];
       const mergedBatches: SectionScopedDirectiveBatch[] = [];
       let emittedCoupled = false;
       for (const [title, items] of sectionBuckets.entries()) {
-        if (title === treeSection.headingTitle || title === filesSection.headingTitle) {
+        if (
+          title === treeSection.headingTitle ||
+          title === filesSection.headingTitle ||
+          (modulesSection && title === modulesSection.headingTitle)
+        ) {
           if (!emittedCoupled) {
             emittedCoupled = true;
             mergedBatches.push({
-              sectionTitles: [treeSection.headingTitle, filesSection.headingTitle],
+              sectionTitles: coupledTitles,
               directivesText: `${header}${mergedItems.join('\n')}`.trim(),
             });
           }

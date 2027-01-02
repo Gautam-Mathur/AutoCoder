@@ -11,19 +11,20 @@ import { AGENT_DEFS } from '../agents';
 import { readVirtualFilesBatch, writeVirtualFile } from '../vfs';
 import { getLLMConfig, invalidateLLMConfigCache, runInferenceTurn } from '../../inference';
 import {
-  compileAgentContext,
+  buildAgentContext,
+  clearAllContextCaches,
+} from '../context';
+import {
   getModelRuntimeSnapshot,
   getPerformanceConfig,
   getPrecompiledSystemPrompt,
   getTelemetrySummary,
   getWorkerPoolStatus,
-  invalidateAllContextCache,
   prewarmSharedModel,
   requestSafeModelEviction,
   resetModelRuntimeForTests,
   resetPerformanceConfig,
   resetTelemetry,
-  resolveExtendedContextOnDemand,
   runOnPersistentWorker,
   scheduleDependencyAwareTasks,
   scheduleModelExecution,
@@ -113,7 +114,7 @@ describe('AutoCoder Ultra-Low Latency Runtime, Context Engine & Benchmarks (Sect
   after(async () => {
     resetPerformanceConfig();
     resetModelRuntimeForTests();
-    invalidateAllContextCache();
+    clearAllContextCaches();
     for (const id of createdConvIds) {
       await prisma.requirementTraceItem.deleteMany({ where: { conversationId: id } }).catch(() => {});
       await prisma.virtualFile.deleteMany({ where: { conversationId: id } }).catch(() => {});
@@ -157,42 +158,47 @@ describe('AutoCoder Ultra-Low Latency Runtime, Context Engine & Benchmarks (Sect
     assert.ok(getWorkerPoolStatus().executedTasks >= 2);
   });
 
-  // Verifies 3-layer compilation, EXPLICIT req preservation, dependency-scoped invalidation, and Layer 3 lookup
-  it('2. Context Engine: compiles 3 layers, preserves EXPLICIT reqs, caches, invalidates precisely & retrieves on-demand', async () => {
-    invalidateAllContextCache();
+  // Verifies unified context builder preserves EXPLICIT reqs, caches cleanly, and invalidates on dependent artifact mutation
+  it('2. Context Engine: compiles context, preserves EXPLICIT reqs, caches & invalidates precisely on mutation', async () => {
+    clearAllContextCaches();
     resetTelemetry();
     const { id, runId, stageExecId } = await seedProject('ctx');
 
-    const c1 = await compileAgentContext({
+    const c1 = await buildAgentContext({
       conversationId: id,
+      pipelineRunId: id,
       agentName: 'System',
-      userPromptText: 'Design backend APIs and schema',
+      assignment: 'Design backend APIs and schema',
+      maxInputTokens: 16000,
     });
-    assert.strictEqual(c1.integrityReport.cacheHit, false);
-    assert.ok(c1.integrityReport.preservedRequirements.includes('R-01'));
-    assert.ok(c1.layer2Task.includes('Persist Kanban task ordering in SQLite'));
-    assert.ok(!c1.layer2Task.includes('Convention-119')); // Irrelevant Conventions trimmed cleanly!
+    assert.strictEqual(c1.cacheHit, false);
+    assert.ok(c1.userContext.includes('R-01'));
+    assert.ok(c1.userContext.includes('Persist Kanban task ordering in SQLite'));
 
     // Second compile hits cache cleanly
-    const c2 = await compileAgentContext({
+    const c2 = await buildAgentContext({
       conversationId: id,
+      pipelineRunId: id,
       agentName: 'System',
-      userPromptText: 'Design backend APIs and schema',
+      assignment: 'Design backend APIs and schema',
+      maxInputTokens: 16000,
     });
-    assert.strictEqual(c2.integrityReport.cacheHit, true);
+    assert.strictEqual(c2.cacheHit, true);
 
     // Mutating unrelated artifact (ui_spec.md) does NOT invalidate System's cached context!
     await writeVirtualFile(id, 'ui_spec.md', '### Design System\n- Dark theme', {
-      pipelineRunId: runId,
+      pipelineRunId: id,
       stageExecutionId: stageExecId,
       allowControlPlane: true,
     });
-    const c3 = await compileAgentContext({
+    const c3 = await buildAgentContext({
       conversationId: id,
+      pipelineRunId: id,
       agentName: 'System',
-      userPromptText: 'Design backend APIs and schema',
+      assignment: 'Design backend APIs and schema',
+      maxInputTokens: 16000,
     });
-    assert.strictEqual(c3.integrityReport.cacheHit, true);
+    assert.strictEqual(c3.cacheHit, true);
 
     // Mutating dependent artifact (architecture.md) IMMEDIATELY invalidates System's cache!
     await writeVirtualFile(
@@ -200,24 +206,23 @@ describe('AutoCoder Ultra-Low Latency Runtime, Context Engine & Benchmarks (Sect
       'architecture.md',
       '### Tech Stack\n- Frontend: Next.js\n- Database: PostgreSQL\n### Project Files\n- src/app/page.tsx\n### Modules\n**Core Module**\n- Owned Files: src/app/page.tsx',
       {
-        pipelineRunId: runId,
+        pipelineRunId: id,
         stageExecutionId: stageExecId,
         allowControlPlane: true,
       }
     );
-    const c4 = await compileAgentContext({
+    const c4 = await buildAgentContext({
       conversationId: id,
+      pipelineRunId: id,
       agentName: 'System',
-      userPromptText: 'Design backend APIs and schema',
+      assignment: 'Design backend APIs and schema',
+      maxInputTokens: 16000,
     });
-    assert.strictEqual(c4.integrityReport.cacheHit, false);
+    assert.strictEqual(c4.cacheHit, false);
 
-    // Layer 3 Extended Context-on-Demand retrieves DB schema or omitted section on demand
-    const onDemand = await resolveExtendedContextOnDemand({
-      conversationId: id,
-      kind: 'DATABASE_SCHEMA',
-    });
-    assert.ok(onDemand.content.includes('model Task'));
+    // Verified VFS reads retrieve database schema cleanly on demand
+    const vfsBatch = await readVirtualFilesBatch(id, ['backend_spec.md']);
+    assert.ok((vfsBatch.get('backend_spec.md') || '').includes('model Task'));
   });
 
   // Verifies single-flight prewarm deduplication, concurrency=1 serialization, and idle-only eviction
@@ -336,10 +341,12 @@ describe('AutoCoder Ultra-Low Latency Runtime, Context Engine & Benchmarks (Sect
     assert.ok(avgCfgHitMs < 2, `Expected cached getLLMConfig < 2ms, got ${avgCfgHitMs}ms`);
 
     const trace = startExecutionTrace({ agentName: 'Coder', conversationId: id });
-    await compileAgentContext({
+    await buildAgentContext({
       conversationId: id,
+      pipelineRunId: id,
       agentName: 'Coder',
-      userPromptText: 'Implement task route.',
+      assignment: 'Implement task route.',
+      maxInputTokens: 16000,
       correlationId: trace.correlationId,
     });
 

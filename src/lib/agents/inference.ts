@@ -110,6 +110,8 @@ export interface LLMConfig {
  */
 export interface InferenceOptions {
   model?: string;
+  /** Hardware-derived Ollama context window selected by the stage context planner. */
+  numCtx?: number;
   temperature?: number;
   format?: 'json' | 'text';
   maxTokens?: number;
@@ -1269,7 +1271,7 @@ function combineAbortSignals(...signals: AbortSignal[]): AbortSignal {
         keep_alive: perfCfg.modelKeepAlive === '-1' ? -1 : perfCfg.modelKeepAlive,
         options: {
           temperature: temp,
-          num_ctx: hwEnvelope.numCtx,
+          num_ctx: Math.min(options.numCtx ?? hwEnvelope.numCtx, hwEnvelope.numCtx),
           num_batch: hwEnvelope.numBatch,
           num_thread: hwEnvelope.numThread,
           ...(hwEnvelope.numGpu > 0 ? { num_gpu: hwEnvelope.numGpu } : {}),
@@ -1277,9 +1279,7 @@ function combineAbortSignals(...signals: AbortSignal[]): AbortSignal {
         stream: perfCfg.streamEnabled,
       };
 
-      if (options.maxTokens) {
-        payload.options.num_predict = Math.min(options.maxTokens, 8192);
-      }
+      // Outflow token limit removed: omit num_predict so Ollama generates until natural EOS.
 
       if (hasTools) {
         payload.tools = options.tools;

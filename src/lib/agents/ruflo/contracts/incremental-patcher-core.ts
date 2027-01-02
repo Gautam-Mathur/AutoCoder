@@ -54,7 +54,7 @@ export interface DocumentPatchOperation {
 export interface IncrementalPatchRequest {
   expectedDocumentHash?: string;
   operations: DocumentPatchOperation[];
-  sourceFormat: 'STRUCTURED_BLOCKS' | 'JSON' | 'HEADING_FALLBACK';
+  sourceFormat: 'STRUCTURED_BLOCKS' | 'HEADING_FALLBACK';
 }
 
 /**
@@ -416,37 +416,7 @@ export function parsePatchResponseCore(params: {
     return { expectedDocumentHash, operations, sourceFormat: 'STRUCTURED_BLOCKS' };
   }
 
-  // 2. Try JSON patch object
-  try {
-    const jsonMatch = raw.match(/\{[\s\S]*"operations"\s*:\s*\[[\s\S]*\]\s*\}/);
-    if (jsonMatch) {
-      const parsed = JSON.parse(jsonMatch[0]);
-      if (Array.isArray(parsed?.operations)) {
-        for (const item of parsed.operations) {
-          const targetSection = item.targetSection || item.section || item.heading;
-          const matchedIdx = targetSection ? findMatchingSectionIndex(snapshot.sections, targetSection) : -1;
-          operations.push({
-            op: item.op,
-            targetSection,
-            itemKey: item.itemKey || item.key,
-            afterSection: item.afterSection || item.after,
-            content: String(item.content || ''),
-            expectedSectionHash:
-              item.expectedSectionHash || (matchedIdx >= 0 ? snapshot.sections[matchedIdx].sectionHash : undefined),
-          });
-        }
-        return {
-          expectedDocumentHash: parsed.expectedDocumentHash || snapshot.documentHash,
-          operations,
-          sourceFormat: 'JSON',
-        };
-      }
-    }
-  } catch {
-    // Fall through to heading fallback if enabled
-  }
-
-  // 3. Heading fallback
+  // Heading fallback for markdown specification documents.
   if (allowHeadingFallback) {
     const emittedSnap = createDocumentSnapshotCore(raw);
     if (emittedSnap.sections.length > 0 && emittedSnap.sections[0].headingLine) {
@@ -1067,17 +1037,6 @@ export function extractLiveStreamingCode(raw: string, targetFile?: string): stri
     let content = paramMatches[paramMatches.length - 1][1];
     content = content.replace(/<\/parameter>[\s\S]*$/i, '');
     return content;
-  }
-
-  const jsonContentMatches = [
-    ...raw.matchAll(/"(?:content|new_content|code|file_content)"\s*:\s*"([\s\S]*)/gi),
-  ];
-  if (jsonContentMatches.length > 0) {
-    let jsonStr = jsonContentMatches[jsonContentMatches.length - 1][1];
-    jsonStr = jsonStr.replace(/"\s*,?\s*"[^"]+"\s*:[\s\S]*$/i, '');
-    jsonStr = jsonStr.replace(/"\s*\}[\s\S]*$/i, '');
-    jsonStr = jsonStr.replace(/\\n/g, '\n').replace(/\\t/g, '\t').replace(/\\"/g, '"');
-    return jsonStr;
   }
 
   const looksLikeMarkdown =

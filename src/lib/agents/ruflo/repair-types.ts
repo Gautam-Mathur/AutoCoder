@@ -169,7 +169,12 @@ export interface RepairBudget {
 export interface CoordinateRepairParams {
   conversationId: string;
   pipelineRunId: string;
-  executeStageFn: (stageName: string, customInput?: string, targetFile?: string) => Promise<any>;
+  executeStageFn: (
+    stageName: string,
+    customInput?: string,
+    targetFile?: string,
+    runtimeOverrides?: { allowedMutationPaths?: string[] }
+  ) => Promise<any>;
   emit: (evt: any) => void;
   maxCycles?: number;
   /**

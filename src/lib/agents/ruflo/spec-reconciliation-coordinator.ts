@@ -9,7 +9,6 @@ import { prisma } from '../../db';
 import { getDescendantStages } from './contracts/stage-graph';
 import { StageName } from './contracts/versions';
 import { STAGE_CONTRACTS } from './contracts/registry';
-import { updateExecutiveMemoryStatus } from './memory';
 import { readVirtualFile, writeVirtualFile, listVirtualFiles, flushVfsToDisk } from './vfs';
 
 /**
@@ -175,12 +174,7 @@ export async function commitReconciliationTransaction(
     data: { state: 'SUPERSEDED' },
   });
 
-  // 2. Mark active stages in ExecutiveMemory
-  for (const st of tx.invalidatedStages) {
-    await updateExecutiveMemoryStatus(tx.conversationId, st, 'ACTIVE');
-  }
-
-  // 3. Mark SpecificationReconciliation as RESOLVED
+  // 2. Mark SpecificationReconciliation as RESOLVED
   await prisma.specificationReconciliation.update({
     where: { id: tx.reconciliationId },
     data: {

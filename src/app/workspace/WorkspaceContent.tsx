@@ -275,8 +275,8 @@ export default function WorkspaceContent() {
           handleStartPipeline(true);
         }
 
-        // Load SML data if exists
-        loadSMLData(data.outputs);
+        // Load accepted markdown artifacts if present
+        loadSMLData(data.artifactVersions || []);
 
         // Inspect latest pipelineEvents if returned by backend API
         if (Array.isArray(data.pipelineEvents) && data.pipelineEvents.length > 0) {
@@ -438,9 +438,9 @@ export default function WorkspaceContent() {
             if (activeStreamingFile && !list.includes(activeStreamingFile)) {
               list.push(activeStreamingFile);
             }
-            if (Array.isArray(data.outputs)) {
-              data.outputs.forEach((out: any) => {
-                const stageFile = STAGE_OUTPUT_FILES[out.agentName || out.stage];
+            if (Array.isArray(data.artifactVersions)) {
+              data.artifactVersions.forEach((art: any) => {
+                const stageFile = art.filePath || STAGE_OUTPUT_FILES[art.stageName];
                 if (stageFile && !list.includes(stageFile)) {
                   list.push(stageFile);
                 }
@@ -517,7 +517,7 @@ export default function WorkspaceContent() {
    * Extracts structured SML artifacts (`agentOutputs`, `modules`, `entities`, `navigation`,
    * `componentsList`) and populates stage markdown filenames in the file tree.
    */
-  const loadSMLData = (outputs: any[]) => {
+  const loadSMLData = (artifacts: any[]) => {
     // Populate agent outputs map
     const outputsMap: Record<string, any> = {};
     const stageArtifactMap: Record<string, string> = {
@@ -533,12 +533,12 @@ export default function WorkspaceContent() {
     };
     const stageFiles: string[] = [];
 
-    outputs.forEach((o) => {
-      const parsed = safeParseJson(o.validatedJson);
-      if (parsed) {
-        outputsMap[o.agentName] = parsed;
+    artifacts.forEach((art) => {
+      const name = art.stageName || art.agentName;
+      if (name && typeof art.content === 'string') {
+        outputsMap[name] = { content: art.content };
       }
-      const mappedFile = stageArtifactMap[o.agentName] || stageArtifactMap[o.stage];
+      const mappedFile = art.filePath || stageArtifactMap[name];
       if (mappedFile) {
         stageFiles.push(mappedFile);
       }
@@ -549,28 +549,12 @@ export default function WorkspaceContent() {
       setFiles((prev) => [...new Set([...prev, ...stageFiles])]);
     }
 
-    // Extrapolate outputs
-    const plannerOut = outputs.find((o) => o.agentName === 'Planner');
-    const archOut = outputs.find((o) => o.agentName === 'Architect');
-    const sysOut = outputs.find((o) => o.agentName === 'System');
-    const designerOut = outputs.find((o) => o.agentName === 'Designer');
-    const coderOutputs = outputs.filter((o) => o.agentName === 'Coder');
-
-    if (plannerOut) {
-      const json = safeParseJson(plannerOut.validatedJson);
-    }
-
-    if (archOut) {
-      let modulesList: any[] = [];
-      const json = safeParseJson(archOut.validatedJson);
-      if (json && Array.isArray(json.modules)) {
-        modulesList = json.modules;
-      } else if (archOut.validatedJson?.content) {
-        modulesList = parseModulesFromMarkdown(archOut.validatedJson.content);
-      }
+    // Extract module topology & owned files from accepted architecture.md Markdown
+    const archArt = artifacts.find((o) => (o.stageName || o.agentName) === 'Architect' || o.filePath === 'architecture.md');
+    if (archArt?.content) {
+      const modulesList = parseModulesFromMarkdown(archArt.content);
       setModules(modulesList);
-      
-      // Collate files list
+
       const filePaths: string[] = [];
       modulesList.forEach((mod: any) => {
         const collect = (arr: any) => {
@@ -591,28 +575,6 @@ export default function WorkspaceContent() {
       if (filePaths.length > 0) {
         setFiles((prev) => [...new Set([...prev, ...filePaths])]);
       }
-    }
-
-    if (sysOut) {
-      const json = safeParseJson(sysOut.validatedJson);
-      if (json) {
-        setEntities(json.entities || []);
-      }
-    }
-
-    if (designerOut) {
-      const json = safeParseJson(designerOut.validatedJson);
-      if (json) {
-        setNavigation(json.navigationMap || []);
-        setComponentsList(json.components || []);
-      }
-    }
-
-    // Load file contents
-    if (coderOutputs.length > 0) {
-      coderOutputs.forEach((out) => {
-        const json = safeParseJson(out.validatedJson);
-      });
     }
   };
 
@@ -866,36 +828,20 @@ export default function WorkspaceContent() {
       if (res.ok) {
         const data = await res.json();
 
-        // 2a. Check if this path matches a stage specification artifact in VFS_OUTPUT_MAP
+        // 2a. Check if this path matches an accepted stage specification artifact
         const targetAgent = STAGE_FILE_TO_AGENT[pathStr];
-        if (targetAgent && Array.isArray(data.outputs)) {
-          const stageOutput = data.outputs.find((o: any) => o.agentName === targetAgent || o.stage === targetAgent);
-          if (stageOutput) {
-            const parsed = safeParseJson(stageOutput.validatedJson);
-            const content = parsed?.content || (typeof stageOutput.validatedJson === 'string' ? stageOutput.validatedJson : '');
-            if (content && content.trim().length > 0) {
-              setFileContent(content);
-              return;
-            }
+        if (targetAgent && Array.isArray(data.artifactVersions)) {
+          const acceptedArt = data.artifactVersions.find(
+            (a: any) => a.filePath === pathStr || a.stageName === targetAgent
+          );
+          if (acceptedArt?.content && acceptedArt.content.trim().length > 0) {
+            setFileContent(acceptedArt.content);
+            return;
           }
         }
 
-        const coderOutputs = data.outputs.filter((o: any) => o.agentName === 'Coder');
-        
-        let foundContent = '';
-        coderOutputs.forEach((out: any) => {
-          const json = JSON.parse(out.validatedJson);
-          if (json.file === filepath || out.stage === filepath) {
-            foundContent = json.code;
-          }
-        });
-
-        if (foundContent) {
-          setFileContent(foundContent);
-        } else {
-          // Fallback template mock file if coder hasn't completed yet
-          setFileContent(`// Compiled artifact: ${filepath}\n// Status: Awaiting Coder compiler pass.\n\nexport function ${getFileBasename(filepath).split('.')[0]}() {\n  return (\n    <div className="p-4 bg-slate-900 border border-slate-700">\n      <h1>Autogenerated Module Content</h1>\n    </div>\n  );\n}`);
-        }
+        // Fallback stub when neither VFS/disk nor ArtifactVersion has the file yet
+        setFileContent(`// Compiled artifact: ${filepath}\n// Status: Awaiting Coder compiler pass.\n\nexport function ${getFileBasename(filepath).split('.')[0]}() {\n  return (\n    <div className="p-4 bg-slate-900 border border-slate-700">\n      <h1>Autogenerated Module Content</h1>\n    </div>\n  );\n}`);
       }
     } catch (e) {
       setFileContent('// Error loading file contents.');

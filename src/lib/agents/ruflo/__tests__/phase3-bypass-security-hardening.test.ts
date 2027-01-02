@@ -13,7 +13,7 @@ import { runAgent } from '../agent-runner';
 import { executeWithSelfHealingThrowLoop } from '../contract-self-healer';
 import { evaluateContextIntegrity } from '../context/context-integrity-gate';
 import { clearStagingDraft, readStagingDraft, writeStagingDraft } from '../draft-staging';
-import { loadExecutiveMemory, StageLedger } from '../memory';
+import { loadStageMemoryState, StageLedger } from '../memory';
 import { deleteConversationMemoryDir } from '../memory-storage';
 import { launchVSCodePreview, previewProcesses } from '../pipeline-preview';
 import { allowedTools as reviewerAllowedTools } from '../registry/Reviewer';
@@ -91,7 +91,7 @@ describe('Phase 3 Bypass Closure & Data-Integrity Regression Suite (Vectors 1–
           '### Tech Stack\n- **Frontend**: Vanilla HTML/CSS/JS\n',
           { pipelineRunId: run.id, allowControlPlane: true }
         );
-        const mem = await loadExecutiveMemory(convId1);
+        const mem = await loadStageMemoryState(convId1);
         const ledger = new StageLedger(convId1, mem);
 
         const res = await runAgent(
@@ -139,10 +139,10 @@ describe('Phase 3 Bypass Closure & Data-Integrity Regression Suite (Vectors 1–
         const stagedPkg = await readStagingDraft(convId1, 'package.json');
         assert.ok(stagedPkg, 'Buffered runAgent must stage draft output cleanly on SSD');
 
-        const outputs = await prisma.agentOutput.findMany({
-          where: { conversationId: convId1, agentName: 'Coder' },
+        const artifacts = await prisma.artifactVersion.findMany({
+          where: { conversationId: convId1, stageName: 'Coder' },
         });
-        assert.strictEqual(outputs.length, 0, 'Buffered runAgent must not write AgentOutput before acceptance');
+        assert.strictEqual(artifacts.length, 0, 'Buffered runAgent must not write ArtifactVersion before acceptance');
         assert.strictEqual(
           ledger.read('coder')?.['package.json'],
           undefined,
@@ -302,7 +302,7 @@ describe('Phase 3 Bypass Closure & Data-Integrity Regression Suite (Vectors 1–
         '### File: src/app/page.tsx\n- **Module**: Frontend Application\n- **Dependencies**: None\n- **Exports**: Page\n',
         { pipelineRunId: run.id, allowControlPlane: true }
       );
-      const mem = await loadExecutiveMemory(convId5);
+      const mem = await loadStageMemoryState(convId5);
       const ledger = new StageLedger(convId5, mem);
 
       await assert.rejects(

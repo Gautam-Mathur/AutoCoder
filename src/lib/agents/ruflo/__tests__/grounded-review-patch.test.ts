@@ -245,7 +245,7 @@ describe('Phases 1-3: Explicit 7B Routing, Grounded Multi-Finding Review & Incre
       baseContent: base,
       patch: {
         expectedDocumentHash: snap.documentHash,
-        sourceFormat: 'JSON',
+        sourceFormat: 'STRUCTURED_BLOCKS',
         operations: [
           { op: 'REPLACE_SECTION', targetSection: 'API Endpoints', content: '## API Endpoints\n- GET /api/products' },
           { op: 'REPLACE_SECTION', targetSection: 'API Endpoints', content: '## API Endpoints\n- POST /api/orders' },
@@ -260,7 +260,7 @@ describe('Phases 1-3: Explicit 7B Routing, Grounded Multi-Finding Review & Incre
       baseContent: base,
       patch: {
         expectedDocumentHash: snap.documentHash,
-        sourceFormat: 'JSON',
+        sourceFormat: 'STRUCTURED_BLOCKS',
         operations: [{ op: 'REPLACE_SECTION', targetSection: 'Nonexistent Section', content: 'x' }],
       },
     });
@@ -271,7 +271,7 @@ describe('Phases 1-3: Explicit 7B Routing, Grounded Multi-Finding Review & Incre
       baseContent: base,
       patch: {
         expectedDocumentHash: snap.documentHash,
-        sourceFormat: 'JSON',
+        sourceFormat: 'STRUCTURED_BLOCKS',
         operations: [{ op: 'ADD_SECTION', targetSection: 'API Endpoints', content: 'dup' }],
       },
     });
@@ -283,7 +283,7 @@ describe('Phases 1-3: Explicit 7B Routing, Grounded Multi-Finding Review & Incre
       baseContent: base,
       patch: {
         expectedDocumentHash: snap.documentHash,
-        sourceFormat: 'JSON',
+        sourceFormat: 'STRUCTURED_BLOCKS',
         operations: [
           {
             op: 'REPLACE_SECTION',

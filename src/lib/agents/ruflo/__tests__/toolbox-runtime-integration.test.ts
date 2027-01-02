@@ -18,7 +18,7 @@ import { AGENT_DEFS } from '../agents';
 import { commitAcceptedArtifact } from '../artifact-store';
 import { executeContractStage } from '../contract-executor';
 import { createContentHash } from '../contracts/fingerprints';
-import { loadExecutiveMemory, StageLedger } from '../memory';
+import { loadStageMemoryState, StageLedger } from '../memory';
 import { coordinateRepair } from '../repair-coordinator';
 import {
   executeToolLoop,
@@ -580,7 +580,7 @@ Frontend-only project.`;
   describe('3. Full Runtime Contract Execution: Coder & Debugger + CoordinateRepair', () => {
     // Verifies Coder tool writes resist prose overwrite and out-of-scope file writes fail closed
     it('Coder dual-mode preserves tool-written code against closing summary, blocks cross-file mutation, and supports text fallback', async () => {
-      const ledger = new StageLedger(convId, await loadExecutiveMemory(convId));
+      const ledger = new StageLedger(convId, await loadStageMemoryState(convId));
 
       const tsconfigCode = JSON.stringify(
         {
@@ -682,7 +682,7 @@ Frontend-only project.`;
 
     // Verifies Debugger apply_diff fixes VFS directly and coordinateRepair re-tests without Coder
     it('Debugger performs live surgical apply_diff via executeContractStage and coordinateRepair skips redundant Coder pass', async () => {
-      const ledger = new StageLedger(convId, await loadExecutiveMemory(convId));
+      const ledger = new StageLedger(convId, await loadStageMemoryState(convId));
       // Introduce a deliberate arithmetic bug in src/utils.ts via new Coder RUNNING execution
       const repairSeedExecId = `${prefix}-seed-bug`;
       await prisma.stageExecution.create({

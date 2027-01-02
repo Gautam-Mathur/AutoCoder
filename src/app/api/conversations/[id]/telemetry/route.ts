@@ -36,17 +36,17 @@ export async function GET(
       return NextResponse.json({ error: auth.error }, { status: auth.status });
     }
 
-    // Fetch all outputs for the conversation
-    const outputs = await prisma.agentOutput.findMany({
-      where: { conversationId: id },
-      orderBy: { createdAt: 'asc' },
-    });
-
-    // Fetch all history logs to extract in-progress stats
-    const history = await prisma.executionHistory.findMany({
-      where: { conversationId: id },
-      orderBy: { createdAt: 'asc' },
-    });
+    // Fetch history logs and stage executions in parallel
+    const [history, stageExecs] = await Promise.all([
+      prisma.executionHistory.findMany({
+        where: { conversationId: id },
+        orderBy: { createdAt: 'asc' },
+      }),
+      prisma.stageExecution.findMany({
+        where: { conversationId: id },
+        orderBy: { createdAt: 'asc' },
+      }),
+    ]);
 
     // 1. Calculate Agent Token Usage, Latency, and Frequency
     const tokenUsageMap: Record<string, number> = {};
@@ -104,22 +104,18 @@ export async function GET(
       }
     });
 
-    // Seed from outputs (successful states)
-    outputs.forEach((out: any) => {
-      const tokens = out.tokenUsage || 0;
-      if (!tokenUsageMap[out.agentName]) {
-        tokenUsageMap[out.agentName] = tokens;
-      }
-      if (latencyHistory.length === 0) {
-        latencyHistory.push({
-          stage: out.stage,
-          timeMs: out.executionTime || 0,
-        });
-      }
-      if (Object.keys(frequencyMap).length === 0) {
-        frequencyMap[out.agentName] = (frequencyMap[out.agentName] || 0) + 1;
-      }
-    });
+    // Fallback seed from StageExecution durations when history logs had no structured frequency entries
+    if (Object.keys(frequencyMap).length === 0) {
+      stageExecs.forEach((se: any) => {
+        frequencyMap[se.stageName] = (frequencyMap[se.stageName] || 0) + 1;
+        if (se.startedAt && se.completedAt && latencyHistory.length === 0) {
+          latencyHistory.push({
+            stage: se.stageName,
+            timeMs: Math.max(0, new Date(se.completedAt).getTime() - new Date(se.startedAt).getTime()),
+          });
+        }
+      });
+    }
 
     // Compute aggregate token total and per-agent percentage share.
     let totalTokens = 0;

@@ -3,10 +3,9 @@
  * Emits RAID+ prompt composition X-Ray events and commits post-inference VFS/draft
  * outputs, rich telemetry logs, SML records, executive memory, and StageLedger state.
  */
-import { writeAgentOutput } from '../sml';
 import type { AgentDef } from './agents';
 import type { ContextIntegrityReport, ComposedRaidPrompt } from './context';
-import { StageLedger, OWNERSHIP, writeExecutiveMemoryRecord } from './memory';
+import { StageLedger, OWNERSHIP } from './memory';
 import { appendPipelineEvent } from './pipeline-events';
 import { writeHistoryLog, writeRichTelemetryLog } from './pipeline-history';
 import { findPipelineRunIdForConversation } from './pipeline-state-repo';
@@ -197,7 +196,7 @@ export async function persistAgentRunOutcome(params: PersistAgentOutcomeParams):
       } ${summarySuffix}`
     : `Agent ${agentName} ${shouldCommitPersistence ? 'completed' : 'generated candidate'} ${summarySuffix}`;
 
-  const [, , inferenceId] = await Promise.all([
+  await Promise.all([
     writeRichTelemetryLog({
       conversationId,
       agentName,
@@ -235,32 +234,9 @@ export async function persistAgentRunOutcome(params: PersistAgentOutcomeParams):
         timeoutMs,
       },
     }),
-    shouldCommitPersistence
-      ? writeAgentOutput({
-          conversationId,
-          agentName,
-          stage: agentName,
-          schemaVersion: '2.0.0',
-          model: resolvedModelTag,
-          validatedJson: { content: finalContent },
-          executionTime: durationMs,
-          tokenUsage: estimatedTokens,
-          attempt,
-        })
-      : Promise.resolve(null),
-    shouldCommitPersistence
-      ? writeExecutiveMemoryRecord({
-          conversationId,
-          agentName,
-          contentMd: finalContent,
-          filePath: targetFile,
-          tokenCount: estimatedTokens,
-          durationMs,
-          consumedInferenceIds: [],
-        })
-      : Promise.resolve('buffered'),
     writeHistoryLog(conversationId, agentName, stageTelemetryStatus, historyMsg),
   ]);
+  const inferenceId = `${agentName}-${attempt}-${Date.now().toString(36)}`;
 
   // Mirror committed outputs into the in-memory StageLedger for downstream stages in the same run
   const fieldName = (OWNERSHIP as Record<string, readonly string[]>)[agentName]?.[0];

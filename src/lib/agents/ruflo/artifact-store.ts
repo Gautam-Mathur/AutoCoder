@@ -547,29 +547,3 @@ export async function getLatestAcceptedArtifact(conversationId: string, filePath
     },
   });
 }
-
-/**
- * Loads all `ACCEPTED` artifacts for a conversation into a `filePath -> content` map
- * ordered from oldest to newest version so newer versions overwrite older ones.
- *
- * @param conversationId - Target conversation identifier.
- * @param currentStage - Invoking stage name (kept for call-site clarity).
- * @returns Record mapping each artifact file path to its latest accepted content.
- */
-export async function buildArtifactContext(conversationId: string, currentStage: string): Promise<Record<string, string>> {
-  const accepted = await prisma.artifactVersion.findMany({
-    where: {
-      conversationId,
-      state: 'ACCEPTED',
-    },
-    orderBy: {
-      version: 'asc',
-    },
-  });
-
-  const context: Record<string, string> = {};
-  for (const item of accepted) {
-    context[item.filePath] = item.content;
-  }
-  return context;
-}

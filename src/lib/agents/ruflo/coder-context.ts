@@ -86,6 +86,184 @@ export function extractDependencyInterface(filePath: string, content: string): s
 }
 
 /**
+ * Structured target relevance descriptor used to scope upstream spec sections
+ * (`endpoints`, `entities`, `components`) to the active `Coder` target file.
+ */
+export interface TargetRelevance {
+  targetFile: string;
+  ownerModule: string | null;
+  dependencyPaths: string[];
+  referencedSpecFiles: string[];
+  identifiers: string[];
+  requirementIds: string[];
+}
+
+/**
+ * Extracts relevance tokens (file stem, owner module, dependency stems, referenced specs,
+ * `FR-*` IDs, and exported/purpose identifiers) from a Blueprint `### File:` section
+ * and its pre-extracted dependency AST interface summary.
+ */
+function buildTargetRelevance(
+  fileName: string,
+  blueprintSection: string,
+  dependencyInterfaces: string,
+  referencedSpecFiles: string[]
+): TargetRelevance {
+  const normFile = normalizeProjectPath(fileName);
+  const ownerMatch = blueprintSection.match(/\*\*(?:Owner|Module|Owner Module)\*\*:\s*([^\n]+)/i);
+  const ownerModule = ownerMatch ? ownerMatch[1].replace(/[`*]/g, '').trim() : null;
+
+  const parsedFiles = parseBlueprintFiles(blueprintSection);
+  const dependencyPaths = parsedFiles[0]?.dependencies ?? [];
+
+  const reqIds = Array.from(
+    new Set(blueprintSection.match(/\b(?:FR|AC|Feature)-\d+\b/gi) || [])
+  );
+
+  const fileStem = normFile.split('/').pop()?.replace(/\.[^.]+$/, '') || '';
+  const depStems = dependencyPaths
+    .map((d) => d.split('/').pop()?.replace(/\.[^.]+$/, '') || '')
+    .filter((s) => s.length >= 3);
+  const ifaceSymbols = Array.from(
+    new Set(
+      (dependencyInterfaces.match(/\b(?:export\s+(?:async\s+)?(?:function|const|class|interface|type)\s+)?([A-Z][A-Za-z0-9_]{2,}|[a-z][A-Za-z0-9_]{3,})\b/g) || [])
+        .map((m) => m.trim().split(/\s+/).pop() || '')
+        .filter((t) => t.length >= 3 && !['export', 'const', 'function', 'class', 'interface', 'type', 'string', 'number', 'boolean', 'Promise', 'void', 'return', 'default', 'async'].includes(t))
+    )
+  ).slice(0, 40);
+
+  const identifiers = Array.from(
+    new Set([fileStem, ...depStems, ...ifaceSymbols].filter((id) => id.length >= 3))
+  );
+
+  return {
+    targetFile: normFile,
+    ownerModule,
+    dependencyPaths,
+    referencedSpecFiles,
+    identifiers,
+    requirementIds: reqIds,
+  };
+}
+
+/**
+ * Splits a Markdown section into discrete entry blocks (preferring `###`/`####` headings,
+ * otherwise bullet-list or blank-line-separated chunks) and filters them by target relevance.
+ * Ambiguous or unmatched entries are indexed (never silently dropped) so `Coder` can retrieve
+ * them via `read_file` / `memory_read` if needed.
+ *
+ * @param params - Raw Markdown section text, target relevance metadata, and entry kind.
+ * @returns Matched full entries (`selected`) and compact index lines (`index`) for unmatched entries.
+ */
+export function selectRelevantSpecEntries(params: {
+  sectionContent: string;
+  target: TargetRelevance;
+  entryKind: 'endpoint' | 'entity' | 'component';
+}): {
+  selected: string[];
+  index: string[];
+} {
+  const { sectionContent, target } = params;
+  const trimmed = sectionContent.trim();
+  if (!trimmed) return { selected: [], index: [] };
+
+  // Split by ####/### sub-headings when present; otherwise fall back to bullet/paragraph blocks
+  const hasSubHeadings = /^#{3,4}\s+/m.test(trimmed);
+  const rawBlocks = hasSubHeadings
+    ? trimmed.split(/\n(?=###{0,1}\s+)/).map((b) => b.trim()).filter(Boolean)
+    : trimmed.split(/\n{2,}/).map((b) => b.trim()).filter(Boolean);
+
+  if (rawBlocks.length <= 2 || trimmed.length <= 1600) {
+    return { selected: [trimmed], index: [] };
+  }
+
+  const needles = [
+    target.targetFile.toLowerCase(),
+    ...(target.ownerModule ? [target.ownerModule.toLowerCase()] : []),
+    ...target.dependencyPaths.map((d) => d.toLowerCase()),
+    ...target.requirementIds.map((r) => r.toLowerCase()),
+    ...target.identifiers.map((id) => id.toLowerCase()),
+  ].filter((n) => n.length >= 3);
+
+  const selected: string[] = [];
+  const index: string[] = [];
+
+  for (const block of rawBlocks) {
+    const lower = block.toLowerCase();
+    const firstLine = block.split('\n')[0].replace(/\s+/g, ' ').trim().slice(0, 110);
+    const isRelevant = needles.some((needle) => lower.includes(needle));
+    if (isRelevant) {
+      selected.push(block);
+    } else {
+      index.push(`- ${firstLine}`);
+    }
+  }
+
+  // If nothing matched deterministically, retain the compact index and keep first block as anchor
+  if (selected.length === 0) {
+    return { selected: [], index };
+  }
+
+  return { selected, index };
+}
+
+/**
+ * Formats an existing or partial source file with explicit line numbers.
+ * Returns the full source when it fits within `maxChars`; otherwise emits a numbered
+ * head/tail window with a clear `[WINDOWED: ...]` marker so the agent never mistakes
+ * a partial snapshot for a complete file.
+ *
+ * @param params - File path, raw content, and max character allowance.
+ * @returns Formatted source text and truncation metadata.
+ */
+export function formatWindowedSource(params: {
+  filePath: string;
+  content: string;
+  maxChars: number;
+}): { text: string; windowed: boolean; totalLines: number } {
+  const { filePath, content, maxChars } = params;
+  const lines = content.split('\n');
+  const totalLines = lines.length;
+
+  if (content.length <= maxChars) {
+    return { text: content, windowed: false, totalLines };
+  }
+
+  const numbered = lines.map((line, i) => `${i + 1}: ${line}`);
+  const headBudget = Math.floor(maxChars * 0.65);
+  const tailBudget = Math.max(200, maxChars - headBudget - 160);
+
+  const head: string[] = [];
+  let headChars = 0;
+  for (let i = 0; i < numbered.length; i++) {
+    if (headChars + numbered[i].length + 1 > headBudget && head.length > 0) break;
+    head.push(numbered[i]);
+    headChars += numbered[i].length + 1;
+  }
+
+  const tail: string[] = [];
+  let tailChars = 0;
+  for (let i = numbered.length - 1; i >= head.length; i--) {
+    if (tailChars + numbered[i].length + 1 > tailBudget && tail.length > 0) break;
+    tail.unshift(numbered[i]);
+    tailChars += numbered[i].length + 1;
+  }
+
+  const tailStartLine = totalLines - tail.length + 1;
+  const marker =
+    tail.length > 0 && tailStartLine > head.length + 1
+      ? `[WINDOWED: lines 1-${head.length} and ${tailStartLine}-${totalLines} of ${totalLines} for "${filePath}"; retrieve remaining lines with read_file]`
+      : `[WINDOWED: lines 1-${head.length} of ${totalLines} for "${filePath}"; retrieve remaining lines with read_file]`;
+
+  const text =
+    tail.length > 0
+      ? `${head.join('\n')}\n\n${marker}\n\n${tail.join('\n')}`
+      : `${head.join('\n')}\n\n${marker}`;
+
+  return { text, windowed: true, totalLines };
+}
+
+/**
  * Builds a focused specification context block for a single `### File:` Blueprint section,
  * batch-reading relevant slices of `ui_spec.md`, `backend_spec.md`, `architecture.md`,
  * `plan.md`, and any explicitly referenced spec sections.
@@ -105,10 +283,39 @@ export async function buildCoderContext(
   let context = `TARGET FILE: ${fileName}\n\n`;
 
   const specsNeeded = parseSpecsRequired(blueprintSection);
+  const relevance = buildTargetRelevance(
+    fileName,
+    blueprintSection,
+    dependencyInterfaces,
+    specsNeeded.map((s) => s.file)
+  );
   const pathsToBatch = Array.from(
     new Set(['ui_spec.md', 'backend_spec.md', 'architecture.md', 'plan.md', ...specsNeeded.map((s) => s.file)])
   );
   const batch = await readVirtualFilesBatch(conversationId, pathsToBatch);
+
+  const appendFilteredSection = (
+    title: string,
+    sectionContent: string | null | undefined,
+    entryKind: 'endpoint' | 'entity' | 'component',
+    sourceFile: string
+  ) => {
+    if (!sectionContent) return;
+    const { selected, index } = selectRelevantSpecEntries({
+      sectionContent,
+      target: relevance,
+      entryKind,
+    });
+    if (selected.length === 0 && index.length === 0) return;
+    const parts: string[] = [];
+    if (selected.length > 0) parts.push(selected.join('\n\n'));
+    if (index.length > 0) {
+      parts.push(
+        `Other ${entryKind} entries in ${sourceFile} (retrieve via read_file/memory_read if needed):\n${index.join('\n')}`
+      );
+    }
+    context += `=== ${title} ===\n${parts.join('\n\n')}\n\n`;
+  };
 
   const uiSpec = batch.get('ui_spec.md');
   if (uiSpec) {
@@ -118,15 +325,27 @@ export async function buildCoderContext(
 
   const backendSpec = batch.get('backend_spec.md');
   if (backendSpec) {
-    const apiSection = extractMdSection(backendSpec, 'API Endpoints');
-    if (apiSection) context += `=== API ENDPOINTS ===\n${apiSection}\n\n`;
-    const dbSection = extractMdSection(backendSpec, 'Database Design');
-    if (dbSection) context += `=== DATABASE SCHEMA (DO NOT DEVIATE) ===\n${dbSection}\n\n`;
+    appendFilteredSection(
+      'API ENDPOINTS',
+      extractMdSection(backendSpec, 'API Endpoints'),
+      'endpoint',
+      'backend_spec.md'
+    );
+    appendFilteredSection(
+      'DATABASE SCHEMA (DO NOT DEVIATE)',
+      extractMdSection(backendSpec, 'Database Design'),
+      'entity',
+      'backend_spec.md'
+    );
   }
 
   if (uiSpec && /\.(jsx|tsx|js|html)$/.test(fileName)) {
-    const compSection = extractMdSection(uiSpec, 'Components');
-    if (compSection) context += `=== COMPONENT PROP CONTRACTS (USE EXACT PROP NAMES) ===\n${compSection}\n\n`;
+    appendFilteredSection(
+      'COMPONENT PROP CONTRACTS (USE EXACT PROP NAMES)',
+      extractMdSection(uiSpec, 'Components'),
+      'component',
+      'ui_spec.md'
+    );
   }
 
   const archSpec = batch.get('architecture.md');
@@ -307,17 +526,24 @@ export async function prepareCoderTargetInflow(params: {
     const isCompleteValidSource = existingClean.trim().length > 0;
 
     if (!isCompleteValidSource && partialSourceContent.trim().length > 50) {
+      const partialWin = formatWindowedSource({
+        filePath: targetFile,
+        content: partialSourceContent,
+        maxChars: 8000,
+      });
       partialInflowBlock = `\n\n=== EXISTING PARTIAL / REPAIR IMPLEMENTATION FOR "${targetFile}" ===\n` +
-        `A partial implementation (${partialSourceBytes} bytes) was generated prior to interruption:\n` +
-        `\`\`\`\n${partialSourceContent.slice(0, 8000)}\n\`\`\`\n` +
+        `A partial implementation (${partialSourceBytes} bytes, ${partialWin.totalLines} lines) was generated prior to interruption:\n` +
+        `\`\`\`\n${partialWin.text}\n\`\`\`\n` +
         `CRITICAL INSTRUCTION: Inspect this existing partial code. Fix any syntax errors (e.g. unclosed functions or braces), complete any missing sections, and output or write the COMPLETE, VALID file. Do NOT start from scratch unless the partial logic is completely invalid.`;
     } else if (isCompleteValidSource && !repairInstructionsAlreadyHaveTarget) {
-      const targetSnapshot = existingClean.slice(0, 24000);
-      const wasTruncated = existingClean.length > targetSnapshot.length;
+      const targetWin = formatWindowedSource({
+        filePath: targetFile,
+        content: existingClean,
+        maxChars: 24000,
+      });
       coderContext +=
         `\n\n=== EXISTING TARGET FILE: ${targetFile} ===\n` +
-        `${targetSnapshot}` +
-        (wasTruncated ? '\n[Existing target snapshot truncated at 24,000 characters.]' : '') +
+        `${targetWin.text}` +
         `\n=== END EXISTING TARGET FILE ===\n`;
     }
   }

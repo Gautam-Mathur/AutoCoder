@@ -216,6 +216,10 @@ export async function runAgent(
   const resolvedModelTag = route.deterministicOnly ? 'deterministic' : route.modelTag;
   recordTraceMetrics(trace.correlationId, { model: resolvedModelTag, modelTier: route.modelTier });
 
+  // Inflow and outflow token caps disabled unless explicitly overridden via runtimeOptions.
+  const budgetInfo = calculateTokenBudget(agentName, ledger);
+  const maxInputTokens = runtimeOptions?.maxInputTokens ?? 1_000_000;
+
   // Tools require a pipelineRunId for scoping/auditing and are suppressed under MOCK_INFERENCE
   const permittedTools =
     agentDef.tools.length > 0 &&
@@ -309,9 +313,7 @@ export async function runAgent(
       mode: 'EXECUTION',
       stageName: agentName,
       assignment: `Implement ${targetFile}`,
-      maxInputTokens:
-        runtimeOptions?.maxInputTokens ??
-        (config.provider === 'ollama' ? Math.max(perfCfg.maxContextTokens, 32768) : 128000),
+      maxInputTokens,
       targetFile,
       modelTag: resolvedModelTag,
       correlationId: trace.correlationId,
@@ -339,7 +341,6 @@ export async function runAgent(
       userContent = `${raidPrompt.userPrompt}\n\n${userContent}`;
     }
   } else {
-    const { budget: earlyBudget } = calculateTokenBudget(agentName, ledger);
     const builtContext = await buildAgentContext({
       conversationId,
       pipelineRunId: runtimeOptions?.pipelineRunId || conversationId,
@@ -349,7 +350,7 @@ export async function runAgent(
       assignment: canonicalTargetFile
         ? `Target: ${canonicalTargetFile}\nOriginal Request:\n${userPromptText}`
         : `Original Request:\n${userPromptText}`,
-      maxInputTokens: Math.min(earlyBudget, 12000),
+      maxInputTokens,
       targetFile: canonicalTargetFile,
       modelTag: resolvedModelTag,
       correlationId: trace.correlationId,
@@ -397,14 +398,10 @@ export async function runAgent(
 
   // Final post-composition integrity gate verifies combined system + user token budget and provenance before inference
   if (!patchMode) {
-    const providerDefaultInputWindow =
-      config.provider === 'ollama'
-        ? Math.max(
-            perfCfg.maxContextTokens,
-            ['Coder', 'Debugger', 'Security', 'Reviewer'].includes(agentName) ? 32768 : 16384
-          )
-        : 128000;
-    const effectiveMaxInputTokens = runtimeOptions?.maxInputTokens ?? providerDefaultInputWindow;
+    const effectiveMaxInputTokens = maxInputTokens;
+    if (raidPrompt?.systemPrefixHash) {
+      recordTraceMetrics(trace.correlationId, { systemPrefixHash: raidPrompt.systemPrefixHash });
+    }
     const postCompositionReport = evaluateContextIntegrity({
       conversationId,
       pipelineRunId: runtimeOptions?.pipelineRunId || conversationId,
@@ -478,7 +475,6 @@ export async function runAgent(
     }
   }
 
-  const budgetInfo = calculateTokenBudget(agentName, ledger);
   const budget = patchMode
     ? Math.min(budgetInfo.budget, patchMode.maxOutputTokens ?? 2048)
     : budgetInfo.budget;
@@ -599,7 +595,6 @@ export async function runAgent(
       inferenceOptions: {
         model: agentDef.model,
         temperature: agentDef.temperature,
-        maxTokens: budget,
         timeoutMs,
         signal,
         onChunk: onChunkHandler,
@@ -626,7 +621,6 @@ export async function runAgent(
       {
         model: agentDef.model,
         temperature: agentDef.temperature,
-        maxTokens: budget,
         timeoutMs,
         signal,
         onChunk: onChunkHandler,
